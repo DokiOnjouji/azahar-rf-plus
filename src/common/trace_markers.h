@@ -424,6 +424,10 @@ enum Experiment4 : std::uint32_t {
     /// in their blocks for the GPU to decode (Vulkan::Surface::keeps_etc_blocks). Read when the
     /// renderer is made.
     LegacyEtcTextures = 131072,
+    /// The decoder thread: a page that commands still to be decoded write is waited for
+    /// whatever the game touches of it, as before, and not only where the emulated GPU writes
+    /// it or a surface covers it (Memory::MemorySystem::Impl::BesideGpuWritten)
+    LegacyGpuWrittenPages = 262144,
 };
 
 /// A hold-up of the emulation asked for through `debug.azahar.stall`, as

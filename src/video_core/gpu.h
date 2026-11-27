@@ -99,6 +99,9 @@ public:
         WriteOtherReference,  ///< To something else it read
         WriteBesideReference, ///< To a page it reads from, but not to what it read of it
         WriteGpuWritten,      ///< To a page that what is still to be decoded may write
+        /// To or from a page that what is still to be decoded may write, but not to or from
+        /// what it writes of it, nor what a surface covers: let through without waiting
+        BesideGpuWritten,
         Count,
     };
 

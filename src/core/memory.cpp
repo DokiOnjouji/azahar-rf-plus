@@ -408,6 +408,15 @@ public:
     /// that it read. Set by the decoder, looked at by the emulation thread.
     std::vector<u8> reference_kind;
     std::vector<u64> reference_cells;
+    /// The 64-byte cells of each page that the emulated GPU is known to write: what a command
+    /// names as its destination, what the decoder noted a list or a fallback writing. Emulation
+    /// thread; it only grows. A page shut for the decoder is waited for only by what touches
+    /// these or a surface (BesideGpuWritten).
+    std::vector<u64> written_cells;
+    /// Decoder thread: the cells of written_cells it has noted, and (under reference_mutex)
+    /// those the emulation thread has not taken over yet
+    std::vector<u64> written_cells_noted;
+    std::vector<std::pair<u32, u64>> new_written_cells;
     /// Emulation thread: bit 0 for a page known to be read by the decoder for a list and bit
     /// 4 for a transfer, bit 1 while it is armed; bit 2 for one known to be written by it and
     /// bit 3 while it is shut
@@ -635,13 +644,18 @@ public:
             if (!page) {
                 continue;
             }
+            const u32 first = at < addr ? addr & CITRA_PAGE_MASK : 0;
+            const u32 end = at + CITRA_PAGE_SIZE - 1 > last ? static_cast<u32>(last) & CITRA_PAGE_MASK
+                                                            : CITRA_PAGE_MASK;
+            const u64 cells = CellMask(first, end);
             if (bit != 2) {
-                const u32 first = at < addr ? addr & CITRA_PAGE_MASK : 0;
-                const u32 end = at + CITRA_PAGE_SIZE - 1 > last
-                                    ? static_cast<u32>(last) & CITRA_PAGE_MASK
-                                    : CITRA_PAGE_MASK;
-                reference_cells[*page] |= CellMask(first, end);
+                reference_cells[*page] |= cells;
                 reference_kind[*page] = static_cast<u8>(kind);
+            } else if ((written_cells_noted[*page] & cells) != cells) {
+                // Handed to the emulation thread at the next hand-over, with the page
+                written_cells_noted[*page] |= cells;
+                std::scoped_lock lock{reference_mutex};
+                new_written_cells.emplace_back(static_cast<u32>(*page), cells);
             }
             if ((reference_noted[*page] & bit) != 0) {
                 continue;
@@ -867,6 +881,45 @@ public:
         }
         return (++unannounced_reads & 255) == 0;
     }
+    /// Whether an access is to a page that commands still to be decoded write (shut), but
+    /// touches nothing of it that the emulated GPU is known to write (written_cells), nor what
+    /// a surface covers, on no page that is watched or armed: then it has nothing to wait for
+    /// and nothing to tell the rasterizer. A shut page made every access to it wait for all the
+    /// queued commands: Captain Toad: Treasure Tracker keeps data of its own in the page beside
+    /// what the GPU writes and touches it five times a VBlank, 3.5 ms of waiting a VBlank on the
+    /// RP5 and more on a slower device. Cells the GPU writes for the first time are unguarded
+    /// that first time, as a page it writes for the first time is.
+    bool BesideGpuWritten(VAddr vaddr, PAddr paddr, u32 size) {
+        if (size == 0 || surface_cells.empty() ||
+            (Common::TraceMarkers::Experiments4() &
+             Common::TraceMarkers::LegacyGpuWrittenPages) != 0) {
+            return false;
+        }
+        bool shut_seen = false;
+        u32 done = 0;
+        while (done < size) {
+            const VAddr v = vaddr + done;
+            const auto page = CellPage(paddr + done);
+            const u32 in_page = (paddr + done) & CITRA_PAGE_MASK;
+            const u32 take = std::min(size - done, CITRA_PAGE_SIZE - in_page);
+            done += take;
+            if (!page || watch_marker.IsCached(v) || armed_marker.IsCached(v)) {
+                return false;
+            }
+            const u64 cells = CellMask(in_page, in_page + take - 1);
+            if ((surface_cells[*page] & cells) != 0) {
+                return false;
+            }
+            if (shut_marker.IsCached(v)) {
+                if ((written_cells[*page] & cells) != 0) {
+                    return false;
+                }
+                shut_seen = true;
+            }
+        }
+        return shut_seen;
+    }
+
     /// For each page (as surface_cells): set by the rasterizer when it looked at the page for
     /// a read and found a surface on it holding something newer than memory; cleared when the
     /// page is marked readable. Emulation thread.
@@ -1137,6 +1190,11 @@ public:
                 IsExemptRead(physical_start, overlap_size)) {
                 return;
             }
+            // Nor one beside what the commands still to be decoded write, on a page they write
+            if (BesideGpuWritten(overlap_start, physical_start, overlap_size)) {
+                system.GPU().NoteAccess(VideoCore::GPU::WaitReason::BesideGpuWritten);
+                return;
+            }
 
             // The rasterizer is about to be used from here: not while the thread that decodes
             // commands is at it
@@ -1252,6 +1310,8 @@ MemorySystem::Impl::Impl(Core::System& system_)
     reference_noted.resize(surface_cells.size());
     reference_kind.resize(surface_cells.size());
     reference_cells.resize(surface_cells.size());
+    written_cells.resize(surface_cells.size());
+    written_cells_noted.resize(surface_cells.size());
     reference_state.resize(surface_cells.size());
     gpu_wrote.resize(surface_cells.size());
     looks_taken.resize(surface_cells.size());
@@ -2129,14 +2189,19 @@ void MemorySystem::ArmGpuReferences(bool for_list, bool for_transfer, u64 queued
     std::vector<u32> fresh_list;
     std::vector<u32> fresh_transfer;
     std::vector<u32> fresh_written;
+    std::vector<std::pair<u32, u64>> fresh_written_cells;
     {
         std::scoped_lock lock{impl->reference_mutex};
         fresh_list.swap(impl->new_references);
         fresh_transfer.swap(impl->new_transfer_references);
         fresh_written.swap(impl->new_written);
+        fresh_written_cells.swap(impl->new_written_cells);
     }
     for (const u32 page : fresh_written) {
         impl->gpu_wrote[page] = impl->late_vblank;
+    }
+    for (const auto& [page, cells] : fresh_written_cells) {
+        impl->written_cells[page] |= cells;
     }
     if (for_transfer && source_size != 0) {
         // Known from the command, without the decoder having been there: learnt and armed
@@ -2160,6 +2225,11 @@ void MemorySystem::ArmGpuReferences(bool for_list, bool for_transfer, u64 queued
             if (!page) {
                 continue;
             }
+            // What of the page the command writes, as the command names it
+            const u32 first = at < addr ? addr & CITRA_PAGE_MASK : 0;
+            const u32 end = at + CITRA_PAGE_SIZE - 1 > last ? static_cast<u32>(last) & CITRA_PAGE_MASK
+                                                            : CITRA_PAGE_MASK;
+            impl->written_cells[*page] |= Impl::CellMask(first, end);
             impl->gpu_wrote[*page] = impl->late_vblank;
             if ((impl->reference_state[*page] & 4) == 0) {
                 fresh_written.push_back(static_cast<u32>(*page));

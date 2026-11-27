@@ -811,7 +811,8 @@ void GPU::ReportDecoderWaits() {
         "write to a called list",
         "write to something else it read",
         "write beside what it read",
-        "write to what the gpu writes"};
+        "write to what the gpu writes",
+        "beside what the gpu writes"};
     // For each: how often it was come by, and of those how often and how long it waited
     std::string waits;
     double waited_ms = 0.0;
