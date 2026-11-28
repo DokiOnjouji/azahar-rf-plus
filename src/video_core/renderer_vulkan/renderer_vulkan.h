@@ -223,6 +223,8 @@ private:
     float output_scale = 1.0f;
     /// Pipeline switches since the last report
     PipelineCache::SwitchCounts report_switches{};
+    RasterizerVulkan::LightingLookups report_lookups{};
+    RasterizerVulkan::FragmentShaderChanges report_fs_changes{};
     GpuSpanMeter draw_meter;
     std::vector<GpuPassMeter::Sum> reported_passes;
     std::chrono::nanoseconds reported_busy{};

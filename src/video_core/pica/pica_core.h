@@ -328,6 +328,31 @@ private:
     /// VideoCore::DrawFacts
     class Facts;
     friend class Facts;
+
+    /// Command lists sent again unchanged, see ProcessCmdList and ListRepeat in pica_core.cpp
+    struct ListRepeat;
+    std::unique_ptr<ListRepeat> list_repeat;
+    /// Carries out the commands of cmd_list (what ProcessCmdList does with a list)
+    void RunCommands();
+    /// Runs the list without drawing and compares each draw with the record of the list; puts
+    /// back what it changed and returns false where one is different
+    bool RunListChecking(const u8* head, u32 size);
+    /// The draw about to be made, in a list that is recorded or checked. True: DrawArrays is to
+    /// make nothing of it (the list is being checked).
+    bool RepeatOnDraw(bool is_indexed, Facts& facts);
+    /// A key over everything the pixels of the draw about to be made go by: the registers, the
+    /// programs and what they read of their uniforms, the tables, the vertex and index data,
+    /// the textures. False where it cannot be made.
+    bool RepeatDrawKey(bool is_indexed, u64& key);
+    /// The float uniforms a program can read from `main` as its bool uniforms are, a bit for
+    /// each; every one of them where it reads from a table by an index
+    std::array<u64, 2> ProgramUniformsRead(ShaderSetup& setup, u32 main);
+    /// For a draw of a few vertices without a geometry shader: the stretch of texture
+    /// coordinates of set `which` its vertices span. False where not known.
+    bool SmallDrawTextureSpan(bool is_indexed, u32 which, Common::Vec2<f32>& low,
+                              Common::Vec2<f32>& high);
+    /// Bumped by every write of the lighting tables, for the hash kept of them
+    u32 lighting_lut_writes{};
     /// A triangle given vertex by vertex is drawn: the rules are told, none can leave it out
     void TellRulesOfImmediateDraw();
 
@@ -715,6 +740,57 @@ public:
     void SetWorkRules(VideoCore::WorkRules* rules) {
         work_rules = rules;
     }
+
+    /// Command lists sent again unchanged, whose draws were not made again (see
+    /// ProcessCmdList), since this was last asked: lists, draws left out, lists checked that
+    /// turned out different, results that could not be put back, results kept
+    /// How a recorded run of a list ended: kept or the run before was the same, different from
+    /// the run before, or the first reason it could not be put back
+    enum ListRepeatEnd : u32 {
+        Same,
+        Differed,
+        FirstRun,
+        ShadowOrFlipped,
+        AssemblerBusy,
+        ScissorExcluding,
+        FirstNotOverwriting,
+        FirstNotCovering,
+        OtherTarget,
+        OutsideArea,
+        DepthNotKept,
+        TooManyVertices,
+        IndexData,
+        VertexData,
+        ShadowTexture,
+        OwnDepthRead,
+        OwnColourRead,
+        OwnColourOutside,
+        TooManyTextureBytes,
+        TextureData,
+        Immediate,
+        Jumped,
+        NoDraws,
+        AssemblerAtEnd,
+        CaptureFailed,
+        NotFollowed,
+        BackedOff,
+        GsUniformInput,
+        GsBusyAtEnd,
+        ListRepeatEndCount,
+    };
+    struct ListRepeatFigures {
+        u32 repeated;
+        u32 draws_left_out;
+        u32 different;
+        u32 not_put_back;
+        u32 kept;
+        std::array<u32, ListRepeatEndCount> ends;
+        u32 verified;
+        u32 verified_different;
+    };
+    ListRepeatFigures TakeListRepeatFigures();
+    /// Forgets what is known of the lists (a save state was loaded, the renderer changed)
+    void ForgetListRepeats();
 
 private:
     Memory::MemorySystem& memory;

@@ -428,6 +428,19 @@ enum Experiment4 : std::uint32_t {
     /// whatever the game touches of it, as before, and not only where the emulated GPU writes
     /// it or a surface covers it (Memory::MemorySystem::Impl::BesideGpuWritten)
     LegacyGpuWrittenPages = 262144,
+    /// Every command list is drawn as it comes, as before, also one sent again unchanged whose
+    /// result could be put back (Pica::PicaCore::ProcessCmdList)
+    LegacyListRepeat = 524288,
+    /// Lighting tables that hold 0 or 1 in every entry are looked up as before, not put in the
+    /// shader as that value (Pica::Shader::LightConfig::FoldFlatTables)
+    LegacyFlatTables = 1048576,
+    /// Checking aid: every fourth list found unchanged is drawn after all, and what it draws is
+    /// compared with what would have been put back (differences in the log)
+    VerifyListRepeat = 2097152,
+    /// Measuring aid: textures of one or two channels (I8, A8, I4, A4, IA8, IA4, RG8) are not
+    /// sampled, an empty one stands in: what all their memory traffic costs, the most storing
+    /// them in fewer bytes could save (pictures wrong)
+    SkipNarrowTextures = 4194304,
 };
 
 /// A hold-up of the emulation asked for through `debug.azahar.stall`, as

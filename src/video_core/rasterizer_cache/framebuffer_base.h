@@ -74,7 +74,7 @@ public:
     explicit FramebufferHelper(RasterizerCache<T>* res_cache_, typename T::Framebuffer* fb_,
                                bool flip_rect, const Pica::RasterizerRegs& regs,
                                Common::Rectangle<u32> surfaces_rect)
-        : res_cache{res_cache_}, fb{fb_} {
+        : res_cache{res_cache_}, fb{fb_}, surfaces{surfaces_rect}, flipped{flip_rect} {
         const SurfaceScale scale = fb->Scaling();
         const u32 height = scale.GuestY(surfaces_rect.GetHeight());
 
@@ -172,6 +172,31 @@ public:
         return draw_rect;
     }
 
+    /// The rectangle of the surfaces an area of the target covers, as the draw rectangle is
+    /// worked out from the viewport: `area` is in the viewport's terms (GetViewportRect)
+    Common::Rectangle<u32> RectOf(Common::Rectangle<s32> area) const noexcept {
+        const SurfaceScale scale = fb->Scaling();
+        if (flipped) {
+            area = area.VerticalMirror(scale.GuestY(surfaces.GetHeight()));
+        }
+        const auto clamp_x = [this](s32 x) {
+            return static_cast<u32>(std::clamp<s32>(static_cast<s32>(surfaces.left) + x,
+                                                    surfaces.left, surfaces.right));
+        };
+        const auto clamp_y = [this](s32 y) {
+            return static_cast<u32>(std::clamp<s32>(static_cast<s32>(surfaces.bottom) + y,
+                                                    surfaces.bottom, surfaces.top));
+        };
+        return {clamp_x(scale.X(area.left)), clamp_y(scale.Y(area.top)),
+                clamp_x(scale.X(area.right)), clamp_y(scale.Y(area.bottom))};
+    }
+
+    /// Has the end of the helper count `rect` of the surfaces as drawn to, not the draw
+    /// rectangle (what is put back there without drawing, see RasterizerInterface)
+    void SetDrawRect(const Common::Rectangle<u32>& rect) noexcept {
+        draw_rect = rect;
+    }
+
     Common::Rectangle<s32> Scissor() const noexcept {
         return scissor_rect;
     }
@@ -183,6 +208,9 @@ public:
 private:
     RasterizerCache<T>* res_cache;
     typename T::Framebuffer* fb;
+    /// The rectangle of the surfaces the target is, and whether it is upside down in them
+    Common::Rectangle<u32> surfaces;
+    bool flipped{};
     Common::Rectangle<s32> scissor_rect;
     Common::Rectangle<u32> draw_rect;
     bool color_written{true};

@@ -763,10 +763,12 @@ void PipelineCache::UseTrivialGeometryShader() {
 void PipelineCache::UseFragmentShader(const Pica::RegsInternal& regs,
                                       const Pica::Shader::UserConfig& user,
                                       bool depth_from_viewport, bool host_scissor,
-                                      bool color_unused, u32 rows_from_top) {
+                                      bool color_unused, u32 rows_from_top, u32 flat_zero,
+                                      u32 flat_one) {
 
     auto res = curr_disk_cache->UseFragmentShader(regs, user, depth_from_viewport, host_scissor,
-                                                  color_unused, rows_from_top);
+                                                  color_unused, rows_from_top, flat_zero,
+                                                  flat_one);
 
     if (res.has_value()) {
         current_shaders[ProgramType::FS] = (*res).second;

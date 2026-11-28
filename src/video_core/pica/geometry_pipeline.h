@@ -44,6 +44,9 @@ public:
     /// Submits vertex attributes output from vertex shader
     void SubmitVertex(const AttributeBuffer& input);
 
+    /// Whether no vertices wait for the geometry shader (none is in use, or its input is empty)
+    bool IsEmpty() const;
+
 private:
     VertexHandler vertex_handler;
     ShaderEngine* shader_engine;

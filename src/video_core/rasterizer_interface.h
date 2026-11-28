@@ -9,6 +9,7 @@
 #include <functional>
 #include <optional>
 #include "common/common_types.h"
+#include "common/math_util.h"
 
 namespace Pica {
 struct OutputVertex;
@@ -92,6 +93,36 @@ public:
     /// with a draw that overwrites all of its area. Said again, with none, after it.
     virtual void NoteDrawVertexColour(
         [[maybe_unused]] const std::optional<std::array<u8, 4>>& colour) {}
+
+    /// Whether the two below do anything: a command list sent again unchanged then need not
+    /// be drawn again (Pica::PicaCore::ProcessCmdList)
+    virtual bool KeepsListResults() const {
+        return false;
+    }
+    /// Keeps under `slot` the colour and, with `depth`, the depth and stencil that the draws
+    /// left in `area` of the target the registers name now. `area` is in the terms of the
+    /// viewport (Pica::RasterizerRegs::GetViewportRect).
+    virtual bool CaptureListResult([[maybe_unused]] u32 slot,
+                                   [[maybe_unused]] const Common::Rectangle<s32>& area,
+                                   [[maybe_unused]] bool depth) {
+        return false;
+    }
+    /// Puts what was kept under `slot` back into `area` of the target the registers name now,
+    /// as the draws would have left it there, and has the target count as drawn to there.
+    /// False if it cannot (the target is no longer of that size or format).
+    virtual bool RestoreListResult([[maybe_unused]] u32 slot,
+                                   [[maybe_unused]] const Common::Rectangle<s32>& area,
+                                   [[maybe_unused]] bool depth) {
+        return false;
+    }
+    /// Lets go of what is kept under `slot`
+    virtual void ReleaseListResult([[maybe_unused]] u32 slot) {}
+    /// For checking: how many pixels of the colour in `area` of the target differ from what is
+    /// kept under `slot`, ~0 if they cannot be compared. Waits for the GPU.
+    virtual u32 VerifyListResult([[maybe_unused]] u32 slot,
+                                 [[maybe_unused]] const Common::Rectangle<s32>& area) {
+        return ~0u;
+    }
 
     virtual void LoadDefaultDiskResources(
         [[maybe_unused]] const std::atomic_bool& stop_loading,

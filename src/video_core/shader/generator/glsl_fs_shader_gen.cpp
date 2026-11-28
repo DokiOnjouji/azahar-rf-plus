@@ -649,6 +649,20 @@ void FragmentModule::WriteLighting() {
         }
     };
 
+    // A shared table's value times its scale; a table that holds 0 or 1 everywhere is that
+    // value, with no lookup (LightConfig::FoldFlatTables)
+    const auto scaled_lut_value = [&](const LutConfig& lut, LightingRegs::LightingSampler sampler,
+                                      u32 light_num) -> std::string {
+        if (lut.flat == LutConfig::FlatZero) {
+            return "0.0";
+        }
+        if (lut.flat == LutConfig::FlatOne) {
+            return fmt::format("{:#}", lut.GetScale());
+        }
+        return fmt::format("({:#} * {})", lut.GetScale(),
+                           get_lut_value(sampler, light_num, lut.type, lut.abs_input));
+    };
+
     // Write the code to emulate each enabled light
     for (u32 light_index = 0; light_index < lighting.src_num; ++light_index) {
         const auto& light_config = lighting.lights[light_index];
@@ -700,10 +714,14 @@ void FragmentModule::WriteLighting() {
         if (light_used && light_config.spot_atten_enable &&
             LightingRegs::IsLightingSamplerSupported(
                 lighting.config, LightingRegs::LightingSampler::SpotlightAttenuation)) {
-            const std::string value =
-                get_lut_value(LightingRegs::SpotlightAttenuationSampler(light_config.num),
-                              light_config.num, lighting.lut_sp.type, lighting.lut_sp.abs_input);
-            spot_atten = fmt::format("({:#} * {})", lighting.lut_sp.GetScale(), value);
+            if (light_config.spot_one) {
+                spot_atten = fmt::format("{:#}", lighting.lut_sp.GetScale());
+            } else {
+                const std::string value = get_lut_value(
+                    LightingRegs::SpotlightAttenuationSampler(light_config.num), light_config.num,
+                    lighting.lut_sp.type, lighting.lut_sp.abs_input);
+                spot_atten = fmt::format("({:#} * {})", lighting.lut_sp.GetScale(), value);
+            }
         }
 
         // If enabled, compute distance attenuation value
@@ -729,10 +747,8 @@ void FragmentModule::WriteLighting() {
             LightingRegs::IsLightingSamplerSupported(
                 lighting.config, LightingRegs::LightingSampler::Distribution0)) {
             // Lookup specular "distribution 0" LUT value
-            const std::string value =
-                get_lut_value(LightingRegs::LightingSampler::Distribution0, light_config.num,
-                              lighting.lut_d0.type, lighting.lut_d0.abs_input);
-            d0_lut_value = fmt::format("({:#} * {})", lighting.lut_d0.GetScale(), value);
+            d0_lut_value = scaled_lut_value(
+                lighting.lut_d0, LightingRegs::LightingSampler::Distribution0, light_config.num);
         }
         std::string specular_0 = fmt::format("({} * {}.specular_0)", d0_lut_value, light_src);
         if (light_config.geometric_factor_0) {
@@ -743,11 +759,10 @@ void FragmentModule::WriteLighting() {
         if (spec1_used && lighting.lut_rr.enable &&
             LightingRegs::IsLightingSamplerSupported(lighting.config,
                                                      LightingRegs::LightingSampler::ReflectRed)) {
-            std::string value =
-                get_lut_value(LightingRegs::LightingSampler::ReflectRed, light_config.num,
-                              lighting.lut_rr.type, lighting.lut_rr.abs_input);
-            value = fmt::format("({:#} * {})", lighting.lut_rr.GetScale(), value);
-            out += fmt::format("refl_value.r = {};\n", value);
+            out += fmt::format(
+                "refl_value.r = {};\n",
+                scaled_lut_value(lighting.lut_rr, LightingRegs::LightingSampler::ReflectRed,
+                                 light_config.num));
         } else {
             out += "refl_value.r = 1.0;\n";
         }
@@ -756,11 +771,10 @@ void FragmentModule::WriteLighting() {
         if (spec1_used && lighting.lut_rg.enable &&
             LightingRegs::IsLightingSamplerSupported(lighting.config,
                                                      LightingRegs::LightingSampler::ReflectGreen)) {
-            std::string value =
-                get_lut_value(LightingRegs::LightingSampler::ReflectGreen, light_config.num,
-                              lighting.lut_rg.type, lighting.lut_rg.abs_input);
-            value = fmt::format("({:#} * {})", lighting.lut_rg.GetScale(), value);
-            out += fmt::format("refl_value.g = {};\n", value);
+            out += fmt::format(
+                "refl_value.g = {};\n",
+                scaled_lut_value(lighting.lut_rg, LightingRegs::LightingSampler::ReflectGreen,
+                                 light_config.num));
         } else {
             out += "refl_value.g = refl_value.r;\n";
         }
@@ -769,11 +783,10 @@ void FragmentModule::WriteLighting() {
         if (spec1_used && lighting.lut_rb.enable &&
             LightingRegs::IsLightingSamplerSupported(lighting.config,
                                                      LightingRegs::LightingSampler::ReflectBlue)) {
-            std::string value =
-                get_lut_value(LightingRegs::LightingSampler::ReflectBlue, light_config.num,
-                              lighting.lut_rb.type, lighting.lut_rb.abs_input);
-            value = fmt::format("({:#} * {})", lighting.lut_rb.GetScale(), value);
-            out += fmt::format("refl_value.b = {};\n", value);
+            out += fmt::format(
+                "refl_value.b = {};\n",
+                scaled_lut_value(lighting.lut_rb, LightingRegs::LightingSampler::ReflectBlue,
+                                 light_config.num));
         } else {
             out += "refl_value.b = refl_value.r;\n";
         }
@@ -784,10 +797,8 @@ void FragmentModule::WriteLighting() {
             LightingRegs::IsLightingSamplerSupported(
                 lighting.config, LightingRegs::LightingSampler::Distribution1)) {
             // Lookup specular "distribution 1" LUT value
-            const std::string value =
-                get_lut_value(LightingRegs::LightingSampler::Distribution1, light_config.num,
-                              lighting.lut_d1.type, lighting.lut_d1.abs_input);
-            d1_lut_value = fmt::format("({:#} * {})", lighting.lut_d1.GetScale(), value);
+            d1_lut_value = scaled_lut_value(
+                lighting.lut_d1, LightingRegs::LightingSampler::Distribution1, light_config.num);
         }
         std::string specular_1 =
             fmt::format("({} * refl_value * {}.specular_1)", d1_lut_value, light_src);
@@ -801,10 +812,8 @@ void FragmentModule::WriteLighting() {
             LightingRegs::IsLightingSamplerSupported(lighting.config,
                                                      LightingRegs::LightingSampler::Fresnel)) {
             // Lookup fresnel LUT value
-            std::string value =
-                get_lut_value(LightingRegs::LightingSampler::Fresnel, light_config.num,
-                              lighting.lut_fr.type, lighting.lut_fr.abs_input);
-            value = fmt::format("({:#} * {})", lighting.lut_fr.GetScale(), value);
+            const std::string value = scaled_lut_value(
+                lighting.lut_fr, LightingRegs::LightingSampler::Fresnel, light_config.num);
 
             // Enabled for diffuse lighting alpha component
             if (lighting.enable_primary_alpha) {

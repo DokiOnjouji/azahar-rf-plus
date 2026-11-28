@@ -785,6 +785,9 @@ public:
     void TrackGpuReferences(bool track);
     void NoteGpuReference(PAddr addr, u32 size, GpuReference kind = GpuReference::Other);
     void NoteGpuWritten(PAddr addr, u32 size);
+    /// Decoder thread: a sum of how often the emulated GPU wrote the pages of a stretch (what
+    /// NoteGpuWritten was told), which changes whenever it writes any of them
+    u32 GpuWriteCount(PAddr addr, u32 size) const;
     /// Decoder thread: whether what it is on is a transfer or copy, and not a command list.
     /// What is noted as read is armed again only for commands of that kind.
     void SetGpuReader(bool transfer);

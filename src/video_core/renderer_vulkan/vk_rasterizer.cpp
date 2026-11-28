@@ -1136,6 +1136,225 @@ void RasterizerVulkan::NoteDrawOverwrites(bool color, bool depth) {
     next_draw_overwrites_depth = depth;
 }
 
+bool RasterizerVulkan::KeepsListResults() const {
+    return (Common::TraceMarkers::Experiments4() & Common::TraceMarkers::LegacyListRepeat) == 0;
+}
+
+void RasterizerVulkan::RetireListImage(std::unique_ptr<Surface>& image) {
+    if (!retired_list_images.empty()) {
+        const u64 free_tick = runtime.GetResourceFreeTick();
+        std::erase_if(retired_list_images,
+                      [free_tick](const auto& entry) { return free_tick > entry.second; });
+    }
+    if (image) {
+        retired_list_images.emplace_back(std::move(image), runtime.GetResourceTick());
+    }
+}
+
+void RasterizerVulkan::ReleaseListResult(u32 slot) {
+    if (slot < kept_list_results.size()) {
+        RetireListImage(kept_list_results[slot].color);
+        RetireListImage(kept_list_results[slot].depth);
+    }
+}
+
+u32 RasterizerVulkan::VerifyListResult(u32 slot, const Common::Rectangle<s32>& area) {
+    if (slot >= kept_list_results.size() || !kept_list_results[slot].color) {
+        return ~0u;
+    }
+    auto fb_helper = res_cache.GetFramebufferSurfaces(true, false);
+    fb_helper.SetWrittenAttachments(false, false);
+    const Framebuffer* framebuffer = fb_helper.Framebuffer();
+    if (!framebuffer->color_id || framebuffer->Samples() > 1) {
+        return ~0u;
+    }
+    const Common::Rectangle<u32> rect = fb_helper.RectOf(area);
+    Surface& kept = *kept_list_results[slot].color;
+    Surface& target = res_cache.GetSurface(framebuffer->color_id);
+    if (kept.pixel_format != target.pixel_format || kept.width != rect.GetWidth() ||
+        kept.height != rect.GetHeight()) {
+        return ~0u;
+    }
+    // What the draws left, as an image of the kept one's size
+    if (!verify_image || verify_image->pixel_format != kept.pixel_format ||
+        verify_image->width != kept.width || verify_image->height != kept.height) {
+        VideoCore::SurfaceParams params;
+        params.width = kept.width;
+        params.height = kept.height;
+        params.stride = params.width;
+        params.levels = 1;
+        params.pixel_format = kept.pixel_format;
+        params.type = kept.type;
+        params.UpdateParams();
+        RetireListImage(verify_image);
+        verify_image = std::make_unique<Surface>(runtime, params);
+    }
+    const VideoCore::TextureCopy copy = {
+        .src_level = framebuffer->color_level,
+        .dst_level = 0,
+        .src_layer = 0,
+        .dst_layer = 0,
+        .src_offset = {rect.left, rect.bottom},
+        .dst_offset = {0, 0},
+        .extent = {rect.GetWidth(), rect.GetHeight()},
+    };
+    if (!runtime.CopyTextures(target, *verify_image, copy)) {
+        return ~0u;
+    }
+    // Both read back in stripes of rows the download buffer holds, and compared
+    const u32 bytes_per_pixel = kept.GetInternalBytesPerPixel();
+    const u32 row_bytes = kept.width * bytes_per_pixel;
+    const u32 rows_at_once = std::max<u32>(1, (4u << 20) / row_bytes);
+    std::vector<u8> kept_bytes;
+    u32 differing = 0;
+    for (u32 row = 0; row < kept.height; row += rows_at_once) {
+        const u32 rows = std::min(rows_at_once, kept.height - row);
+        const u32 bytes = rows * row_bytes;
+        const Common::Rectangle<u32> stripe{0, row + rows, kept.width, row};
+        const auto read = [&](Surface& image, std::vector<u8>& out) {
+            const VideoCore::StagingData staging = runtime.FindStaging(bytes, false);
+            image.Download({staging.offset, bytes, stripe, 0}, staging, true);
+            runtime.InvalidateStaging(staging);
+            out.assign(staging.mapped.begin(), staging.mapped.begin() + bytes);
+        };
+        std::vector<u8> drawn_bytes;
+        read(kept, kept_bytes);
+        read(*verify_image, drawn_bytes);
+        for (u32 at = 0; at < bytes; at += bytes_per_pixel) {
+            if (std::memcmp(&kept_bytes[at], &drawn_bytes[at], bytes_per_pixel) != 0) {
+                differing++;
+            }
+        }
+    }
+    return differing;
+}
+
+bool RasterizerVulkan::CaptureListResult(u32 slot, const Common::Rectangle<s32>& area,
+                                         bool depth) {
+    if (slot >= kept_list_results.size()) {
+        return false;
+    }
+    auto fb_helper = res_cache.GetFramebufferSurfaces(true, depth);
+    // Nothing is drawn here: the target stays as the draws left it
+    fb_helper.SetWrittenAttachments(false, false);
+    const Framebuffer* framebuffer = fb_helper.Framebuffer();
+    if (!framebuffer->color_id || (depth && !framebuffer->depth_id) ||
+        framebuffer->Samples() > 1) {
+        return false;
+    }
+    const Common::Rectangle<u32> rect = fb_helper.RectOf(area);
+    if (rect.GetWidth() == 0 || rect.GetHeight() == 0) {
+        return false;
+    }
+    // What is kept stays within a budget: at a high resolution scale one screen is tens of MiB
+    constexpr u64 BUDGET = 96 * 1024 * 1024;
+    u64 held = u64{rect.GetWidth()} * rect.GetHeight() * 4 * (depth ? 2 : 1);
+    for (u32 other = 0; other < kept_list_results.size(); other++) {
+        for (const auto* image : {kept_list_results[other].color.get(),
+                                  kept_list_results[other].depth.get()}) {
+            if (other != slot && image != nullptr) {
+                held += u64{image->width} * image->height * 4;
+            }
+        }
+    }
+    if (held > BUDGET) {
+        return false;
+    }
+    KeptListResult& kept = kept_list_results[slot];
+    const auto keep = [&](VideoCore::SurfaceId id, u32 level, std::unique_ptr<Surface>& image) {
+        Surface& surface = res_cache.GetSurface(id);
+        if (!image || image->pixel_format != surface.pixel_format ||
+            image->width != rect.GetWidth() || image->height != rect.GetHeight()) {
+            // An image of the area's size in the host's pixels, of no guest memory
+            VideoCore::SurfaceParams params;
+            params.width = rect.GetWidth();
+            params.height = rect.GetHeight();
+            params.stride = params.width;
+            params.levels = 1;
+            params.pixel_format = surface.pixel_format;
+            params.type = surface.type;
+            params.UpdateParams();
+            RetireListImage(image);
+            image = std::make_unique<Surface>(runtime, params);
+        }
+        const VideoCore::TextureCopy copy = {
+            .src_level = level,
+            .dst_level = 0,
+            .src_layer = 0,
+            .dst_layer = 0,
+            .src_offset = {rect.left, rect.bottom},
+            .dst_offset = {0, 0},
+            .extent = {rect.GetWidth(), rect.GetHeight()},
+        };
+        return runtime.CopyTextures(surface, *image, copy);
+    };
+    if (!keep(framebuffer->color_id, framebuffer->color_level, kept.color)) {
+        ReleaseListResult(slot);
+        return false;
+    }
+    if (depth) {
+        if (!keep(framebuffer->depth_id, framebuffer->depth_level, kept.depth)) {
+            ReleaseListResult(slot);
+            return false;
+        }
+    } else {
+        RetireListImage(kept.depth);
+    }
+    CITRA_FRAME_DUMP("  vk list result kept: {}x{} at {},{}", rect.GetWidth(), rect.GetHeight(),
+                     rect.left, rect.bottom);
+    return true;
+}
+
+bool RasterizerVulkan::RestoreListResult(u32 slot, const Common::Rectangle<s32>& area,
+                                         bool depth) {
+    if (slot >= kept_list_results.size()) {
+        return false;
+    }
+    KeptListResult& kept = kept_list_results[slot];
+    if (!kept.color || (depth && !kept.depth)) {
+        return false;
+    }
+    auto fb_helper = res_cache.GetFramebufferSurfaces(true, depth);
+    fb_helper.SetWrittenAttachments(false, false);
+    const Framebuffer* framebuffer = fb_helper.Framebuffer();
+    if (!framebuffer->color_id || (depth && !framebuffer->depth_id) ||
+        framebuffer->Samples() > 1) {
+        return false;
+    }
+    const Common::Rectangle<u32> rect = fb_helper.RectOf(area);
+    const auto fits = [&](const std::unique_ptr<Surface>& image, VideoCore::SurfaceId id) {
+        const Surface& surface = res_cache.GetSurface(id);
+        return image->pixel_format == surface.pixel_format &&
+               image->width == rect.GetWidth() && image->height == rect.GetHeight();
+    };
+    if (!fits(kept.color, framebuffer->color_id) ||
+        (depth && !fits(kept.depth, framebuffer->depth_id))) {
+        return false;
+    }
+    const auto put_back = [&](VideoCore::SurfaceId id, u32 level, Surface& image) {
+        const VideoCore::TextureCopy copy = {
+            .src_level = 0,
+            .dst_level = level,
+            .src_layer = 0,
+            .dst_layer = 0,
+            .src_offset = {0, 0},
+            .dst_offset = {rect.left, rect.bottom},
+            .extent = {rect.GetWidth(), rect.GetHeight()},
+        };
+        return runtime.CopyTextures(image, res_cache.GetSurface(id), copy);
+    };
+    if (!put_back(framebuffer->color_id, framebuffer->color_level, *kept.color) ||
+        (depth && !put_back(framebuffer->depth_id, framebuffer->depth_level, *kept.depth))) {
+        return false;
+    }
+    // The area counts as drawn to, as it would after the draws
+    fb_helper.SetDrawRect(rect);
+    fb_helper.SetWrittenAttachments(true, depth);
+    CITRA_FRAME_DUMP("  vk list result put back: {}x{} at {},{}", rect.GetWidth(),
+                     rect.GetHeight(), rect.left, rect.bottom);
+    return true;
+}
+
 bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
     MICROPROFILE_SCOPE(Vulkan_Drawing);
     SyncDrawState();
@@ -1302,13 +1521,22 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
         !write_color_fb && !shadow_rendering &&
         (alpha_test.enable == 0 || alpha_test.func == Pica::FramebufferRegs::CompareFunc::Always) &&
         (Common::TraceMarkers::Experiments() & Common::TraceMarkers::LegacyColourlessShader) == 0;
+    // The lighting tables first: those that hold 0 or 1 throughout are put in the shader
+    SyncAndUploadLUTsLF();
+    const bool fold_tables =
+        !regs.lighting.disable &&
+        (Common::TraceMarkers::Experiments4() & Common::TraceMarkers::LegacyFlatTables) == 0;
+    const u64 flat_tables =
+        fold_tables ? u64{lut_flat_zero} | (u64{lut_flat_one} << 32) : u64{0};
     if (site_matches && site->has_fs && site->fs_depth_from_viewport == depth_range.has_value() &&
         site->fs_host_scissor == host_scissor && site->fs_color_unused == color_unused &&
-        site->fs_rows_from_top == rows_from_top) {
+        site->fs_rows_from_top == rows_from_top && site->fs_flat_tables == flat_tables) {
         pipeline_cache.RestoreShader(ProgramType::FS, site->fs);
     } else {
         pipeline_cache.UseFragmentShader(regs, user_config, depth_range.has_value(), host_scissor,
-                                         color_unused, rows_from_top);
+                                         color_unused, rows_from_top,
+                                         static_cast<u32>(flat_tables),
+                                         static_cast<u32>(flat_tables >> 32));
         if (site) {
             site->fs = pipeline_cache.ChosenFor(ProgramType::FS);
             site->has_fs = true;
@@ -1316,15 +1544,39 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
             site->fs_host_scissor = host_scissor;
             site->fs_color_unused = color_unused;
             site->fs_rows_from_top = static_cast<u8>(rows_from_top);
+            site->fs_flat_tables = flat_tables;
         }
     }
     pipeline_info.dynamic_info.depth_min = depth_range ? depth_range->min_depth : 0.f;
     pipeline_info.dynamic_info.depth_max = depth_range ? depth_range->max_depth : 1.f;
+    if (Common::Hitches::IsEnabled()) [[unlikely]] {
+        // Measuring: what differs in the key of the fragment shader where it changes
+        const u64 fs_hash = pipeline_cache.ChosenFor(ProgramType::FS).hash;
+        if (fs_hash != census_fs_hash) {
+            census_fs_hash = fs_hash;
+            Pica::Shader::FSConfig fs{regs};
+            fs.lighting.FoldFlatTables(static_cast<u32>(flat_tables),
+                                       static_cast<u32>(flat_tables >> 32));
+            fs.framebuffer.depth_from_viewport.Assign(depth_range.has_value());
+            fs.texture.rows_from_top.Assign(rows_from_top);
+            if (host_scissor && fs.framebuffer.scissor_test_mode ==
+                                    Pica::RasterizerRegs::ScissorMode::Include) {
+                fs.framebuffer.scissor_test_mode.Assign(
+                    Pica::RasterizerRegs::ScissorMode::Disabled);
+            }
+            if (color_unused) {
+                fs.KeepDepthOnly();
+            }
+            NoteFragmentShaderChange(fs);
+        }
+    }
 
     // Sync the LUTs within the texture buffer
     SyncAndUploadLUTs();
-    SyncAndUploadLUTsLF();
     UploadUniforms(accelerate);
+    if (!regs.lighting.disable) {
+        CountLightingLookups(static_cast<u64>(draw_rect.GetWidth()) * draw_rect.GetHeight());
+    }
 
     // Begin rendering
     CITRA_FRAME_DUMP("  vk draw rect {},{} {}x{}", draw_rect.left, draw_rect.bottom,
@@ -1582,6 +1834,18 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
         if ((Common::TraceMarkers::Experiments4() & Common::TraceMarkers::SkipEtcTextures) &&
             (surface.pixel_format == VideoCore::PixelFormat::ETC1 ||
              surface.pixel_format == VideoCore::PixelFormat::ETC1A4)) [[unlikely]] {
+            Surface& null_surface = res_cache.GetSurface(VideoCore::NULL_SURFACE_ID);
+            bind(texture_index, null_surface.ImageView(), sampler.Handle());
+            continue;
+        }
+        if ((Common::TraceMarkers::Experiments4() & Common::TraceMarkers::SkipNarrowTextures) &&
+            (surface.pixel_format == VideoCore::PixelFormat::IA8 ||
+             surface.pixel_format == VideoCore::PixelFormat::RG8 ||
+             surface.pixel_format == VideoCore::PixelFormat::I8 ||
+             surface.pixel_format == VideoCore::PixelFormat::A8 ||
+             surface.pixel_format == VideoCore::PixelFormat::IA4 ||
+             surface.pixel_format == VideoCore::PixelFormat::I4 ||
+             surface.pixel_format == VideoCore::PixelFormat::A4)) [[unlikely]] {
             Surface& null_surface = res_cache.GetSurface(VideoCore::NULL_SURFACE_ID);
             bind(texture_index, null_surface.ImageView(), sampler.Handle());
             continue;
@@ -1886,6 +2150,171 @@ void RasterizerVulkan::MakeSoftwareVertexLayout() {
     }
 }
 
+void RasterizerVulkan::NoteFragmentShaderChange(const Pica::Shader::FSConfig& fs) {
+    if (!census_fs_previous) {
+        census_fs_previous.emplace(fs);
+        return;
+    }
+    const Pica::Shader::FSConfig& before = *census_fs_previous;
+    const auto same = [](const auto& a, const auto& b) {
+        return std::memcmp(&a, &b, sizeof(a)) == 0;
+    };
+    // The parts of the key, as counted (FragmentShaderChanges)
+    constexpr u32 SINGLE_LEVEL = 0x7u << 17;
+    constexpr u32 ROWS_FROM_TOP = 0x7u << 21;
+    constexpr u32 HARDWARE_LOD = 1u << 20;
+    constexpr u16 ZERO_BITS = 0x7C00; // specular 0, specular 1, diffuse, ambient zero; spot one
+    std::array<bool, FragmentShaderChanges::PARTS> differs{};
+    differs[0] = !same(fs.framebuffer, before.framebuffer);
+    differs[1] = ((fs.texture.raw ^ before.texture.raw) &
+                  ~(SINGLE_LEVEL | ROWS_FROM_TOP | HARDWARE_LOD)) != 0;
+    differs[2] = ((fs.texture.raw ^ before.texture.raw) & SINGLE_LEVEL) != 0;
+    differs[3] = ((fs.texture.raw ^ before.texture.raw) & ROWS_FROM_TOP) != 0;
+    differs[4] = !same(fs.texture.texture_border_color, before.texture.texture_border_color) ||
+                 !same(fs.texture.requested_wrap, before.texture.requested_wrap);
+    differs[5] = !same(fs.texture.tev_stages, before.texture.tev_stages);
+    const auto& l = fs.lighting;
+    const auto& lb = before.lighting;
+    differs[6] = l.raw != lb.raw || !same(l.lut_d0, lb.lut_d0) || !same(l.lut_d1, lb.lut_d1) ||
+                 !same(l.lut_sp, lb.lut_sp) || !same(l.lut_fr, lb.lut_fr) ||
+                 !same(l.lut_rr, lb.lut_rr) || !same(l.lut_rg, lb.lut_rg) ||
+                 !same(l.lut_rb, lb.lut_rb);
+    for (u32 i = 0; i < l.lights.size(); i++) {
+        differs[7] = differs[7] || ((l.lights[i].raw ^ lb.lights[i].raw) & ~ZERO_BITS) != 0;
+        differs[8] = differs[8] || ((l.lights[i].raw ^ lb.lights[i].raw) & ZERO_BITS) != 0;
+    }
+    differs[9] = !same(fs.proctex, before.proctex);
+    differs[10] = ((fs.texture.raw ^ before.texture.raw) & HARDWARE_LOD) != 0;
+    const u32 count = static_cast<u32>(std::ranges::count(differs, true));
+    fs_changes.changes++;
+    for (u32 part = 0; part < differs.size(); part++) {
+        if (differs[part]) {
+            fs_changes.differs[part]++;
+            if (count == 1) {
+                fs_changes.only[part]++;
+            }
+        }
+    }
+    census_fs_previous.emplace(fs);
+}
+
+void RasterizerVulkan::CountLightingLookups(u64 pixels) {
+    using Sampler = Pica::LightingRegs::LightingSampler;
+    const auto& regs = pica.regs.internal.lighting;
+    // The lookups the shader makes: what flat tables leave of them too
+    Pica::Shader::LightConfig lighting{regs};
+    if ((Common::TraceMarkers::Experiments4() & Common::TraceMarkers::LegacyFlatTables) == 0) {
+        lighting.FoldFlatTables(lut_flat_zero, lut_flat_one);
+    }
+    using LutConfig = Pica::Shader::LutConfig;
+    const auto supported = [&](Sampler sampler) {
+        return Pica::LightingRegs::IsLightingSamplerSupported(lighting.config, sampler);
+    };
+    // The tables as counted: D0, D1, SP, FR, RB, RG, RR, DA
+    enum Table : u32 { D0, D1, SP, FR, RB, RG, RR, DA };
+    auto& counts = lighting_lookups;
+    counts.lit_draws++;
+    counts.lit_pixels += pixels;
+    std::array<u32, 64> light_free;
+    light_free.fill(~0u);
+    u32 light_free_count = 0;
+    for (u32 light_index = 0; light_index < lighting.src_num; ++light_index) {
+        const auto& light = lighting.lights[light_index];
+        const u32 num = light.num;
+        const bool spec0 = !light.specular_0_zero;
+        const bool spec1 = !light.specular_1_zero;
+        const bool used = spec0 || spec1 || !light.diffuse_zero || !light.ambient_zero;
+        struct Lookup {
+            Table table;
+            u32 lut;
+            const LutConfig* config{};
+        };
+        std::array<Lookup, 8> lookups;
+        u32 count = 0;
+        const auto looked_up = [&](const LutConfig& lut, Sampler sampler) {
+            return lut.enable && supported(sampler) && lut.flat == LutConfig::FlatNone;
+        };
+        const bool fresnel = light_index == lighting.src_num - 1 &&
+                             looked_up(lighting.lut_fr, Sampler::Fresnel) &&
+                             (lighting.enable_primary_alpha || lighting.enable_secondary_alpha);
+        if (fresnel) {
+            lookups[count++] = {FR, static_cast<u32>(Sampler::Fresnel), &lighting.lut_fr};
+        }
+        const u32 light_first = count;
+        if (used && light.dist_atten_enable) {
+            lookups[count++] = {
+                DA, static_cast<u32>(Pica::LightingRegs::DistanceAttenuationSampler(num))};
+        }
+        if (used && light.spot_atten_enable && !light.spot_one &&
+            supported(Sampler::SpotlightAttenuation)) {
+            lookups[count++] = {
+                SP, static_cast<u32>(Pica::LightingRegs::SpotlightAttenuationSampler(num)),
+                &lighting.lut_sp};
+        }
+        const u32 spec0_first = count;
+        if (spec0 && looked_up(lighting.lut_d0, Sampler::Distribution0)) {
+            lookups[count++] = {D0, static_cast<u32>(Sampler::Distribution0), &lighting.lut_d0};
+        }
+        const u32 spec1_first = count;
+        if (spec1 && looked_up(lighting.lut_rr, Sampler::ReflectRed)) {
+            lookups[count++] = {RR, static_cast<u32>(Sampler::ReflectRed), &lighting.lut_rr};
+        }
+        if (spec1 && looked_up(lighting.lut_rg, Sampler::ReflectGreen)) {
+            lookups[count++] = {RG, static_cast<u32>(Sampler::ReflectGreen), &lighting.lut_rg};
+        }
+        if (spec1 && looked_up(lighting.lut_rb, Sampler::ReflectBlue)) {
+            lookups[count++] = {RB, static_cast<u32>(Sampler::ReflectBlue), &lighting.lut_rb};
+        }
+        if (spec1 && looked_up(lighting.lut_d1, Sampler::Distribution1)) {
+            lookups[count++] = {D1, static_cast<u32>(Sampler::Distribution1), &lighting.lut_d1};
+        }
+        const auto zero = [&](u32 i) { return lut_flat_value[lookups[i].lut] == 0; };
+        // A flat zero in an attenuation zeroes the whole light, in D0 the first specular
+        // term, in D1 (or in the red reflection where green and blue take it) the second
+        bool light_zero = false;
+        for (u32 i = light_first; i < spec0_first; i++) {
+            light_zero = light_zero || zero(i);
+        }
+        bool spec1_zero = false;
+        for (u32 i = spec1_first; i < count; i++) {
+            const Table table = lookups[i].table;
+            spec1_zero = spec1_zero || (zero(i) && (table == D1 || (table == RR &&
+                                                    !lighting.lut_rg.enable &&
+                                                    !lighting.lut_rb.enable)));
+        }
+        for (u32 i = 0; i < count; i++) {
+            const Lookup& lookup = lookups[i];
+            counts.lookups += pixels;
+            counts.by_table[lookup.table] += pixels;
+            if (lut_flat_value[lookup.lut] >= 0) {
+                counts.flat += pixels;
+                counts.flat_by_table[lookup.table] += pixels;
+            }
+            const bool needless = (i >= light_first && light_zero) ||
+                                  (i >= spec0_first && i < spec1_first && zero(i)) ||
+                                  (i >= spec1_first && spec1_zero);
+            if (needless) {
+                counts.needless += pixels;
+            }
+            // By what the table is looked up; normal and view alone give every light the
+            // same value of a shared table: a lookup made again for a later light is a repeat
+            const u32 input =
+                lookup.config ? static_cast<u32>(lookup.config->type.Value()) : 7;
+            counts.by_input[std::min<u32>(input, 7)] += pixels;
+            if (input == static_cast<u32>(Pica::LightingRegs::LightingLutInput::NV)) {
+                const bool abs = lookup.config->abs_input != 0;
+                const u32 key = lookup.lut | (abs ? 0x100 : 0) |
+                                (abs && light.two_sided_diffuse ? 0x200 : 0);
+                if (std::ranges::find(light_free, key) != light_free.end()) {
+                    counts.repeated += pixels;
+                } else if (light_free_count < light_free.size()) {
+                    light_free[light_free_count++] = key;
+                }
+            }
+        }
+    }
+}
+
 void RasterizerVulkan::SyncAndUploadLUTsLF() {
     constexpr std::size_t max_size =
         sizeof(Common::Vec2f) * 256 * Pica::LightingRegs::NumLightingSampler +
@@ -1910,9 +2339,18 @@ void RasterizerVulkan::SyncAndUploadLUTsLF() {
 
         Common::Vec2f* new_data = reinterpret_cast<Common::Vec2f*>(buffer + bytes_used);
         const auto& source_lut = pica.lighting.luts[index];
+        bool flat = true;
         for (u32 i = 0; i < source_lut.size(); i++) {
             new_data[i] = {source_lut[i].ToFloat(), source_lut[i].DiffToFloat()};
+            flat = flat && source_lut[i].difference == 0 &&
+                   source_lut[i].value == source_lut[0].value;
         }
+        lut_flat_value[index] = flat ? static_cast<s32>(source_lut[0].value.Value()) : -1;
+        const u32 bit = 1u << index;
+        lut_flat_zero = flat && source_lut[0].value == 0 ? lut_flat_zero | bit
+                                                         : lut_flat_zero & ~bit;
+        lut_flat_one = flat && source_lut[0].value == 4095 ? lut_flat_one | bit
+                                                           : lut_flat_one & ~bit;
         fs_data.lighting_lut_offset[index / 4][index % 4] =
             static_cast<int>((offset + bytes_used) / sizeof(Common::Vec2f));
         fs_data_dirty = true;

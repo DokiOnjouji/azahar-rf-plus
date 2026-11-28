@@ -237,6 +237,95 @@ LightConfig::LightConfig(const Pica::LightingRegs& regs) {
     }
 }
 
+void LightConfig::FoldFlatTables(u32 zero, u32 one) {
+    if (!enable || (zero | one) == 0) {
+        return;
+    }
+    using Sampler = Pica::LightingRegs::LightingSampler;
+    using Regs = Pica::LightingRegs;
+    const auto supported = [&](Sampler sampler) {
+        return Regs::IsLightingSamplerSupported(config, sampler);
+    };
+    const auto bit = [](u32 mask, u32 table) { return ((mask >> table) & 1) != 0; };
+
+    // The tables the lights share: a flat one is a constant, what it is looked up by goes
+    const auto fold = [&](LutConfig& lut, Sampler sampler) {
+        const u32 table = static_cast<u32>(sampler);
+        if (!lut.enable || !supported(sampler)) {
+            return;
+        }
+        if (bit(zero, table)) {
+            lut.flat.Assign(LutConfig::FlatZero);
+        } else if (bit(one, table)) {
+            lut.flat.Assign(LutConfig::FlatOne);
+        } else {
+            return;
+        }
+        lut.abs_input.Assign(0);
+        lut.type.Assign(Pica::LightingRegs::LightingLutInput::NH);
+    };
+    fold(lut_d0, Sampler::Distribution0);
+    fold(lut_d1, Sampler::Distribution1);
+    fold(lut_fr, Sampler::Fresnel);
+    fold(lut_rr, Sampler::ReflectRed);
+    fold(lut_rg, Sampler::ReflectGreen);
+    fold(lut_rb, Sampler::ReflectBlue);
+
+    // The first specular term is D0 times a colour, the second D1 times the reflection, whose
+    // green and blue are the red one's where they are not looked up
+    const bool d0_zero = lut_d0.flat == LutConfig::FlatZero;
+    const bool rr_zero = lut_rr.flat == LutConfig::FlatZero;
+    const bool rg_zero = lut_rg.enable && supported(Sampler::ReflectGreen)
+                             ? lut_rg.flat == LutConfig::FlatZero
+                             : rr_zero;
+    const bool rb_zero = lut_rb.enable && supported(Sampler::ReflectBlue)
+                             ? lut_rb.flat == LutConfig::FlatZero
+                             : rr_zero;
+    const bool spec1_zero = lut_d1.flat == LutConfig::FlatZero || (rr_zero && rg_zero && rb_zero);
+
+    // Both attenuations scale every term of their light
+    const auto zero_light = [](Light& light) {
+        light.specular_0_zero.Assign(1);
+        light.specular_1_zero.Assign(1);
+        light.diffuse_zero.Assign(1);
+        light.ambient_zero.Assign(1);
+        light.dist_atten_enable.Assign(0);
+        light.spot_atten_enable.Assign(0);
+        light.spot_one.Assign(0);
+    };
+    for (u32 light_index = 0; light_index < src_num; ++light_index) {
+        Light& light = lights[light_index];
+        const u32 num = light.num;
+        if (d0_zero) {
+            light.specular_0_zero.Assign(1);
+        }
+        if (spec1_zero) {
+            light.specular_1_zero.Assign(1);
+        }
+        if (light.dist_atten_enable) {
+            const u32 table = static_cast<u32>(Regs::DistanceAttenuationSampler(num));
+            if (bit(zero, table)) {
+                zero_light(light);
+            } else if (bit(one, table)) {
+                // The attenuation is the table's value itself
+                light.dist_atten_enable.Assign(0);
+            }
+        }
+        if (light.spot_atten_enable && supported(Sampler::SpotlightAttenuation)) {
+            const u32 table = static_cast<u32>(Regs::SpotlightAttenuationSampler(num));
+            if (bit(zero, table)) {
+                zero_light(light);
+            } else if (bit(one, table)) {
+                if (lut_sp.GetScale() == 1.f) {
+                    light.spot_atten_enable.Assign(0);
+                } else {
+                    light.spot_one.Assign(1);
+                }
+            }
+        }
+    }
+}
+
 ProcTexConfig::ProcTexConfig(const Pica::TexturingRegs& regs) {
     if (!regs.main_config.texture3_enable) {
         return;

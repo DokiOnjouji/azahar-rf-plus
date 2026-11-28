@@ -1993,6 +1993,24 @@ void RendererVulkan::ReportGpuTime() {
         for (std::size_t i = 0; i < counts.state_differs.size(); i++) {
             report_switches.state_differs[i] += counts.state_differs[i];
         }
+        const auto changes = rasterizer.TakeFragmentShaderChanges();
+        report_fs_changes.changes += changes.changes;
+        for (u32 i = 0; i < changes.differs.size(); i++) {
+            report_fs_changes.differs[i] += changes.differs[i];
+            report_fs_changes.only[i] += changes.only[i];
+        }
+        const auto lookups = rasterizer.TakeLightingLookups();
+        report_lookups.lit_draws += lookups.lit_draws;
+        report_lookups.lit_pixels += lookups.lit_pixels;
+        report_lookups.lookups += lookups.lookups;
+        report_lookups.flat += lookups.flat;
+        report_lookups.needless += lookups.needless;
+        report_lookups.repeated += lookups.repeated;
+        for (std::size_t i = 0; i < lookups.by_table.size(); i++) {
+            report_lookups.by_table[i] += lookups.by_table[i];
+            report_lookups.flat_by_table[i] += lookups.flat_by_table[i];
+            report_lookups.by_input[i] += lookups.by_input[i];
+        }
     }
     for (const GpuPassMeter::Sum& sum : renderpass_cache.TakePassTimes()) {
         const auto same = std::ranges::find_if(reported_passes, [&](const auto& one) {
@@ -2062,6 +2080,56 @@ void RendererVulkan::ReportGpuTime() {
                  per(counts.both_new));
     }
     report_switches = {};
+    if (const auto& changes = report_fs_changes; changes.changes != 0) {
+        static constexpr std::array<std::string_view, 11> parts{
+            "framebuffer", "texture bits",   "single level", "rows from top",
+            "border/wrap", "combiner",       "lighting",     "lights",
+            "light zeros", "proctex",        "hardware lod"};
+        std::string text;
+        for (u32 i = 0; i < parts.size(); i++) {
+            if (changes.differs[i] != 0) {
+                text += fmt::format(" {} {:.1f} ({:.1f} alone)", parts[i],
+                                    static_cast<double>(changes.differs[i]) / REPORT_VBLANKS,
+                                    static_cast<double>(changes.only[i]) / REPORT_VBLANKS);
+            }
+        }
+        LOG_INFO(Render_Vulkan, "Fragment shader changes, a VBlank: {:.1f}; parts that differ:{}",
+                 static_cast<double>(changes.changes) / REPORT_VBLANKS, text);
+    }
+    report_fs_changes = {};
+    if (const auto& lookups = report_lookups; lookups.lit_pixels != 0) {
+        // Lookups a pixel of the lit draws, over all their rectangles
+        const auto per_pixel = [&](u64 value) {
+            return static_cast<double>(value) / static_cast<double>(lookups.lit_pixels);
+        };
+        static constexpr std::array<std::string_view, 8> names{"D0", "D1", "SP", "FR",
+                                                               "RB", "RG", "RR", "DA"};
+        std::string tables;
+        for (std::size_t i = 0; i < names.size(); i++) {
+            if (lookups.by_table[i] != 0) {
+                tables += fmt::format(" {} {:.2f} ({:.2f} flat)", names[i],
+                                      per_pixel(lookups.by_table[i]),
+                                      per_pixel(lookups.flat_by_table[i]));
+            }
+        }
+        static constexpr std::array<std::string_view, 8> inputs{"NH", "VH", "NV", "LN",
+                                                                "SP", "CP", "?",  "distance"};
+        std::string by_input;
+        for (std::size_t i = 0; i < inputs.size(); i++) {
+            if (lookups.by_input[i] != 0) {
+                by_input += fmt::format(" {} {:.2f}", inputs[i], per_pixel(lookups.by_input[i]));
+            }
+        }
+        LOG_INFO(Render_Vulkan,
+                 "Lighting lookups: {:.1f} lit draws a VBlank, {:.1f} Mpixels; a pixel {:.2f} "
+                 "lookups, {:.2f} of them into flat tables, {:.2f} needless (a flat zero), "
+                 "{:.2f} repeats of one for an earlier light;{}; by input:{}",
+                 static_cast<double>(lookups.lit_draws) / REPORT_VBLANKS,
+                 static_cast<double>(lookups.lit_pixels) / REPORT_VBLANKS / 1e6,
+                 per_pixel(lookups.lookups), per_pixel(lookups.flat), per_pixel(lookups.needless),
+                 per_pixel(lookups.repeated), tables, by_input);
+    }
+    report_lookups = {};
     std::vector<GpuPassMeter::Sum> passes = std::move(reported_passes);
     reported_passes.clear();
     std::ranges::sort(passes, [](const auto& a, const auto& b) { return a.time > b.time; });

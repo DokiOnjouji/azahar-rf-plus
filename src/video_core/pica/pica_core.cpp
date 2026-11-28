@@ -197,11 +197,162 @@ union CommandHeader {
 };
 static_assert(sizeof(CommandHeader) == sizeof(u32), "CommandHeader has incorrect size!");
 
+/**
+ * Command lists a game sends again unchanged.
+ *
+ * A game redraws what has not changed, frame after frame. Monster Hunter 4 Ultimate makes its
+ * touch screen anew with one list of some 214 draws every frame, in the buffer it draws the top
+ * screen in next, though nothing on it moves: two lists take turns, each the same as the one
+ * two frames before, draw for draw. On an Adreno 610 at 1.5x that is a fifth of the GPU's frame,
+ * and the vertices of most of those draws are shaded on the processor.
+ *
+ * Such a list is recorded when it is carried out: a key for each of its draws over everything
+ * the pixels it makes go by (RepeatDrawKey), and whether its result could be put back without
+ * drawing: one colour and depth target, its first draw overwriting all of an area of it, every
+ * later draw within that area, nothing read of the target that the list did not draw itself
+ * first. When a run has the keys of the run before at its address, the colour and depth of the
+ * area are kept (RasterizerInterface::CaptureListResult). The next time the list comes it is run
+ * without drawing (RunListChecking): its registers are written as always, its draws are only
+ * keyed and compared. If every one is the same, the area gets back what was kept
+ * (RestoreListResult) and the draws are not made, nor their vertices shaded. If one is not, what
+ * the run changed is put back as it was and the list is carried out as usual. The interrupts
+ * the list raises are held while it is checked, and raised as they would have been.
+ *
+ * Off with Experiments4 LegacyListRepeat (the renderer says it keeps no results then).
+ */
+struct PicaCore::ListRepeat {
+    /// A draw's key is made of these parts (see RepeatDrawKey)
+    static constexpr u32 KEY_PARTS = 16;
+    using KeyParts = std::array<u64, KEY_PARTS>;
+    struct Record {
+        PAddr addr{};
+        u32 size{};
+        /// When it was last used (`clock`), for which record gives way to a new list
+        u64 used{};
+        /// The keys of the draws of its last run that was carried out, and their parts
+        std::vector<u64> keys;
+        std::vector<KeyParts> key_parts;
+        /// Whether that run's result can be put back without drawing, and was kept
+        bool repeatable{};
+        bool kept{};
+        /// The area of the target its first draw overwrote, in the viewport's terms
+        Common::Rectangle<s32> area{};
+        bool with_depth{};
+        /// Runs in a row that were not the run before, and the clock before which it is not
+        /// recorded again: a list that changes every frame costs no keys for long
+        u32 changed{};
+        u64 record_after{};
+        /// Checks in a row that found it different (put back resets it)
+        u32 check_failures{};
+        /// What the geometry shader's draws of the run left that a draw carried out changes and
+        /// the registers do not tell: b15, which the pipeline sets after every invocation, and
+        /// the shader unit, whose registers last from one invocation to the next. Put back with
+        /// the result, as the draws would have left them.
+        bool used_gs{};
+        bool gs_b15{};
+        std::shared_ptr<GeometryShaderUnit> gs_unit;
+    };
+    /// Games send ten or more lists between two runs of one (Monster Hunter 4 sends five a
+    /// frame from two alternating places): fewer records and each is given away before its
+    /// list comes again. Few lists are kept, though, and their images can be large.
+    static constexpr std::size_t RECORDS = 32;
+    static constexpr std::size_t MOST_KEPT = 8;
+    /// A kept result gives way to a new one only if its list has not come in this many runs of
+    /// lists: otherwise lists that come in turn would push each other out before coming again
+    static constexpr u64 RECENT = 2 * RECORDS;
+    /// Lists with more vertices or texture bytes than this are not followed: the key would cost
+    /// more than drawing them, and screens that stay as they are are made of small draws
+    static constexpr u32 MOST_VERTICES = 4096;
+    static constexpr u32 MOST_TEXTURE_BYTES = 4 * 1024 * 1024;
+    std::array<Record, RECORDS> records{};
+    u64 clock{};
+
+    /// The run under way: its record (none: the list is not followed), whether it is checked,
+    /// the keys of its draws, whether it can still be put back, where it draws
+    Record* record{};
+    bool checking{};
+    std::vector<u64> keys;
+    std::vector<KeyParts> key_parts;
+    KeyParts parts{};
+    bool repeatable{};
+    bool first{};
+    bool used_gs{};
+    /// Whether a draw of the run so far went through the geometry shader (recorded or checked)
+    bool gs_seen{};
+
+    Common::Rectangle<s32> area{};
+    PAddr color{};
+    PAddr depth{};
+    u32 color_format{};
+    u32 depth_format{};
+    u32 target_width{};
+    u32 target_height{};
+    bool with_depth{};
+    u32 vertices{};
+    u32 texture_bytes{};
+    bool jumped{};
+    /// Checking: the draws compared so far, and whether one was different
+    std::size_t at{};
+    bool different{};
+    std::vector<std::pair<Service::GSP::InterruptId, u64>> held;
+    /// Hashes of the textures already looked at in the run: address, size, GPU writes, hash
+    struct TextureHash {
+        PAddr addr;
+        u32 size;
+        u32 writes;
+        u64 hash;
+    };
+    std::vector<TextureHash> textures;
+    /// The hash of the lighting tables, and the count of their writes it was made at
+    u32 lut_hash_writes{~0u};
+    u64 lut_hash{};
+    /// The float uniforms programs read, worked out once for each program and entry
+    std::vector<std::pair<u64, std::array<u64, 2>>> uniforms_read;
+
+    /// What a checked run changes, to be put back where it turns out different
+    struct Snapshot {
+        decltype(PicaCore::regs) regs;
+        decltype(PicaCore::dirty_regs) dirty_regs;
+        decltype(PicaCore::gs_unit) gs_unit;
+        decltype(PicaCore::vs_setup) vs_setup;
+        decltype(PicaCore::gs_setup) gs_setup;
+        decltype(PicaCore::proctex) proctex;
+        decltype(PicaCore::lighting) lighting;
+        decltype(PicaCore::fog) fog;
+        decltype(PicaCore::input_default_attributes) input_default_attributes;
+        decltype(PicaCore::immediate) immediate;
+        decltype(PicaCore::delay_generator) delay_generator;
+        decltype(PicaCore::primitive_assembler) primitive_assembler;
+        std::size_t called_next{};
+        u32 lighting_lut_writes{};
+    };
+    std::unique_ptr<Snapshot> snapshot;
+
+    std::atomic<u32> repeated{};
+    std::atomic<u32> draws_left_out{};
+    std::atomic<u32> different_runs{};
+    std::atomic<u32> not_put_back{};
+    std::atomic<u32> kept_results{};
+    /// How the recorded runs ended (ListRepeatEnd), counted: why a list is not kept
+    u32 why{};
+    std::array<std::atomic<u32>, ListRepeatEndCount> ends{};
+    /// What stopped the run, told in the log the first time for each list and reason
+    std::string why_text;
+    std::vector<std::pair<PAddr, u32>> told;
+    /// Checking aid (VerifyListRepeat): a list found unchanged that is drawn after all, to
+    /// compare; how many were, how many came out different, and the lists told of
+    bool verify_pending{};
+    u32 verify_turn{};
+    std::atomic<u32> verified{};
+    std::atomic<u32> verified_different{};
+    std::vector<PAddr> verify_told;
+};
+
 PicaCore::PicaCore(Memory::MemorySystem& memory_, std::shared_ptr<DebugContext> debug_context_)
     : memory{memory_}, debug_context{std::move(debug_context_)},
       geometry_pipeline{regs.internal, gs_unit, gs_setup},
       shader_engine{CreateEngine(Settings::values.use_shader_jit.GetValue())},
-      few_vertices_engine{CreateEngine(false)} {
+      few_vertices_engine{CreateEngine(false)}, list_repeat{std::make_unique<ListRepeat>()} {
     InitializeRegs();
     dirty_regs.SetAllDirty();
 
@@ -394,12 +545,198 @@ void PicaCore::ProcessCmdList(PAddr list, u32 size, bool ignore_list) [[hot]] {
 
     const u8* head =
         list_copy ? std::exchange(list_copy, nullptr) : memory.GetPhysicalPointer(list);
-    cmd_list.Reset(list, head, size);
 
+    // A list sent again unchanged need not be drawn again: see ListRepeat
+    ListRepeat& repeat = *list_repeat;
+    repeat.record = nullptr;
+    const bool followed = head != nullptr && !debug_context && rasterizer->KeepsListResults()
+#ifdef CITRA_ENABLE_TRACE_MARKERS
+                          && !VideoCore::FrameStateDump::IsActive()
+#endif
+        ;
+    if (followed) {
+        repeat.clock++;
+        auto found = std::ranges::find_if(repeat.records, [&](const ListRepeat::Record& r) {
+            return r.addr == list && r.size == size && r.used != 0;
+        });
+        if (found == repeat.records.end()) {
+            found = std::ranges::min_element(repeat.records, {}, &ListRepeat::Record::used);
+            if (found->kept) {
+                rasterizer->ReleaseListResult(static_cast<u32>(found - repeat.records.begin()));
+            }
+            *found = ListRepeat::Record{.addr = list, .size = size};
+        }
+        found->used = repeat.clock;
+        repeat.record = &*found;
+        if (found->kept && found->repeatable && RunListChecking(head, size)) {
+            repeat.record = nullptr;
+            return;
+        }
+        if (repeat.clock < found->record_after) {
+            // It changes from one run to the next: not keyed for a while
+            repeat.record = nullptr;
+            repeat.ends[BackedOff].fetch_add(1, std::memory_order_relaxed);
+        }
+    } else {
+        repeat.ends[NotFollowed].fetch_add(1, std::memory_order_relaxed);
+    }
+    if (repeat.record != nullptr) {
+        repeat.checking = false;
+        repeat.keys.clear();
+        repeat.key_parts.clear();
+        repeat.textures.clear();
+        repeat.repeatable = true;
+        repeat.why = Same;
+        repeat.first = true;
+        repeat.used_gs = false;
+        repeat.gs_seen = false;
+        repeat.jumped = false;
+        repeat.vertices = 0;
+        repeat.texture_bytes = 0;
+    }
+    cmd_list.Reset(list, head, size);
+    RunCommands();
+
+    if (repeat.verify_pending) {
+        // The list found unchanged was drawn after all: what it drew against what was kept
+        repeat.verify_pending = false;
+        ListRepeat::Record* const record = &*std::ranges::find_if(
+            repeat.records, [&](const ListRepeat::Record& r) { return r.addr == list; });
+        if (record->kept) {
+            const u32 differing = rasterizer->VerifyListResult(
+                static_cast<u32>(record - repeat.records.data()), record->area);
+            repeat.verified.fetch_add(1, std::memory_order_relaxed);
+            if (differing != 0) {
+                repeat.verified_different.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (differing != 0 && repeat.verify_told.size() < 32 &&
+                std::ranges::find(repeat.verify_told, list) == repeat.verify_told.end()) {
+                repeat.verify_told.push_back(list);
+                LOG_WARNING(HW_GPU,
+                            "List {:08X} drawn again to compare: {} pixels differ from what "
+                            "would have been put back",
+                            list, differing == ~0u ? std::string{"could not compare,"}
+                                                   : fmt::format("{}", differing));
+            }
+        }
+    }
+
+    if (ListRepeat::Record* const record = repeat.record) {
+        // The run was recorded: kept if it was the run before as well
+        repeat.record = nullptr;
+        const bool repeatable = repeat.repeatable && !repeat.jumped && !repeat.keys.empty() &&
+                                primitive_assembler.IsEmpty() && geometry_pipeline.IsEmpty();
+        const bool same = repeatable && record->repeatable && repeat.keys == record->keys;
+        u32 end = repeat.why;
+        if (repeat.repeatable) {
+            end = repeat.jumped                       ? Jumped
+                  : repeat.keys.empty()               ? NoDraws
+                  : !primitive_assembler.IsEmpty()    ? AssemblerAtEnd
+                  : !geometry_pipeline.IsEmpty()      ? GsBusyAtEnd
+                  : !same && record->keys.empty()     ? FirstRun
+                  : !same                             ? Differed
+                                                      : Same;
+        }
+        if (same) {
+            record->changed = 0;
+            bool room = true;
+            if (!record->kept) {
+                // Room for one more kept result: one whose list has not come for a while
+                // gives way, if there is one
+                const auto kept_count = std::ranges::count_if(
+                    repeat.records, [](const ListRepeat::Record& r) { return r.kept; });
+                if (kept_count >= static_cast<std::ptrdiff_t>(ListRepeat::MOST_KEPT)) {
+                    ListRepeat::Record* oldest = nullptr;
+                    for (ListRepeat::Record& r : repeat.records) {
+                        if (r.kept && (oldest == nullptr || r.used < oldest->used)) {
+                            oldest = &r;
+                        }
+                    }
+                    if (oldest->used + ListRepeat::RECENT < repeat.clock) {
+                        oldest->kept = false;
+                        rasterizer->ReleaseListResult(
+                            static_cast<u32>(oldest - repeat.records.data()));
+                    } else {
+                        room = false;
+                        end = CaptureFailed;
+                    }
+                }
+            }
+            if (!record->kept && room) {
+                record->kept = rasterizer->CaptureListResult(
+                    static_cast<u32>(record - repeat.records.data()), repeat.area,
+                    repeat.with_depth);
+                if (record->kept) {
+                    record->area = repeat.area;
+                    record->with_depth = repeat.with_depth;
+                    repeat.kept_results.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    end = CaptureFailed;
+                }
+            }
+        } else {
+            if (record->kept) {
+                rasterizer->ReleaseListResult(static_cast<u32>(record - repeat.records.data()));
+            }
+            record->kept = false;
+            record->changed = std::min<u32>(record->changed + 1, 8);
+            // Two runs that differed in a row: looked at again after a while, the longer the
+            // more often that happened
+            if (record->changed >= 2) {
+                record->record_after = repeat.clock + (u64{1} << record->changed);
+            }
+        }
+        if (end == Differed) {
+            // Where the run differs from the one before: the first draw, and its parts
+            const std::size_t draws = std::min(repeat.keys.size(), record->keys.size());
+            std::size_t at = 0;
+            while (at < draws && repeat.keys[at] == record->keys[at]) {
+                at++;
+            }
+            std::string differ;
+            if (at < draws && at < repeat.key_parts.size() && at < record->key_parts.size()) {
+                for (u32 part = 0; part < ListRepeat::KEY_PARTS; part++) {
+                    if (repeat.key_parts[at][part] != record->key_parts[at][part]) {
+                        differ += fmt::format(" {}", part);
+                    }
+                }
+            }
+            repeat.why_text += fmt::format("; {} draws against {}, first different draw {}, "
+                                           "parts{}",
+                                           repeat.keys.size(), record->keys.size(), at, differ);
+        }
+        record->repeatable = repeatable;
+        record->keys = repeat.keys;
+        record->key_parts = repeat.key_parts;
+        record->used_gs = repeat.used_gs;
+        if (repeatable && repeat.used_gs) {
+            record->gs_b15 = gs_setup.uniforms.b[15];
+            if (!record->gs_unit) {
+                record->gs_unit = std::make_shared<GeometryShaderUnit>();
+            }
+            *record->gs_unit = gs_unit;
+        }
+        repeat.ends[end].fetch_add(1, std::memory_order_relaxed);
+        if (end != Same && end != FirstRun && repeat.told.size() < 64 &&
+            std::ranges::find(repeat.told, std::pair{list, end}) == repeat.told.end()) {
+            repeat.told.emplace_back(list, end);
+            LOG_INFO(HW_GPU, "List {:08X} ({} bytes) not kept: reason {} after {} draws{}", list,
+                     size, end, repeat.keys.size(), repeat.why_text);
+        }
+        repeat.why_text.clear();
+    }
+}
+
+void PicaCore::RunCommands() [[hot]] {
     bool stop_requested = false;
     bool skip_fast_path = false;
+    const ListRepeat& repeat = *list_repeat;
     while (cmd_list.current_index < cmd_list.length) {
         if (stop_requested) [[unlikely]] {
+            break;
+        }
+        if (repeat.checking && repeat.different) [[unlikely]] {
+            // A list being checked turned out different: it is carried out anew
             break;
         }
         if (cmd_list.current_index % 2 != 0) {
@@ -690,6 +1027,137 @@ u64 PicaCore::RunnableHash(ShaderSetup& setup, u32 main) {
     return result;
 }
 
+namespace {
+
+/// Nibbles a texel of a texture format takes in memory, the ETC ones included (4 and 8 bits)
+u32 TextureNibbles(TexturingRegs::TextureFormat format) {
+    switch (format) {
+    case TexturingRegs::TextureFormat::ETC1:
+        return 1;
+    case TexturingRegs::TextureFormat::ETC1A4:
+        return 2;
+    default:
+        return TexturingRegs::NibblesPerPixel(format);
+    }
+}
+
+/// Goes through what a shader program can run from `main`, noting the float uniforms it reads,
+/// a bit for each, and whether it reads any from a table by an index register. `by_bools`: a
+/// branch on a bool uniform is followed the way it goes; otherwise both ways, as a branch on what
+/// the program worked out always is. False if that did not come to an end in good time.
+bool WalkUniformsRead(std::span<const u32> code, u32 main, u32 bools, bool by_bools,
+                      std::array<u64, 2>& set, bool& indexed_read) {
+    set = {};
+    indexed_read = false;
+    const u32 size = static_cast<u32>(code.size());
+    std::vector<bool> seen(size);
+    u64 steps = 0;
+    // Stretches of the program still to go through: from, up to
+    std::vector<std::pair<u32, u32>> stretches{{main, size}};
+    while (!stretches.empty()) {
+        auto [at, end] = stretches.back();
+        stretches.pop_back();
+        for (; at < end && at < size; at++) {
+            if (++steps > u64{size} * 64) {
+                return false;
+            }
+            const u32 word = code[at];
+            const u32 opcode = word >> 26;
+            if (opcode == 0x22) {
+                // END
+                break;
+            }
+            const bool was_seen = seen[at];
+            seen[at] = true;
+            if (opcode >= 0x20 && opcode <= 0x2D) {
+                // Flow. What a call or a jump leads to is gone through as well; what an IF or a
+                // LOOP covers follows it and is gone through anyway, but for an IF on a bool
+                // uniform, of which only one part runs.
+                const u32 dest = (word >> 10) & 0xFFF;
+                const u32 count = word & 0xFF;
+                const bool on = ((bools >> ((word >> 22) & 0xF)) & 1) != 0;
+                bool leaves = false;
+                switch (opcode) {
+                case 0x24: // CALL
+                case 0x25: // CALLC
+                    if (!was_seen) {
+                        stretches.emplace_back(dest, dest + count);
+                    }
+                    break;
+                case 0x26: // CALLU
+                    if ((on || !by_bools) && !was_seen) {
+                        stretches.emplace_back(dest, dest + count);
+                    }
+                    break;
+                case 0x27: // IFU: from here to dest if it is on, the count from dest if not
+                    if (by_bools && dest > at) {
+                        if (on) {
+                            stretches.emplace_back(dest + count, end);
+                            end = dest;
+                        } else {
+                            at = dest - 1;
+                        }
+                    }
+                    break;
+                case 0x2C: // JMPC
+                    if (!was_seen) {
+                        stretches.emplace_back(dest, size);
+                    }
+                    break;
+                case 0x2D: { // JMPU: taken if the bool is what the count's lowest bit asks
+                    const bool taken = on == ((count & 1) == 0);
+                    if ((taken || !by_bools) && !was_seen) {
+                        stretches.emplace_back(dest, size);
+                    }
+                    leaves = by_bools && taken;
+                    break;
+                }
+                default:
+                    break;
+                }
+                if (leaves) {
+                    break;
+                }
+                continue;
+            }
+            if (was_seen) {
+                continue;
+            }
+            // The operand that can be a float uniform, and whether it is indexed
+            u32 reg = 0;
+            u32 indexed = 0;
+            if (opcode >= 0x38) {
+                // MAD
+                reg = (word >> 10) & 0x7F;
+                indexed = (word >> 22) & 3;
+            } else if (opcode >= 0x30) {
+                // MADI
+                reg = (word >> 5) & 0x7F;
+                indexed = (word >> 22) & 3;
+            } else if (opcode >= 0x18 && opcode <= 0x1B) {
+                // The instructions with the operands the other way round
+                reg = (word >> 7) & 0x7F;
+                indexed = (word >> 19) & 3;
+            } else {
+                reg = (word >> 12) & 0x7F;
+                indexed = (word >> 19) & 3;
+            }
+            if (reg < 0x20) {
+                continue;
+            }
+            if (indexed != 0) {
+                indexed_read = true;
+                continue;
+            }
+            const u32 i = reg - 0x20;
+            set[i / 64] |= u64{1} << (i % 64);
+        }
+    }
+    return true;
+}
+
+} // Anonymous namespace
+
 const PicaCore::UniformSet& PicaCore::FloatUniformsRead() {
     const u32 main = regs.internal.vs.main_offset;
     // The shader's bool uniforms decide which of its branches run: a game has one program
@@ -709,120 +1177,13 @@ const PicaCore::UniformSet& PicaCore::FloatUniformsRead() {
             return set;
         }
     }
-    const auto& code = vs_setup.GetProgramCode();
-    const u32 size = static_cast<u32>(code.size());
-    // Goes through what the program can run from its entry. `by_bools`: a branch on a bool
-    // uniform is followed the way it goes; otherwise both ways, as a branch on what the
-    // program worked out always is. False if that did not come to an end in good time.
-    const auto walk = [&](bool by_bools, UniformSet& set) {
-        set = {};
-        std::vector<bool> seen(size);
-        u64 steps = 0;
-        // Stretches of the program still to go through: from, up to
-        std::vector<std::pair<u32, u32>> stretches{{main, size}};
-        while (!stretches.empty()) {
-            auto [at, end] = stretches.back();
-            stretches.pop_back();
-            for (; at < end && at < size; at++) {
-                if (++steps > u64{size} * 64) {
-                    return false;
-                }
-                const u32 word = code[at];
-                const u32 opcode = word >> 26;
-                if (opcode == 0x22) {
-                    // END
-                    break;
-                }
-                const bool was_seen = seen[at];
-                seen[at] = true;
-                if (opcode >= 0x20 && opcode <= 0x2D) {
-                    // Flow. What a call or a jump leads to is gone through as well; what an
-                    // IF or a LOOP covers follows it and is gone through anyway, but for an
-                    // IF on a bool uniform, of which only one part runs.
-                    const u32 dest = (word >> 10) & 0xFFF;
-                    const u32 count = word & 0xFF;
-                    const bool on = ((bools >> ((word >> 22) & 0xF)) & 1) != 0;
-                    bool leaves = false;
-                    switch (opcode) {
-                    case 0x24: // CALL
-                    case 0x25: // CALLC
-                        if (!was_seen) {
-                            stretches.emplace_back(dest, dest + count);
-                        }
-                        break;
-                    case 0x26: // CALLU
-                        if ((on || !by_bools) && !was_seen) {
-                            stretches.emplace_back(dest, dest + count);
-                        }
-                        break;
-                    case 0x27: // IFU: from here to dest if it is on, the count from dest if not
-                        if (by_bools && dest > at) {
-                            if (on) {
-                                stretches.emplace_back(dest + count, end);
-                                end = dest;
-                            } else {
-                                at = dest - 1;
-                            }
-                        }
-                        break;
-                    case 0x2C: // JMPC
-                        if (!was_seen) {
-                            stretches.emplace_back(dest, size);
-                        }
-                        break;
-                    case 0x2D: { // JMPU: taken if the bool is what the count's lowest bit asks
-                        const bool taken = on == ((count & 1) == 0);
-                        if ((taken || !by_bools) && !was_seen) {
-                            stretches.emplace_back(dest, size);
-                        }
-                        leaves = by_bools && taken;
-                        break;
-                    }
-                    default:
-                        break;
-                    }
-                    if (leaves) {
-                        break;
-                    }
-                    continue;
-                }
-                if (was_seen) {
-                    continue;
-                }
-                // The operand that can be a float uniform, and whether it is indexed
-                u32 reg = 0;
-                u32 indexed = 0;
-                if (opcode >= 0x38) {
-                    // MAD
-                    reg = (word >> 10) & 0x7F;
-                    indexed = (word >> 22) & 3;
-                } else if (opcode >= 0x30) {
-                    // MADI
-                    reg = (word >> 5) & 0x7F;
-                    indexed = (word >> 22) & 3;
-                } else if (opcode >= 0x18 && opcode <= 0x1B) {
-                    // The instructions with the operands the other way round
-                    reg = (word >> 7) & 0x7F;
-                    indexed = (word >> 19) & 3;
-                } else {
-                    reg = (word >> 12) & 0x7F;
-                    indexed = (word >> 19) & 3;
-                }
-                // An indexed read picks from a table (the bones of a skinned model). How far
-                // into it is not known here, and what lies beyond a model's own bones is what
-                // other models left there: tables are not compared.
-                if (reg < 0x20 || indexed != 0) {
-                    continue;
-                }
-                const u32 i = reg - 0x20;
-                set[i / 64] |= u64{1} << (i % 64);
-            }
-        }
-        return true;
-    };
+    // An indexed read picks from a table (the bones of a skinned model). How far into it is
+    // not known here, and what lies beyond a model's own bones is what other models left
+    // there: tables are not compared.
     UniformSet set{};
-    if (!walk(true, set)) {
-        walk(false, set);
+    bool indexed = false;
+    if (!WalkUniformsRead(vs_setup.GetProgramCode(), main, bools, true, set, indexed)) {
+        WalkUniformsRead(vs_setup.GetProgramCode(), main, bools, false, set, indexed);
     }
     if (uniforms_read.size() >= 256) {
         uniforms_read.clear();
@@ -1787,6 +2148,7 @@ void PicaCore::HandleSpecialRegBatch(u32 id, const u32* values, u32 count) {
     case PICA_REG_INDEX(lighting.lut_data[6]):
     case PICA_REG_INDEX(lighting.lut_data[7]): {
         auto& lut_config = regs.internal.lighting.lut_config;
+        lighting_lut_writes++;
 
         for (u32 i = 0; i < count; i++) {
             const u32 prev =
@@ -1870,8 +2232,14 @@ void PicaCore::HandleSpecialReg(u32 id, u32 value, bool& stop_requested) {
         // TODO(PabloMK7): This logic is not fully accurate, but close enough:
         // https://problemkaputt.de/gbatek-3ds-gpu-internal-registers-finalize-interrupt-registers.htm
         if (any_byte_match(regs.internal.reg_array[id], regs.internal.irq_compare)) [[likely]] {
-            signal_interrupt(Service::GSP::InterruptId::P3D,
-                             delay_generator.CalculateAndResetDelay());
+            if (list_repeat->checking) {
+                // Raised once the list turns out the same, see RunListChecking
+                list_repeat->held.emplace_back(Service::GSP::InterruptId::P3D,
+                                               delay_generator.CalculateAndResetDelay());
+            } else {
+                signal_interrupt(Service::GSP::InterruptId::P3D,
+                                 delay_generator.CalculateAndResetDelay());
+            }
             if (regs.internal.irq_autostop) [[likely]] {
                 stop_requested = true;
             }
@@ -1903,6 +2271,16 @@ void PicaCore::HandleSpecialReg(u32 id, u32 value, bool& stop_requested) {
 
     case PICA_REG_INDEX(pipeline.command_buffer.trigger[0]):
     case PICA_REG_INDEX(pipeline.command_buffer.trigger[1]): {
+        if (list_repeat->record != nullptr) [[unlikely]] {
+            // A list that jumps to others is not followed for repeating (their copies would have
+            // to be taken again for a second run)
+            list_repeat->jumped = true;
+            if (list_repeat->checking) {
+                list_repeat->different = true;
+                stop_requested = true;
+                break;
+            }
+        }
         const u32 index = static_cast<u32>(id - PICA_REG_INDEX(pipeline.command_buffer.trigger[0]));
         const PAddr addr = regs.internal.pipeline.command_buffer.GetPhysicalAddress(index);
         u32 size = regs.internal.pipeline.command_buffer.GetSize(index);
@@ -2106,6 +2484,7 @@ void PicaCore::HandleSpecialReg(u32 id, u32 value, bool& stop_requested) {
     case PICA_REG_INDEX(lighting.lut_data[6]):
     case PICA_REG_INDEX(lighting.lut_data[7]): {
         auto& lut_config = regs.internal.lighting.lut_config;
+        lighting_lut_writes++;
 
         const u32 prev = std::exchange(lighting.luts[lut_config.type][lut_config.index].raw, value);
         lighting.lut_dirty |= (prev != value) << lut_config.type;
@@ -2346,6 +2725,17 @@ void PicaCore::SubmitImmediate(u32 value) {
 }
 
 void PicaCore::DrawImmediate() {
+    if (ListRepeat& repeat = *list_repeat; repeat.record != nullptr) [[unlikely]] {
+        // Vertices given one at a time are not keyed: such a list is drawn as it comes
+        if (repeat.repeatable && !repeat.checking) {
+            repeat.why = Immediate;
+        }
+        repeat.repeatable = false;
+        if (repeat.checking) {
+            repeat.different = true;
+            return;
+        }
+    }
     CITRA_TRACE_COUNT(SwVertices);
 
     // Vertices given one at a time are left as they are for a top screen of another shape
@@ -2621,6 +3011,14 @@ void PicaCore::DrawArrays(bool is_indexed) {
         MeasureDrawSite(cmd_list.addr, cmd_list.current_index, regs.internal.reg_array);
     }
 
+    // In a list that is followed for repeating: keyed, and nothing more where it is checked
+    if (list_repeat->record != nullptr) {
+        Facts repeat_facts{*this, is_indexed, false};
+        if (RepeatOnDraw(is_indexed, repeat_facts)) {
+            return;
+        }
+    }
+
     // The scales for a top screen shown at another shape than the console's. Draws shaded here
     // that wait to be drawn together go out with the scales they were given.
     if (const WideScales scales = DecideWideScales(is_indexed); scales != wide_scales) {
@@ -2776,6 +3174,590 @@ void PicaCore::DrawArrays(bool is_indexed) {
     if (debug_context) {
         debug_context->OnEvent(DebugContext::Event::FinishedPrimitiveBatch, nullptr);
     }
+}
+
+PicaCore::ListRepeatFigures PicaCore::TakeListRepeatFigures() {
+    ListRepeat& repeat = *list_repeat;
+    ListRepeatFigures figures{repeat.repeated.exchange(0, std::memory_order_relaxed),
+                              repeat.draws_left_out.exchange(0, std::memory_order_relaxed),
+                              repeat.different_runs.exchange(0, std::memory_order_relaxed),
+                              repeat.not_put_back.exchange(0, std::memory_order_relaxed),
+                              repeat.kept_results.exchange(0, std::memory_order_relaxed),
+                              {},
+                              repeat.verified.exchange(0, std::memory_order_relaxed),
+                              repeat.verified_different.exchange(0, std::memory_order_relaxed)};
+    for (u32 i = 0; i < ListRepeatEndCount; i++) {
+        figures.ends[i] = repeat.ends[i].exchange(0, std::memory_order_relaxed);
+    }
+    return figures;
+}
+
+void PicaCore::ForgetListRepeats() {
+    for (ListRepeat::Record& record : list_repeat->records) {
+        if (record.kept && rasterizer != nullptr) {
+            rasterizer->ReleaseListResult(
+                static_cast<u32>(&record - list_repeat->records.data()));
+        }
+        record = {};
+    }
+}
+
+bool PicaCore::RunListChecking(const u8* head, u32 size) {
+    ListRepeat& repeat = *list_repeat;
+    ListRepeat::Record& record = *repeat.record;
+    if (!repeat.snapshot) {
+        repeat.snapshot = std::make_unique<ListRepeat::Snapshot>();
+    }
+    // What the run changes of the state, to put it back should the list be different
+    ListRepeat::Snapshot& state = *repeat.snapshot;
+    state.regs = regs;
+    state.dirty_regs = dirty_regs;
+    state.gs_unit = gs_unit;
+    state.vs_setup = vs_setup;
+    state.gs_setup = gs_setup;
+    state.proctex = proctex;
+    state.lighting = lighting;
+    state.fog = fog;
+    state.input_default_attributes = input_default_attributes;
+    state.immediate = immediate;
+    state.delay_generator = delay_generator;
+    state.primitive_assembler = primitive_assembler;
+    state.called_next = called_next;
+    state.lighting_lut_writes = lighting_lut_writes;
+
+    repeat.checking = true;
+    repeat.at = 0;
+    repeat.gs_seen = false;
+    repeat.different = false;
+    repeat.jumped = false;
+    repeat.held.clear();
+    repeat.textures.clear();
+    repeat.vertices = 0;
+    repeat.texture_bytes = 0;
+    cmd_list.Reset(record.addr, head, size);
+    RunCommands();
+    repeat.checking = false;
+
+    bool same = !repeat.different && !repeat.jumped && repeat.at == record.keys.size() &&
+                primitive_assembler.IsEmpty();
+    if (same &&
+        (Common::TraceMarkers::Experiments4() & Common::TraceMarkers::VerifyListRepeat) != 0 &&
+        (repeat.verify_turn++ % 4) == 0) {
+        // Drawn after all, and compared with what would have been put back (ProcessCmdList)
+        repeat.verify_pending = true;
+        same = false;
+    }
+    if (same) {
+        same = rasterizer->RestoreListResult(static_cast<u32>(&record - repeat.records.data()),
+                                             record.area, record.with_depth);
+        if (!same) {
+            repeat.not_put_back.fetch_add(1, std::memory_order_relaxed);
+            rasterizer->ReleaseListResult(static_cast<u32>(&record - repeat.records.data()));
+            record.kept = false;
+        }
+    }
+    if (same) {
+        for (const auto& [id, delay] : repeat.held) {
+            signal_interrupt(id, delay);
+        }
+        repeat.held.clear();
+        record.check_failures = 0;
+        if (record.used_gs && record.gs_unit) {
+            gs_setup.uniforms.b[15] = record.gs_b15;
+            gs_setup.uniforms_dirty = true;
+            gs_unit = *record.gs_unit;
+        }
+        repeat.repeated.fetch_add(1, std::memory_order_relaxed);
+        repeat.draws_left_out.fetch_add(static_cast<u32>(repeat.at), std::memory_order_relaxed);
+        CITRA_FRAME_DUMP("list repeated: {} draws not made", repeat.at);
+        return true;
+    }
+
+    // Different: the state goes back to what it was, and the list is carried out as usual
+    regs = state.regs;
+    dirty_regs = state.dirty_regs;
+    gs_unit = state.gs_unit;
+    vs_setup = state.vs_setup;
+    gs_setup = state.gs_setup;
+    proctex = state.proctex;
+    lighting = state.lighting;
+    fog = state.fog;
+    input_default_attributes = state.input_default_attributes;
+    immediate = state.immediate;
+    delay_generator = state.delay_generator;
+    primitive_assembler = state.primitive_assembler;
+    called_next = state.called_next;
+    lighting_lut_writes = state.lighting_lut_writes;
+    // (Uniforms the rasterizer saw before the list are what is back: told to look again)
+    vs_setup.uniforms_dirty = true;
+    vs_setup.uniforms_epoch++;
+    gs_setup.uniforms_dirty = true;
+    gs_setup.uniforms_epoch++;
+    repeat.held.clear();
+    if (repeat.verify_pending) {
+        return false;
+    }
+    repeat.different_runs.fetch_add(1, std::memory_order_relaxed);
+    rasterizer->ReleaseListResult(static_cast<u32>(&record - repeat.records.data()));
+    record.kept = false;
+    // A list found different when checked is not kept again at once, and the longer the more
+    // often that happened: keeping it costs a copy each time
+    record.check_failures = std::min<u32>(record.check_failures + 1, 5);
+    record.record_after = repeat.clock + (u64{4} << (2 * record.check_failures));
+    return false;
+}
+
+bool PicaCore::RepeatOnDraw(bool is_indexed, Facts& facts) {
+    ListRepeat& repeat = *list_repeat;
+    const auto& r = regs.internal;
+    if (repeat.checking) {
+        // As a draw carried out would
+        delay_generator.AddVertices(r.pipeline.num_vertices, r.pipeline.triangle_topology);
+        if (repeat.different) {
+            return true;
+        }
+        u64 key{};
+        if (repeat.at >= repeat.record->keys.size() || !primitive_assembler.IsEmpty() ||
+            !RepeatDrawKey(is_indexed, key) || key != repeat.record->keys[repeat.at]) {
+            repeat.different = true;
+            // Where the check found the run different, told the first time for each list
+            const PAddr list = repeat.record->addr;
+            if (repeat.told.size() < 64 &&
+                std::ranges::find(repeat.told, std::pair{list, u32{Differed}}) ==
+                    repeat.told.end()) {
+                repeat.told.emplace_back(list, u32{Differed});
+                std::string differ;
+                if (repeat.at < repeat.record->key_parts.size() && key != 0) {
+                    for (u32 part = 0; part < ListRepeat::KEY_PARTS; part++) {
+                        if (repeat.parts[part] != repeat.record->key_parts[repeat.at][part]) {
+                            differ += fmt::format(" {}", part);
+                        }
+                    }
+                }
+                LOG_INFO(HW_GPU,
+                         "List {:08X} checked and different at draw {} of {}: assembler {}, "
+                         "key {}, parts{}",
+                         list, repeat.at, repeat.record->keys.size(),
+                         primitive_assembler.IsEmpty() ? "empty" : "busy",
+                         key == 0 ? "not made" : "made", differ);
+            }
+            return true;
+        }
+        repeat.at++;
+        return true;
+    }
+    if (!repeat.repeatable) {
+        return false;
+    }
+    const auto stop = [&repeat](u32 why) {
+        repeat.why_text += fmt::format(" (stopped at draw {})", repeat.keys.size());
+        repeat.repeatable = false;
+        repeat.keys.clear();
+        repeat.key_parts.clear();
+        repeat.why = why;
+        return false;
+    };
+    // One target, an area of it that the first draw overwrites, and every draw within it
+    const auto& framebuffer = r.framebuffer.framebuffer;
+    const auto& merger = r.framebuffer.output_merger;
+    if (r.framebuffer.IsShadowRendering() || framebuffer.IsFlipped()) {
+        return stop(ShadowOrFlipped);
+    }
+    if (!primitive_assembler.IsEmpty()) {
+        return stop(AssemblerBusy);
+    }
+    const auto& rasterizer_regs = r.rasterizer;
+    Common::Rectangle<s32> area = rasterizer_regs.GetViewportRect();
+    if (rasterizer_regs.scissor_test.mode == RasterizerRegs::ScissorMode::Include) {
+        const auto& scissor = rasterizer_regs.scissor_test;
+        area.left = std::max<s32>(area.left, static_cast<s32>(scissor.x1.Value()));
+        area.bottom = std::max<s32>(area.bottom, static_cast<s32>(scissor.y1.Value()));
+        area.right = std::min<s32>(area.right, static_cast<s32>(scissor.x2.Value()) + 1);
+        area.top = std::min<s32>(area.top, static_cast<s32>(scissor.y2.Value()) + 1);
+    } else if (rasterizer_regs.scissor_test.mode != RasterizerRegs::ScissorMode::Disabled) {
+        return stop(ScissorExcluding);
+    }
+    const bool uses_depth =
+        merger.depth_test_enable || merger.depth_write_enable || merger.stencil_test.enable;
+    if (repeat.first) {
+        if (!facts.MayOverwriteColour()) {
+            return stop(FirstNotOverwriting);
+        }
+        if (!facts.CoversViewportExactly()) {
+            return stop(FirstNotCovering);
+        }
+        repeat.first = false;
+        repeat.area = area;
+        repeat.color = framebuffer.GetColorBufferPhysicalAddress();
+        repeat.depth = framebuffer.GetDepthBufferPhysicalAddress();
+        repeat.color_format = static_cast<u32>(framebuffer.color_format.Value());
+        repeat.depth_format = static_cast<u32>(framebuffer.depth_format.Value());
+        repeat.target_width = framebuffer.GetWidth();
+        repeat.target_height = framebuffer.GetHeight();
+        // Depth and stencil are kept too where the first draw makes all of them over; where it
+        // does not, no draw of the list may go by them
+        repeat.with_depth = facts.MayOverwriteDepth();
+    } else {
+        if (framebuffer.GetColorBufferPhysicalAddress() != repeat.color ||
+            framebuffer.GetDepthBufferPhysicalAddress() != repeat.depth ||
+            static_cast<u32>(framebuffer.color_format.Value()) != repeat.color_format ||
+            static_cast<u32>(framebuffer.depth_format.Value()) != repeat.depth_format ||
+            framebuffer.GetWidth() != repeat.target_width ||
+            framebuffer.GetHeight() != repeat.target_height) {
+            return stop(OtherTarget);
+        }
+        if (area.left < repeat.area.left || area.right > repeat.area.right ||
+            area.bottom < repeat.area.bottom || area.top > repeat.area.top) {
+            return stop(OutsideArea);
+        }
+        if (uses_depth && !repeat.with_depth) {
+            return stop(DepthNotKept);
+        }
+    }
+    u64 key{};
+    if (!RepeatDrawKey(is_indexed, key)) {
+        return stop(repeat.why);
+    }
+    repeat.keys.push_back(key);
+    repeat.key_parts.push_back(repeat.parts);
+    return false;
+}
+
+bool PicaCore::RepeatDrawKey(bool is_indexed, u64& key) {
+    ListRepeat& repeat = *list_repeat;
+    const auto fail = [&repeat](u32 why) {
+        repeat.why = why;
+        return false;
+    };
+    const auto& r = regs.internal;
+    const auto& pipeline = r.pipeline;
+    const u32 count = pipeline.num_vertices;
+    repeat.vertices += count;
+    if (count == 0 || repeat.vertices > ListRepeat::MOST_VERTICES) {
+        return fail(TooManyVertices);
+    }
+    // Every register: what the draw goes by is somewhere in them. The key is made of parts, so
+    // that where two runs differ can be told: the registers in twelve blocks, the programs and
+    // their uniforms, the tables, the vertex data and the textures.
+    std::array<u64, ListRepeat::KEY_PARTS>& parts = repeat.parts;
+    constexpr u32 BLOCK = RegsInternal::NUM_REGS / 12;
+    for (u32 block = 0; block < 12; block++) {
+        parts[block] = Common::ComputeHash64(&r.reg_array[block * BLOCK], BLOCK * sizeof(u32));
+    }
+    u64 h = 0;
+    // The programs, and what they read of their uniforms
+    const auto shader = [&](ShaderSetup& setup, u32 main, bool mask_b15) {
+        auto bools = setup.uniforms.b;
+        if (mask_b15) {
+            bools[15] = false;
+        }
+        h = Common::HashCombine(h, setup.GetProgramCodeHash(), setup.GetSwizzleDataHash(),
+                                Common::ComputeHash64(&bools, sizeof(bools)),
+                                Common::ComputeHash64(&setup.uniforms.i, sizeof(setup.uniforms.i)));
+        const std::array<u64, 2> read = ProgramUniformsRead(setup, main);
+        for (u32 i = 0; i < setup.uniforms.f.size(); i++) {
+            if (((read[i / 64] >> (i % 64)) & 1) != 0) {
+                h = Common::HashCombine(
+                    h, Common::ComputeHash64(&setup.uniforms.f[i], sizeof(setup.uniforms.f[i])));
+            }
+        }
+    };
+    shader(vs_setup, r.vs.main_offset, false);
+    if (pipeline.use_gs != PipelineRegs::UseGS::No) {
+        // Only the mode that hands vertices to the shader's inputs: the others put them in its
+        // float uniforms, which then hold what the draws carried out before left there
+        if (pipeline.gs_config.mode != PipelineRegs::GSMode::Point) {
+            return fail(GsUniformInput);
+        }
+        if (!geometry_pipeline.IsEmpty()) {
+            return fail(GsBusyAtEnd);
+        }
+        repeat.used_gs = true;
+        // The pipeline sets b15 after every invocation and the shader unit keeps its registers
+        // from one to the next: what the draws before in the list left there is told by their
+        // keys. Before the first such draw they are what the list began with, keyed here.
+        const bool first_gs = !repeat.gs_seen;
+        repeat.gs_seen = true;
+        shader(gs_setup, r.gs.main_offset, !first_gs);
+        if (first_gs) {
+            const GeometryShaderUnit& unit = gs_unit;
+            h = Common::HashCombine(
+                h, Common::ComputeHash64(unit.address_registers, sizeof(unit.address_registers)),
+                Common::ComputeHash64(unit.conditional_code, sizeof(unit.conditional_code)),
+                Common::ComputeHash64(unit.input.data(), sizeof(unit.input)),
+                Common::ComputeHash64(unit.temporary.data(), sizeof(unit.temporary)),
+                Common::ComputeHash64(unit.output.data(), sizeof(unit.output)),
+                u64{unit.output_bank}, u64{unit.emitter.emit_state.raw},
+                u64{unit.emitter.output_mask},
+                Common::ComputeHash64(unit.emitter.buffer.data(), sizeof(unit.emitter.buffer)));
+        }
+    }
+    h = Common::HashCombine(
+        h, Common::ComputeHash64(&input_default_attributes, sizeof(input_default_attributes)));
+    parts[12] = std::exchange(h, 0);
+    // The tables
+    if (!r.lighting.disable) {
+        if (repeat.lut_hash_writes != lighting_lut_writes) {
+            repeat.lut_hash = Common::ComputeHash64(&lighting.luts, sizeof(lighting.luts));
+            repeat.lut_hash_writes = lighting_lut_writes;
+        }
+        h = Common::HashCombine(h, repeat.lut_hash);
+    }
+    if (r.texturing.fog_mode != TexturingRegs::FogMode::None) {
+        h = Common::HashCombine(h, Common::ComputeHash64(&fog.lut, sizeof(fog.lut)));
+    }
+    if (r.texturing.main_config.texture3_enable) {
+        const auto* first = reinterpret_cast<const u8*>(&proctex.noise_table);
+        const auto* end = reinterpret_cast<const u8*>(&proctex.color_diff_table) +
+                          sizeof(proctex.color_diff_table);
+        h = Common::HashCombine(h, Common::ComputeHash64(first, end - first));
+    }
+    parts[13] = std::exchange(h, 0);
+
+    // The vertex and index data, as the draw reads them
+    const auto& attributes = pipeline.vertex_attributes;
+    const PAddr base = attributes.GetPhysicalBaseAddress();
+    u32 lowest = pipeline.vertex_offset;
+    u32 highest = pipeline.vertex_offset + count - 1;
+    if (is_indexed) {
+        const bool index_u16 = static_cast<u32>(pipeline.index_array.format.Value()) != 0;
+        const PAddr index_addr = base + pipeline.index_array.offset;
+        const u32 index_bytes = count * (index_u16 ? 2 : 1);
+        if (memory.PhysicalBytesFrom(index_addr) < index_bytes) {
+            return fail(IndexData);
+        }
+        const u8* indices = memory.GpuRead(index_addr, index_bytes);
+        if (indices == nullptr) {
+            return fail(IndexData);
+        }
+        memory.NoteGpuReference(index_addr, index_bytes, Memory::GpuReference::IndexData);
+        h = Common::HashCombine(h, Common::ComputeHash64(indices, index_bytes));
+        if (index_u16) {
+            const auto [least, most] = Common::FindMinMax(
+                std::span<const u16>{reinterpret_cast<const u16*>(indices), count});
+            lowest = least;
+            highest = most;
+        } else {
+            const auto [least, most] = Common::FindMinMax(std::span<const u8>{indices, count});
+            lowest = least;
+            highest = most;
+        }
+    }
+    for (const auto& loader : attributes.attribute_loaders) {
+        if (loader.component_count == 0 || loader.byte_count == 0) {
+            continue;
+        }
+        const PAddr addr = base + loader.data_offset + lowest * loader.byte_count;
+        const u32 bytes = (highest - lowest + 1) * loader.byte_count;
+        if (memory.PhysicalBytesFrom(addr) < bytes) {
+            return fail(VertexData);
+        }
+        const u8* data = memory.GpuRead(addr, bytes);
+        if (data == nullptr) {
+            return fail(VertexData);
+        }
+        memory.NoteGpuReference(addr, bytes, Memory::GpuReference::VertexData);
+        h = Common::HashCombine(h, Common::ComputeHash64(data, bytes));
+    }
+    parts[14] = std::exchange(h, 0);
+
+    // The textures: what is in memory, and how often the GPU wrote there (what it renders is
+    // newer than memory). The list's own target only where the draw reads what the list drew
+    // itself before, inside the area the first draw overwrote.
+    const auto& framebuffer = r.framebuffer.framebuffer;
+    const PAddr own_color = framebuffer.GetColorBufferPhysicalAddress();
+    const PAddr own_depth = framebuffer.GetDepthBufferPhysicalAddress();
+    const u32 fb_width = framebuffer.GetWidth();
+    const u32 fb_height = framebuffer.GetHeight();
+    const u32 color_bytes = fb_width * fb_height *
+                            FramebufferRegs::BytesPerColorPixel(framebuffer.color_format);
+    const u32 depth_bytes = fb_width * fb_height *
+                            FramebufferRegs::BytesPerDepthPixel(framebuffer.depth_format);
+    const auto overlaps = [](PAddr a, u32 a_size, PAddr b, u32 b_size) {
+        return a_size != 0 && b_size != 0 && u64{a} < u64{b} + b_size &&
+               u64{b} < u64{a} + a_size;
+    };
+    const bool first_draw = repeat.checking ? repeat.at == 0 : repeat.keys.empty();
+    const Common::Rectangle<s32>& area = repeat.checking ? repeat.record->area : repeat.area;
+    using TextureType = TexturingRegs::TextureConfig::TextureType;
+    const auto textures = r.texturing.GetTextures();
+    for (u32 unit = 0; unit < textures.size(); unit++) {
+        const auto& texture = textures[unit];
+        if (!texture.enabled) {
+            continue;
+        }
+        const TextureType type = unit == 0 ? texture.config.type.Value() : TextureType::Texture2D;
+        if (type == TextureType::Shadow2D || type == TextureType::ShadowCube) {
+            return fail(ShadowTexture);
+        }
+        const u32 width = texture.config.width;
+        const u32 height = texture.config.height;
+        const u32 nibbles = TextureNibbles(texture.format);
+        const u32 bytes = width * height * nibbles / 2;
+        std::array<PAddr, 6> faces{texture.config.GetPhysicalAddress()};
+        u32 face_count = 1;
+        if (type == TextureType::TextureCube) {
+            using Face = TexturingRegs::CubeFace;
+            face_count = 6;
+            for (u32 face = 0; face < 6; face++) {
+                faces[face] = r.texturing.GetCubePhysicalAddress(static_cast<Face>(face));
+            }
+        }
+        for (u32 face = 0; face < face_count; face++) {
+            const PAddr addr = faces[face];
+            if (overlaps(addr, bytes, own_depth, depth_bytes)) {
+                return fail(OwnDepthRead);
+            }
+            if (overlaps(addr, bytes, own_color, color_bytes)) {
+                // The target itself, the way the draw reads it (texture coordinate set)
+                const u32 set = unit == 2 && r.texturing.main_config.texture2_use_coord1
+                                    ? 1
+                                    : unit;
+                Common::Vec2<f32> low{};
+                Common::Vec2<f32> high{};
+                if (first_draw || type != TextureType::Texture2D || addr != own_color ||
+                    width != fb_width || height != fb_height ||
+                    nibbles * 4 !=
+                        FramebufferRegs::BytesPerColorPixel(framebuffer.color_format) * 8 ||
+                    !SmallDrawTextureSpan(is_indexed, set, low, high) || low.x < 0.f ||
+                    low.y < 0.f || high.x > 1.f || high.y > 1.f) {
+                    if (!repeat.checking) {
+                        repeat.why_text += fmt::format(
+                            "; unit {} reads the target {:08X} ({:08X} {}x{} format {}): first "
+                            "{}, type {}, span {},{}-{},{}, {} vertices, gs {}",
+                            unit, addr, own_color, width, height,
+                            static_cast<u32>(texture.format), first_draw,
+                            static_cast<u32>(type), low.x, low.y, high.x, high.y,
+                            regs.internal.pipeline.num_vertices,
+                            static_cast<u32>(regs.internal.pipeline.use_gs.Value()));
+                    }
+                    return fail(OwnColourRead);
+                }
+                // A filtered read takes in the texel beside as well
+                const bool linear =
+                    texture.config.mag_filter == TexturingRegs::TextureConfig::Linear ||
+                    texture.config.min_filter == TexturingRegs::TextureConfig::Linear;
+                const f32 margin = linear ? 1.f : 0.f;
+                if (low.x * width - margin < static_cast<f32>(area.left) ||
+                    high.x * width + margin > static_cast<f32>(area.right) ||
+                    low.y * height - margin < static_cast<f32>(area.bottom) ||
+                    high.y * height + margin > static_cast<f32>(area.top)) {
+                    return fail(OwnColourOutside);
+                }
+                h = Common::HashCombine(h, u64{0x6F776E}); // "own"
+                continue;
+            }
+            const u32 writes = memory.GpuWriteCount(addr, bytes);
+            u64 content{};
+            const auto known = std::ranges::find_if(repeat.textures, [&](const auto& t) {
+                return t.addr == addr && t.size == bytes && t.writes == writes;
+            });
+            if (known != repeat.textures.end()) {
+                content = known->hash;
+            } else {
+                repeat.texture_bytes += bytes;
+                if (bytes == 0 || repeat.texture_bytes > ListRepeat::MOST_TEXTURE_BYTES ||
+                    memory.PhysicalBytesFrom(addr) < bytes) {
+                    if (!repeat.checking) {
+                        repeat.why_text += fmt::format(
+                            "; unit {} texture {:08X} {}x{} format {} type {}: {} bytes, {} in "
+                            "all, {} textures before, {} bytes in its memory",
+                            unit, addr, width, height, static_cast<u32>(texture.format),
+                            static_cast<u32>(type), bytes, repeat.texture_bytes,
+                            repeat.textures.size(), memory.PhysicalBytesFrom(addr));
+                    }
+                    return fail(TooManyTextureBytes);
+                }
+                const u8* data = memory.GpuRead(addr, bytes);
+                if (data == nullptr) {
+                    return fail(TextureData);
+                }
+                memory.NoteGpuReference(addr, bytes, Memory::GpuReference::Texture);
+                content = Common::HashCombine(Common::ComputeHash64(data, bytes), u64{writes});
+                repeat.textures.push_back({addr, bytes, writes, content});
+            }
+            h = Common::HashCombine(h, content);
+        }
+    }
+    parts[15] = h;
+    key = Common::ComputeHash64(parts.data(), sizeof(parts));
+    return true;
+}
+
+std::array<u64, 2> PicaCore::ProgramUniformsRead(ShaderSetup& setup, u32 main) {
+    u32 bools = 0;
+    for (u32 i = 0; i < setup.uniforms.b.size(); i++) {
+        bools |= (setup.uniforms.b[i] ? 1u : 0u) << i;
+    }
+    const u64 key =
+        Common::HashCombine(RunnableHash(setup, main), u64{main} | (u64{bools} << 32));
+    auto& known = list_repeat->uniforms_read;
+    for (const auto& [program, set] : known) {
+        if (program == key) {
+            return set;
+        }
+    }
+    std::array<u64, 2> set{};
+    bool indexed = false;
+    const auto& code = setup.GetProgramCode();
+    if (!WalkUniformsRead(code, main, bools, true, set, indexed)) {
+        WalkUniformsRead(code, main, bools, false, set, indexed);
+    }
+    if (indexed) {
+        // Which of a table it reads is not known here: all of them
+        set = {~u64{0}, ~u64{0}};
+    }
+    if (known.size() >= 256) {
+        known.clear();
+    }
+    known.emplace_back(key, set);
+    return set;
+}
+
+bool PicaCore::SmallDrawTextureSpan(bool is_indexed, u32 which, Common::Vec2<f32>& low,
+                                    Common::Vec2<f32>& high) {
+    const auto& pipeline = regs.internal.pipeline;
+    const u32 count = pipeline.num_vertices;
+    if (pipeline.use_gs != PipelineRegs::UseGS::No || !primitive_assembler.IsEmpty() ||
+        count == 0 || count > 6 || which > 2) {
+        return false;
+    }
+    const PAddr base_address = pipeline.vertex_attributes.GetPhysicalBaseAddress();
+    const auto& index_info = pipeline.index_array;
+    const u8* index_address_8 = memory.GpuRead(
+        base_address + index_info.offset, pipeline.num_vertices * (index_info.format != 0 ? 2 : 1));
+    if (is_indexed && index_address_8 == nullptr) {
+        return false;
+    }
+    const u16* index_address_16 = reinterpret_cast<const u16*>(index_address_8);
+    const bool index_u16 = index_info.format != 0;
+
+    const VertexLoader loader(memory, pipeline);
+    ShaderUnit shader_unit;
+    ShaderEngine& engine = EngineForFewVertices();
+    low = {std::numeric_limits<f32>::max(), std::numeric_limits<f32>::max()};
+    high = {std::numeric_limits<f32>::lowest(), std::numeric_limits<f32>::lowest()};
+    for (u32 index = 0; index < count; ++index) {
+        const u32 vertex = is_indexed
+                               ? (index_u16 ? index_address_16[index] : index_address_8[index])
+                               : (index + pipeline.vertex_offset);
+        AttributeBuffer input;
+        loader.LoadVertex(base_address, index, vertex, input, input_default_attributes);
+        shader_unit.LoadInput(regs.internal.vs, input);
+        engine.Run(vs_setup, shader_unit);
+        AttributeBuffer output;
+        shader_unit.WriteOutput(regs.internal.vs, output);
+        const OutputVertex shaded{regs.internal.rasterizer, output};
+        const auto& tc = which == 0 ? shaded.tc0 : which == 1 ? shaded.tc1 : shaded.tc2;
+        const f32 u = tc.x.ToFloat32();
+        const f32 v = tc.y.ToFloat32();
+        if (!std::isfinite(u) || !std::isfinite(v)) {
+            return false;
+        }
+        low = {std::min(low.x, u), std::min(low.y, v)};
+        high = {std::max(high.x, u), std::max(high.y, v)};
+    }
+    return true;
 }
 
 ShaderEngine& PicaCore::EngineForFewVertices() {

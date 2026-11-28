@@ -271,9 +271,12 @@ union Light {
     BitField<11, 1, u16> specular_1_zero;
     BitField<12, 1, u16> diffuse_zero;
     BitField<13, 1, u16> ambient_zero;
+    // The light's spot table holds 1 in every entry with no slope: its attenuation is the
+    // table's scale, no lookup (LightConfig::FoldFlatTables)
+    BitField<14, 1, u16> spot_one;
 
     static consteval u64 StructHash() {
-        constexpr u64 STRUCT_VERSION = 3;
+        constexpr u64 STRUCT_VERSION = 4;
 
         using T = Light;
         return Common::HashCombine(STRUCT_VERSION,
@@ -287,17 +290,25 @@ union Light {
                                    FIELD_HASH(spot_atten_enable), FIELD_HASH(geometric_factor_0),
                                    FIELD_HASH(geometric_factor_1), FIELD_HASH(shadow_enable),
                                    FIELD_HASH(specular_0_zero), FIELD_HASH(specular_1_zero),
-                                   FIELD_HASH(diffuse_zero), FIELD_HASH(ambient_zero));
+                                   FIELD_HASH(diffuse_zero), FIELD_HASH(ambient_zero),
+                                   FIELD_HASH(spot_one));
     }
 };
 static_assert(std::has_unique_object_representations_v<Light>);
 
 struct LutConfig {
+    /// A table whose entries all hold one value with no slope gives that value for any input:
+    /// 0 or 1 are put in the shader in place of the lookup
+    static constexpr u32 FlatNone = 0;
+    static constexpr u32 FlatZero = 1;
+    static constexpr u32 FlatOne = 2;
+
     union {
         u32 raw;
         BitField<0, 1, u32> enable;
         BitField<1, 1, u32> abs_input;
         BitField<2, 3, Pica::LightingRegs::LightingLutInput> type;
+        BitField<5, 2, u32> flat;
     };
 
     // Needed for std::has_unique_object_representations_v
@@ -310,7 +321,7 @@ struct LutConfig {
     }
 
     static consteval u64 StructHash() {
-        constexpr u64 STRUCT_VERSION = 0;
+        constexpr u64 STRUCT_VERSION = 1;
 
         using T = LutConfig;
         return Common::HashCombine(STRUCT_VERSION,
@@ -320,13 +331,20 @@ struct LutConfig {
 
                                    // fields
                                    FIELD_HASH(enable), FIELD_HASH(abs_input), FIELD_HASH(type),
-                                   FIELD_HASH(scale_bits));
+                                   FIELD_HASH(flat), FIELD_HASH(scale_bits));
     }
 };
 static_assert(std::has_unique_object_representations_v<LutConfig>);
 
 struct LightConfig {
     explicit LightConfig(const Pica::LightingRegs& regs);
+
+    /// Puts in what the tables that hold one value in every entry, with no slope, give: `zero`
+    /// and `one` have a bit for each of the 24 tables (Pica::LightingRegs::LightingSampler)
+    /// that holds 0 or 1 so. A zero in a light's attenuation makes the light add nothing, in a
+    /// distribution table its specular term; a one leaves the factor at the table's scale.
+    /// Either way the lookup is gone, with the vectors and dot products only it needed.
+    void FoldFlatTables(u32 zero, u32 one);
 
     union {
         u32 raw{};

@@ -921,6 +921,34 @@ void GPU::ReportDecoderWaits() {
              "Decoder thread, a vblank: {:.2f} ms of work in {:.1f} commands; the emulation "
              "thread waited {:.2f} ms for it: {}",
              decoder_ms, commands, waited_ms, waits);
+    // Lists sent again unchanged that were not drawn again (Pica::PicaCore::ProcessCmdList)
+    const auto repeats = impl->pica.TakeListRepeatFigures();
+    static constexpr std::array<std::string_view, Pica::PicaCore::ListRepeatEndCount> end_names{
+        "same",           "different",      "first run",       "shadow or flipped",
+        "assembler busy", "scissor out",    "first not over",  "first not covering",
+        "other target",   "outside area",   "depth not kept",  "too many vertices",
+        "index data",     "vertex data",    "shadow texture",  "own depth read",
+        "own colour read", "own colour outside", "texture bytes", "texture data",
+        "immediate",      "jumped",         "no draws",        "assembler at end",
+        "capture failed", "not followed",   "backed off",      "gs uniform input",
+        "gs busy at end"};
+    std::string ends;
+    for (std::size_t i = 0; i < end_names.size(); i++) {
+        if (repeats.ends[i] != 0) {
+            ends += fmt::format("{} {}, ", end_names[i], repeats.ends[i]);
+        }
+    }
+    if (repeats.repeated != 0 || repeats.different != 0 || repeats.kept != 0 ||
+        repeats.not_put_back != 0 || !ends.empty()) {
+        LOG_INFO(HW_GPU,
+                 "Lists sent again unchanged, a vblank: {:.2f} not drawn again ({:.1f} draws "
+                 "left out); {:.2f} checked and different; {} results kept, {} that could not "
+                 "be put back; recorded runs ended: {}; drawn again to compare {}, different {}",
+                 static_cast<double>(repeats.repeated) / REPORT_VBLANKS,
+                 static_cast<double>(repeats.draws_left_out) / REPORT_VBLANKS,
+                 static_cast<double>(repeats.different) / REPORT_VBLANKS, repeats.kept,
+                 repeats.not_put_back, ends, repeats.verified, repeats.verified_different);
+    }
 }
 
 void GPU::DeliverInterrupts() {
@@ -1047,6 +1075,8 @@ void GPU::ClearAll(bool flush) {
     // The state may be about to be written out, page tables and all
     impl->memory.DisarmAll();
     impl->rasterizer->ClearAll(flush);
+    // What was kept of lists is of surfaces that are gone
+    impl->pica.ForgetListRepeats();
 }
 
 Result GPU::Execute(const Service::GSP::Command& command) {

@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <optional>
 #include <unordered_map>
 #include "video_core/rasterizer_accelerated.h"
 #include "video_core/renderer_vulkan/vk_descriptor_update_queue.h"
@@ -12,6 +13,7 @@
 #include "video_core/renderer_vulkan/vk_render_manager.h"
 #include "video_core/renderer_vulkan/vk_stream_buffer.h"
 #include "video_core/renderer_vulkan/vk_texture_runtime.h"
+#include "video_core/shader/generator/pica_fs_config.h"
 
 namespace Frontend {
 class EmuWindow;
@@ -67,6 +69,11 @@ public:
     void NoteDrawVertexColour(const std::optional<std::array<u8, 4>>& colour) override {
         draw_vertex_colour = colour;
     }
+    bool KeepsListResults() const override;
+    bool CaptureListResult(u32 slot, const Common::Rectangle<s32>& area, bool depth) override;
+    bool RestoreListResult(u32 slot, const Common::Rectangle<s32>& area, bool depth) override;
+    void ReleaseListResult(u32 slot) override;
+    u32 VerifyListResult(u32 slot, const Common::Rectangle<s32>& area) override;
 
     /// Switches the disk resources to the specified title
     void SwitchDiskResources(u64 title_id) override;
@@ -208,6 +215,8 @@ private:
         bool fs_host_scissor{};
         bool fs_color_unused{};
         u8 fs_rows_from_top{};
+        /// The lighting tables that held 0 and 1 throughout (low and high half) when it was chosen
+        u64 fs_flat_tables{};
         /// The lowest and highest index of the draw, good while has_index_range is set and
         /// InPlaceData::Generation() is index_generation
         bool has_index_range{};
@@ -289,7 +298,68 @@ private:
     bool next_draw_overwrites_color{};
     /// See NoteDrawVertexColour
     std::optional<std::array<u8, 4>> draw_vertex_colour;
+
+    /// What the draws of a command list left in an area of its target, kept to be put back
+    /// when the list comes again unchanged (CaptureListResult): images of the area's size, not
+    /// surfaces of the cache
+    struct KeptListResult {
+        std::unique_ptr<Surface> color;
+        std::unique_ptr<Surface> depth;
+    };
+    std::array<KeptListResult, 32> kept_list_results;
+    /// Kept images let go of or replaced, destroyed once the GPU is past the commands that
+    /// may use them (as the cache does with its surfaces)
+    std::vector<std::pair<std::unique_ptr<Surface>, u64>> retired_list_images;
+    void RetireListImage(std::unique_ptr<Surface>& image);
+    /// What the draws left, copied for VerifyListResult
+    std::unique_ptr<Surface> verify_image;
     bool next_draw_overwrites_depth{};
+
+public:
+    /// The lighting table lookups of the lit draws, each counted with the pixels of its draw's
+    /// rectangle: all of them, those into a table that holds one value (flat), and those that
+    /// a flat table of zeros makes needless (its own and those of the term it zeroes)
+    struct LightingLookups {
+        u32 lit_draws{};
+        u64 lit_pixels{};
+        u64 lookups{};
+        u64 flat{};
+        u64 needless{};
+        std::array<u64, 8> by_table{}; // D0, D1, SP, FR, RB, RG, RR, DA
+        std::array<u64, 8> flat_by_table{};
+        std::array<u64, 8> by_input{}; // NH, VH, NV, LN, SP, CP, -, distance
+        u64 repeated{};                // looked up by normal and view for an earlier light
+    };
+    LightingLookups TakeLightingLookups() {
+        return std::exchange(lighting_lookups, {});
+    }
+
+    /// Measuring: where the fragment shader changes, which parts of its key differ from the one
+    /// before (framebuffer, texture bits, single-level units, rows from the top, borders and
+    /// wraps, combiner stages, lighting, lights, lights' zero terms, procedural texture, level
+    /// of detail), and how often each is the only one
+    struct FragmentShaderChanges {
+        static constexpr u32 PARTS = 11;
+        u32 changes{};
+        std::array<u32, PARTS> differs{};
+        std::array<u32, PARTS> only{};
+    };
+    FragmentShaderChanges TakeFragmentShaderChanges() {
+        return std::exchange(fs_changes, {});
+    }
+
+private:
+    void CountLightingLookups(u64 pixels);
+    void NoteFragmentShaderChange(const Pica::Shader::FSConfig& fs);
+    FragmentShaderChanges fs_changes{};
+    u64 census_fs_hash{};
+    std::optional<Pica::Shader::FSConfig> census_fs_previous;
+    LightingLookups lighting_lookups{};
+    /// Per lighting table: its one value if all its entries hold it with no slope, else -1
+    std::array<s32, 24> lut_flat_value{};
+    /// The tables that hold 0, and those that hold 1, so: a bit for each
+    u32 lut_flat_zero{};
+    u32 lut_flat_one{};
 };
 
 } // namespace Vulkan
