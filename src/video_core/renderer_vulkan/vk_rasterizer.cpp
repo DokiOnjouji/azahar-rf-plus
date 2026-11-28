@@ -1760,12 +1760,16 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
     for (u32 texture_index = 0; texture_index < pica_textures.size(); ++texture_index) {
         const auto& texture = pica_textures[texture_index];
 
-        // If the texture unit is disabled bind a null surface to it
+        // If the texture unit is disabled bind a null surface to it. (With the null sampler: a
+        // surface id is no sampler id, though both are slot ids. The cube's, 1, named a sampler
+        // a fresh cache has not made yet, and what its slot held went to the driver as one,
+        // right after a save state was loaded: Fire Emblem Awakening, which leaves a cube in
+        // a unit it switches off.)
         if (!texture.enabled) {
+            const Sampler& null_sampler = res_cache.GetSampler(VideoCore::NULL_SAMPLER_ID);
             switch (texture.config.type.Value()) {
             case TextureType::TextureCube:
             case TextureType::ShadowCube: {
-                const Sampler& null_sampler = res_cache.GetSampler(VideoCore::NULL_SURFACE_CUBE_ID);
                 if (instance.IsNullDescriptorSupported()) {
                     bind(texture_index, vk::ImageView{}, null_sampler.Handle());
                 } else {
@@ -1775,7 +1779,6 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
                 break;
             }
             default: {
-                const Sampler& null_sampler = res_cache.GetSampler(VideoCore::NULL_SURFACE_ID);
                 if (instance.IsNullDescriptorSupported()) {
                     bind(texture_index, vk::ImageView{}, null_sampler.Handle());
                 } else {
