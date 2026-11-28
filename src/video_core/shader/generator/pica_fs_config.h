@@ -276,7 +276,7 @@ union Light {
     BitField<14, 1, u16> spot_one;
 
     static consteval u64 StructHash() {
-        constexpr u64 STRUCT_VERSION = 4;
+        constexpr u64 STRUCT_VERSION = 5;
 
         using T = Light;
         return Common::HashCombine(STRUCT_VERSION,

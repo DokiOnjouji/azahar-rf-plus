@@ -501,6 +501,15 @@ void PipelineCache::SwitchDiskCache(u64 title_id, const std::atomic_bool& stop_l
 }
 
 bool PipelineCache::BindPipeline(PipelineInfo& info, bool wait_built, u32 vertices) {
+    GraphicsPipeline* const pipeline = FindPipeline(info, wait_built);
+    if (!pipeline) {
+        return false;
+    }
+    BindFound(pipeline, info, CurrentBindings(), vertices);
+    return true;
+}
+
+GraphicsPipeline* PipelineCache::FindPipeline(PipelineInfo& info, bool wait_built) {
     MICROPROFILE_SCOPE(Vulkan_Bind);
 
     for (u32 i = 0; i < MAX_SHADER_STAGES; i++) {
@@ -519,9 +528,13 @@ bool PipelineCache::BindPipeline(PipelineInfo& info, bool wait_built, u32 vertic
         same_as_before ? current_pipeline : curr_disk_cache->GetPipeline(info);
     SaveDriverPipelineDiskCacheWhenDue();
     if (!pipeline->IsDone() && !pipeline->TryBuild(wait_built)) {
-        return false;
+        return nullptr;
     }
+    return pipeline;
+}
 
+void PipelineCache::BindFound(GraphicsPipeline* pipeline, const PipelineInfo& info,
+                              const Bindings& bindings, u32 vertices) {
     const bool is_dirty = scheduler.IsStateDirty(StateFlags::Pipeline);
     const bool pipeline_dirty = (current_pipeline != pipeline) || is_dirty;
     switch_counts.draws++;
@@ -553,7 +566,7 @@ bool PipelineCache::BindPipeline(PipelineInfo& info, bool wait_built, u32 vertic
     }
     scheduler.Record([this, is_dirty, pipeline_dirty, pipeline, vertices,
                       current_dynamic = current_info.dynamic_info, dynamic = info.dynamic_info,
-                      descriptor_sets = bound_descriptor_sets, offsets = offsets,
+                      descriptor_sets = bindings.sets, offsets = bindings.offsets,
                       current_rasterization = current_info.state.rasterization,
                       current_depth_stencil = current_info.state.depth_stencil,
                       rasterization = info.state.rasterization,
@@ -680,8 +693,6 @@ bool PipelineCache::BindPipeline(PipelineInfo& info, bool wait_built, u32 vertic
     current_pipeline = pipeline;
     current_pipeline_cache = curr_disk_cache.get();
     scheduler.MarkStateNonDirty(StateFlags::Pipeline | StateFlags::DescriptorSets);
-
-    return true;
 }
 
 ExtraVSConfig PipelineCache::CalcExtraConfig(const PicaVSConfig& config) {

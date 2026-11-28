@@ -76,6 +76,23 @@ struct DrawTextureRows {
     std::array<f32, 3> offset{};
 };
 
+/// What a draw reads and writes that puts what its texture 0 holds into its target pixel for
+/// pixel, as memory: `rows` stretches of row_bytes bytes, one every stride_bytes, read from
+/// `source` on and written from `dest` on (the buffers are kept in tiles of 8x8 pixels: a
+/// stretch is a row of tiles)
+struct DrawPixelCopy {
+    PAddr source{};
+    PAddr dest{};
+    u32 row_bytes{};
+    u32 stride_bytes{};
+    u32 rows{};
+
+    /// The last byte written and the one after
+    PAddr DestEnd() const {
+        return rows == 0 ? dest : dest + (rows - 1) * stride_bytes + row_bytes;
+    }
+};
+
 /// What a rule makes of a piece of work
 enum class Vote : u8 {
     /// No objection to it being carried out
@@ -120,6 +137,10 @@ public:
     virtual bool ViewportSpansTarget() = 0;
     /// How its texture coordinates go with the rows of its target. False if in no known way.
     virtual bool TextureRows(DrawTextureRows& rows) = 0;
+    /// It does nothing but put what its texture 0 holds into its target, each pixel of its
+    /// viewport from the texel at the same place, both buffers of one layout: what a copy of
+    /// that memory does as well. Shades its vertices to find out.
+    virtual bool CopiesPixels(DrawPixelCopy& copy) = 0;
 
     /// What makes a draw the same draw as another: a hash over the registers it goes by and
     /// its vertex shader. For a clear only over what the fragments go by.
@@ -189,7 +210,18 @@ public:
     /// The piece of work just voted on counts as done, whatever this rule made of it: one of
     /// the rules found its result to be there already
     virtual void OnDone() {}
+    /// Something that the rules are not asked about is about to write what the GPU draws to:
+    /// the result of a command list put back in place of its draws
+    virtual void OnOtherWork() {}
     virtual void OnFrameEnd([[maybe_unused]] const FrameFacts& facts) {}
+    /// The game itself is about to read or write the stretch of memory, and the thread that
+    /// decodes commands has been waited for: what a rule has put off of what lies there has to
+    /// be carried out first
+    virtual void OnGameAccess([[maybe_unused]] PAddr from, [[maybe_unused]] PAddr to,
+                              [[maybe_unused]] bool write) {}
+    /// What the GPU drew is about to be written to memory as it is and its surfaces dropped (a
+    /// state is saved): nothing may stay put off
+    virtual void OnSettle() {}
 };
 
 /// The rules, asked one after the other
@@ -211,7 +243,14 @@ public:
     bool LeavesOutDraw(DrawFacts& facts);
     bool LeavesOutFill(const FillFacts& facts);
     bool LeavesOutTransfer(const TransferFacts& facts);
+    /// Before something the rules are not asked about writes what the GPU draws to
+    void OtherWork();
     void EndFrame(const FrameFacts& facts);
+    /// Before the game reads or writes memory that a surface covers, from the emulation thread
+    /// with the decoder waited for (WorkRule::OnGameAccess). Not while a rule is being asked.
+    void GameAccess(PAddr from, PAddr to, bool write);
+    /// Before the GPU's surfaces are written out and dropped (WorkRule::OnSettle)
+    void Settle();
 
     /// Why the last piece of work asked about is left out (WorkRule::Why of the first rule
     /// that voted for it)
@@ -229,6 +268,8 @@ private:
         u32 fills{};
         u32 transfers{};
     };
+    /// A rule is being asked or told something: what it does then may read memory itself
+    bool busy{};
     struct Entry {
         std::unique_ptr<WorkRule> rule;
         /// Left out in the frame under way, and in the frames since the last report

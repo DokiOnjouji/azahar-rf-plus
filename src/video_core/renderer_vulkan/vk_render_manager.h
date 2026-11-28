@@ -76,6 +76,21 @@ public:
         return pass_meter.Take();
     }
 
+    /// Has `hook` called before a render pass is ended, while commands can still be recorded
+    /// into it: for whoever holds draws of the pass back (RasterizerVulkan::HeldDraw). The hook
+    /// must not begin or end a pass.
+    void SetBeforePassEnds(std::function<void()> hook) {
+        before_pass_ends = std::move(hook);
+    }
+    /// Of the pass that is open, for the times of passes: see GpuPassMeter::Target::depth_first
+    void NoteDepthFirst(u32 mode) {
+        pass_target.depth_first |= mode;
+    }
+    /// The framebuffer of the pass that is open, as the times of passes name it
+    [[nodiscard]] u64 OpenFramebuffer() const {
+        return pass.render_pass ? pass_target.framebuffer : 0;
+    }
+
     /// While this is on, clears given to DeferClear are held back. A render pass that begins
     /// on their images, with an area that can be theirs, clears as it begins: a GPU that
     /// renders in tiles then starts from the clear value, where it would have loaded from
@@ -133,11 +148,16 @@ private:
     std::array<vk::Image, 4> images;
     std::array<vk::ImageAspectFlags, 4> aspects;
     bool shadow_rendering{};
+    /// Those of the pass about to begin, until the pass before it has ended with its own
+    std::array<vk::Image, 4> next_images;
+    std::array<vk::ImageAspectFlags, 4> next_aspects;
+    bool next_shadow_rendering{};
     RenderPass pass{};
     u32 num_draws{};
     GpuPassMeter pass_meter;
     GpuPassMeter::Target pass_target, next_target;
     u32 pass_draws{};
+    std::function<void()> before_pass_ends;
 };
 
 } // namespace Vulkan

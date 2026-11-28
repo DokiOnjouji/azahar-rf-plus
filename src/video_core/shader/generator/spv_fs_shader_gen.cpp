@@ -20,11 +20,11 @@ using TextureType = TexturingRegs::TextureConfig::TextureType;
 constexpr u32 SPIRV_VERSION_1_3 = 0x00010300;
 
 FragmentModule::FragmentModule(const FSConfig& config_, const Profile& profile_,
-                               bool half_combiners_)
+                               bool half_combiners_, bool light_blocks_)
     : Sirit::Module{SPIRV_VERSION_1_3}, config{config_}, profile{profile_},
       use_fragment_shader_barycentric{profile.has_fragment_shader_barycentric &&
                                       config.lighting.enable},
-      half_combiners{half_combiners_} {
+      half_combiners{half_combiners_}, light_blocks{light_blocks_} {
     config.ApplyProfile(profile_);
     DefineArithmeticTypes();
     DefineUniformStructs();
@@ -253,6 +253,13 @@ void FragmentModule::WriteLighting() {
 #endif
 
     const auto& lighting = config.lighting;
+
+    // A light that adds nothing at a pixel is not worked out there: see the loop over the
+    // lights. Its block must not be the first to load the buffer of the tables, which the
+    // lights after it could not use from there.
+    if (light_blocks && !Sirit::ValidId(texture_buffer_lut_lf)) {
+        texture_buffer_lut_lf = OpLoad(image_buffer_id, texture_buffer_lut_lf_id);
+    }
 
     // Define lighting globals
     Id diffuse_sum{ConstF32(0.f, 0.f, 0.f, 1.f)};
@@ -525,7 +532,10 @@ void FragmentModule::WriteLighting() {
 
         // If enabled, compute distance attenuation value
         Id dist_atten{ConstF32(1.f)};
+        // Whether an attenuation of the light comes out of a table, and so can be zero
+        bool attenuated = false;
         if (light_used && light_config.dist_atten_enable) {
+            attenuated = true;
             const Id dist_atten_scale{GetLightMember(8)};
             const Id dist_atten_bias{GetLightMember(7)};
             const Id index{OpFma(f32_id, dist_atten_scale, light_distance, dist_atten_bias)};
@@ -567,7 +577,54 @@ void FragmentModule::WriteLighting() {
                     LightingRegs::SpotlightAttenuationSampler(light_config.num), light_config.num,
                     lighting.lut_sp.type, lighting.lut_sp.abs_input)};
                 spot_atten = OpFMul(f32_id, ConstF32(lighting.lut_sp.GetScale()), value);
+                attenuated = true;
             }
+        }
+
+        // Both attenuations scale every term of the light: they are multiplied with each other
+        // once, as scalars, instead of each with the three components of both sums
+        const Id atten{OpFMul(f32_id, dist_atten, spot_atten)};
+
+        // Where that is zero the light adds zero to both sums, and so it does where it faces
+        // away from the surface if it has no ambient part and its highlights go by the same
+        // sign. The rest of the light is in a block of its own that such pixels skip: the
+        // tables it looks up are not fetched for them, and a GPU that runs more pixels at once
+        // the fewer values a shader holds (Adreno) holds one light's at a time, not those of all
+        // lights side by side as its compiler orders them otherwise. (Not zero or not a number:
+        // what the terms come to then is left to them, as before.)
+        const bool facing_scales_all =
+            !ambient_used && (!secondary_used || lighting.clamp_highlights);
+        // (Worth a branch only where a table is looked up in the block)
+        const auto looked_up = [&](const LutConfig& lut, LightingRegs::LightingSampler sampler) {
+            return lut.enable && lut.flat == LutConfig::FlatNone &&
+                   LightingRegs::IsLightingSamplerSupported(lighting.config, sampler);
+        };
+        const bool block_looks_up =
+            (spec0_used &&
+             looked_up(lighting.lut_d0, LightingRegs::LightingSampler::Distribution0)) ||
+            (spec1_used &&
+             (looked_up(lighting.lut_d1, LightingRegs::LightingSampler::Distribution1) ||
+              looked_up(lighting.lut_rr, LightingRegs::LightingSampler::ReflectRed) ||
+              looked_up(lighting.lut_rg, LightingRegs::LightingSampler::ReflectGreen) ||
+              looked_up(lighting.lut_rb, LightingRegs::LightingSampler::ReflectBlue)));
+        const bool in_block =
+            light_blocks && light_used && block_looks_up && (facing_scales_all || attenuated);
+        Id block_head{};
+        Id block_body{};
+        Id block_merge{};
+        const Id diffuse_before{diffuse_sum};
+        const Id specular_before{specular_sum};
+        if (in_block) {
+            const Id scale{facing_scales_all ? OpFMul(f32_id, atten, dot_product) : atten};
+            const Id adds{OpFUnordNotEqual(bool_id, scale, ConstF32(0.f))};
+            block_head = OpLabel();
+            block_body = OpLabel();
+            block_merge = OpLabel();
+            OpBranch(block_head);
+            AddLabel(block_head);
+            OpSelectionMerge(block_merge, spv::SelectionControlMask::MaskNone);
+            OpBranchConditional(adds, block_body, block_merge);
+            AddLabel(block_body);
         }
 
         if ((light_config.geometric_factor_0 && spec0_used) ||
@@ -654,10 +711,6 @@ void FragmentModule::WriteLighting() {
             lighting.shadow_secondary && light_config.shadow_enable;
         const Id shadow_rgb{OpVectorShuffle(vec_ids.Get(3), shadow, shadow, 0, 1, 2)};
 
-        // Both attenuations scale every term of the light: they are multiplied with each other
-        // once, as scalars, instead of each with the three components of both sums
-        const Id atten{OpFMul(f32_id, dist_atten, spot_atten)};
-
         // Compute primary fragment color (diffuse lighting) function
         if (primary_used) {
             Id diffuse_sum_rgb{ConstF32(0.f, 0.f, 0.f)};
@@ -693,6 +746,19 @@ void FragmentModule::WriteLighting() {
             }
             const Id specular_sum_rgba{PadVectorF32(specular_sum_rgb, vec_ids.Get(4), 0.f)};
             specular_sum = OpFAdd(vec_ids.Get(4), specular_sum, specular_sum_rgba);
+        }
+
+        if (in_block) {
+            OpBranch(block_merge);
+            AddLabel(block_merge);
+            if (primary_used) {
+                diffuse_sum =
+                    OpPhi(vec_ids.Get(4), diffuse_sum, block_body, diffuse_before, block_head);
+            }
+            if (secondary_used) {
+                specular_sum =
+                    OpPhi(vec_ids.Get(4), specular_sum, block_body, specular_before, block_head);
+            }
         }
     }
 
@@ -1948,8 +2014,8 @@ void FragmentModule::DefineInterface() {
 }
 
 std::vector<u32> GenerateFragmentShader(const FSConfig& config, const Profile& profile,
-                                        bool half_combiners) {
-    FragmentModule module{config, profile, half_combiners};
+                                        bool half_combiners, bool light_blocks) {
+    FragmentModule module{config, profile, half_combiners, light_blocks};
     module.Generate();
     return module.Assemble();
 }

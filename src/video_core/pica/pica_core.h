@@ -28,6 +28,7 @@ class MemorySystem;
 }
 
 namespace VideoCore {
+struct DrawPixelCopy;
 struct DrawTextureRows;
 class RasterizerInterface;
 class WorkRules;
@@ -472,6 +473,8 @@ private:
     /// draws of two triangles at the most, whose vertices are shaded here to find out.
     /// False if it is none.
     bool TextureRowsOfDraw(bool is_indexed, VideoCore::DrawTextureRows& rows);
+    /// See VideoCore::DrawFacts::CopiesPixels
+    bool PixelCopyOfDraw(bool is_indexed, VideoCore::DrawPixelCopy& copy);
 
     /// The colour every vertex of the draw about to be carried out puts out, as the fragment
     /// shader takes it (rounded to bytes), where that is the same for all of them and close

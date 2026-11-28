@@ -157,7 +157,8 @@ GPU::GPU(Core::System& system, Frontend::EmuWindow& emu_window,
     // matter, each is told of everything and votes.
     work_rules->Add(std::make_unique<RepeatedEyeRule>());
     work_rules->Add(std::make_unique<RepeatedRunRule>());
-    work_rules->Add(std::make_unique<TwinPassRule>());
+    work_rules->Add(std::make_unique<TwinPassRule>(
+        [this](const DrawPixelCopy& copy) { CarryOutPixelCopy(copy); }));
 
     impl->vblank_event = impl->timing.RegisterEvent(
         "GPU::VBlankCallback",
@@ -758,6 +759,14 @@ void GPU::NoteAccess(WaitReason reason) {
     impl->touched[static_cast<std::size_t>(reason)].fetch_add(1, std::memory_order_relaxed);
 }
 
+void GPU::NoteGameAccess(PAddr addr, u32 size, bool write) {
+    // (The decoder's own reads are not the game's, and the rules are at work while it runs)
+    if (impl->decoder.joinable() && std::this_thread::get_id() == impl->decoder_id.load()) {
+        return;
+    }
+    work_rules->GameAccess(addr, addr + size, write);
+}
+
 void GPU::WaitIdle(WaitReason reason) {
     if (!impl->decoder.joinable() || std::this_thread::get_id() == impl->decoder_id.load()) {
         return;
@@ -1099,6 +1108,10 @@ void GPU::ClearAll(bool flush) {
     WaitIdle();
     // The state may be about to be written out, page tables and all
     impl->memory.DisarmAll();
+    if (flush) {
+        // (While the surfaces it would be made between are still there)
+        work_rules->Settle();
+    }
     impl->rasterizer->ClearAll(flush);
     // What was kept of lists is of surfaces that are gone
     impl->pica.ForgetListRepeats();
@@ -1569,6 +1582,32 @@ void GPU::MemoryFill(u32 index, u32 intr_index) {
     // This was confirmed to happen on hardware even if "address_start" is zero.
     config.trigger.Assign(0);
     config.finished.Assign(1);
+}
+
+void GPU::CarryOutPixelCopy(const DrawPixelCopy& copy) {
+    if (copy.rows == 0 || copy.row_bytes == 0 || copy.row_bytes > copy.stride_bytes ||
+        (copy.row_bytes | copy.stride_bytes | copy.source | copy.dest) % 16 != 0) {
+        LOG_ERROR(HW_GPU, "A copy of pixels put off cannot be carried out: {} rows of {} in {}",
+                  copy.rows, copy.row_bytes, copy.stride_bytes);
+        return;
+    }
+    Pica::DisplayTransferConfig config{};
+    config.input_address = copy.source / 8;
+    config.output_address = copy.dest / 8;
+    config.is_texture_copy.Assign(1);
+    config.texture_copy.size = copy.rows * copy.row_bytes;
+    config.texture_copy.input_width.Assign(copy.row_bytes / 16);
+    config.texture_copy.input_gap.Assign((copy.stride_bytes - copy.row_bytes) / 16);
+    config.texture_copy.output_width.Assign(copy.row_bytes / 16);
+    config.texture_copy.output_gap.Assign((copy.stride_bytes - copy.row_bytes) / 16);
+    CITRA_FRAME_DUMP("texcopy for a draw put off {:08X}->{:08X} size {} rows of {}+{}", copy.source,
+                     copy.dest, config.texture_copy.size, copy.row_bytes,
+                     copy.stride_bytes - copy.row_bytes);
+    if (!impl->rasterizer->AccelerateTextureCopy(config)) {
+        CITRA_FRAME_DUMP("  texcopy: SOFTWARE fallback");
+        impl->memory.NoteGpuWritten(copy.dest, copy.DestEnd() - copy.dest);
+        impl->sw_blitter->TextureCopy(config);
+    }
 }
 
 void GPU::MemoryTransfer() {

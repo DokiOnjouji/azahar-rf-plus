@@ -3085,6 +3085,9 @@ public:
     bool TextureRows(VideoCore::DrawTextureRows& rows) override {
         return !immediate && pica.TextureRowsOfDraw(is_indexed, rows);
     }
+    bool CopiesPixels(VideoCore::DrawPixelCopy& copy) override {
+        return !immediate && pica.PixelCopyOfDraw(is_indexed, copy);
+    }
     u64 StateHash(bool as_clear) override {
         const std::size_t which = as_clear ? 1 : 0;
         if (!hash_known[which]) {
@@ -3217,6 +3220,20 @@ void PicaCore::DrawArrays(bool is_indexed) {
             (flat && (experiments & Common::TraceMarkers::SkipFlatDraws)) ||
             (effect && (experiments & Common::TraceMarkers::SkipEffectDraws)) ||
             (solid && (experiments & Common::TraceMarkers::SkipUnlitSolidDraws))) {
+            return;
+        }
+    }
+    if ((Common::TraceMarkers::Experiments4() & Common::TraceMarkers::OnlyOpaqueDraws) != 0)
+        [[unlikely]] {
+        using Factor = FramebufferRegs::BlendFactor;
+        const auto& merger = regs.internal.framebuffer.output_merger;
+        const bool blends =
+            merger.alphablend_enable && (merger.alpha_blending.factor_source_rgb != Factor::One ||
+                                         merger.alpha_blending.factor_dest_rgb != Factor::Zero);
+        const bool opaque = merger.depth_test_enable && merger.depth_write_enable &&
+                            regs.internal.framebuffer.framebuffer.allow_depth_stencil_write != 0 &&
+                            !merger.alpha_test.enable && !blends;
+        if (!opaque) {
             return;
         }
     }
@@ -3760,6 +3777,9 @@ bool PicaCore::RunListChecking(const u8* head, u32 size) {
         same = false;
     }
     if (same) {
+        if (work_rules != nullptr) {
+            work_rules->OtherWork();
+        }
         same = rasterizer->RestoreListResult(static_cast<u32>(&record - repeat.records.data()),
                                              record.area, record.keep_depth);
         if (!same) {
@@ -3843,6 +3863,9 @@ bool PicaCore::RepeatOnDraw(bool is_indexed, Facts& facts) {
                 return true;
             }
             const u32 slot = static_cast<u32>(&record - repeat.records.data());
+            if (work_rules != nullptr) {
+                work_rules->OtherWork();
+            }
             if (!rasterizer->RestoreListResult(slot, record.area, record.keep_depth)) {
                 repeat.not_put_back.fetch_add(1, std::memory_order_relaxed);
                 repeat.different = true;
@@ -5507,6 +5530,140 @@ bool PicaCore::TextureRowsOfDraw(bool is_indexed, VideoCore::DrawTextureRows& ro
         any = any || on_the_line;
     }
     return any;
+}
+
+bool PicaCore::PixelCopyOfDraw(bool is_indexed, VideoCore::DrawPixelCopy& copy) {
+    using Stage = TexturingRegs::TevStageConfig;
+    const auto& pipeline = regs.internal.pipeline;
+    const auto& texturing = regs.internal.texturing;
+    const auto& target = regs.internal.framebuffer.framebuffer;
+    const auto& merger = regs.internal.framebuffer.output_merger;
+    const auto& rasterizer = regs.internal.rasterizer;
+    const u32 count = pipeline.num_vertices;
+    if (pipeline.use_gs != PipelineRegs::UseGS::No || !primitive_assembler.IsEmpty() || count < 3 ||
+        count > 6) {
+        return false;
+    }
+
+    // Every pixel of the viewport is written, all of it, and nothing else is: no depth, no
+    // stencil
+    if (!MayOverwriteArea(regs.internal).color ||
+        (merger.depth_write_enable && target.allow_depth_stencil_write != 0) ||
+        (regs.internal.framebuffer.HasStencil() && merger.stencil_test.enable)) {
+        return false;
+    }
+    // What is written is the texel and nothing but it: the first combiner stage takes it as it
+    // is, the others pass on what they are given, and no fog comes over it
+    const auto stages = texturing.GetTevStages();
+    for (std::size_t i = 0; i < stages.size(); i++) {
+        const Stage& stage = stages[i];
+        const Stage::Source source = i == 0 ? Stage::Source::Texture0 : Stage::Source::Previous;
+        if (stage.color_source1 != source || stage.alpha_source1 != source ||
+            stage.color_modifier1 != Stage::ColorModifier::SourceColor ||
+            stage.alpha_modifier1 != Stage::AlphaModifier::SourceAlpha ||
+            stage.color_op != Stage::Operation::Replace ||
+            stage.alpha_op != Stage::Operation::Replace || stage.GetColorMultiplier() != 1 ||
+            stage.GetAlphaMultiplier() != 1) {
+            return false;
+        }
+    }
+    if (texturing.fog_mode != TexturingRegs::FogMode::None) {
+        return false;
+    }
+    // The texture is an image laid out as the target is, of which the texel nearest is taken.
+    // (Colour buffers are kept the way textures are, in tiles of 8x8 pixels.)
+    const auto& texture = texturing.texture0;
+    const u32 width = target.GetWidth();
+    const u32 height = target.GetHeight();
+    if (!texturing.main_config.texture0_enable ||
+        texture.type != TexturingRegs::TextureConfig::Texture2D ||
+        texturing.texture0_format != TexturingRegs::TextureFormat::RGBA8 ||
+        target.color_format != FramebufferRegs::ColorFormat::RGBA8 || texture.width != width ||
+        texture.height != height || texture.mag_filter != TexturingRegs::TextureConfig::Nearest ||
+        texture.min_filter != TexturingRegs::TextureConfig::Nearest || texture.lod.min_level != 0 ||
+        target.IsFlipped()) {
+        return false;
+    }
+    // The area: the viewport, whole tiles of it inside the target
+    const auto viewport = rasterizer.GetViewportRect();
+    if (viewport.left < 0 || viewport.bottom < 0 || viewport.right <= viewport.left ||
+        viewport.top <= viewport.bottom || static_cast<u32>(viewport.right) > width ||
+        static_cast<u32>(viewport.top) > height ||
+        ((viewport.left | viewport.right | viewport.bottom | viewport.top) & 7) != 0 ||
+        (width & 7) != 0 || (height & 7) != 0) {
+        return false;
+    }
+
+    // Each vertex takes the texel at the place it is put at, all at one distance: so does every
+    // pixel between them
+    const PAddr base_address = pipeline.vertex_attributes.GetPhysicalBaseAddress();
+    const auto& index_info = pipeline.index_array;
+    const u8* index_address_8 = memory.GpuRead(
+        base_address + index_info.offset, pipeline.num_vertices * (index_info.format != 0 ? 2 : 1));
+    if (is_indexed && index_address_8 == nullptr) {
+        return false;
+    }
+    const u16* index_address_16 = reinterpret_cast<const u16*>(index_address_8);
+    const bool index_u16 = index_info.format != 0;
+    const VertexLoader loader(memory, pipeline);
+    ShaderUnit shader_unit;
+    ShaderEngine& engine = EngineForFewVertices();
+    const f32 half_width = f24::FromRaw(rasterizer.viewport_size_x).ToFloat32();
+    const f32 half_height = f24::FromRaw(rasterizer.viewport_size_y).ToFloat32();
+    constexpr f32 TOLERANCE = 1.f / 128.f;
+    f32 first_w = 0.f;
+    for (u32 index = 0; index < count; ++index) {
+        const u32 vertex = is_indexed
+                               ? (index_u16 ? index_address_16[index] : index_address_8[index])
+                               : (index + pipeline.vertex_offset);
+        AttributeBuffer input;
+        loader.LoadVertex(base_address, index, vertex, input, input_default_attributes);
+        shader_unit.LoadInput(regs.internal.vs, input);
+        engine.Run(vs_setup, shader_unit);
+        AttributeBuffer output;
+        shader_unit.WriteOutput(regs.internal.vs, output);
+        const OutputVertex shaded{rasterizer, output};
+        const f32 w = shaded.pos.w.ToFloat32();
+        if (!(w > 0.f)) {
+            return false;
+        }
+        if (index == 0) {
+            first_w = w;
+        } else if (std::abs(w - first_w) > 1e-5f * first_w) {
+            return false;
+        }
+        const f32 x = (shaded.pos.x.ToFloat32() / w + 1.f) * half_width +
+                      static_cast<f32>(rasterizer.viewport_corner.x);
+        const f32 y = (shaded.pos.y.ToFloat32() / w + 1.f) * half_height +
+                      static_cast<f32>(rasterizer.viewport_corner.y);
+        const f32 texel_x = shaded.tc0.x.ToFloat32() * static_cast<f32>(width);
+        const f32 texel_y = shaded.tc0.y.ToFloat32() * static_cast<f32>(height);
+        if (!(std::abs(texel_x - x) <= TOLERANCE) || !(std::abs(texel_y - y) <= TOLERANCE)) {
+            return false;
+        }
+    }
+    bool exactly = false;
+    if (!CoversViewport(is_indexed, &exactly) || !exactly) {
+        return false;
+    }
+
+    // As memory: rows of tiles, the topmost first, 64 pixels of 4 bytes to a tile
+    const u32 row_stride = width * 8 * 4;
+    const u32 offset = (height - static_cast<u32>(viewport.top)) / 8 * row_stride +
+                       static_cast<u32>(viewport.left) * 8 * 4;
+    copy.source = texture.GetPhysicalAddress() + offset;
+    copy.dest = target.GetColorBufferPhysicalAddress() + offset;
+    copy.row_bytes = static_cast<u32>(viewport.right - viewport.left) * 8 * 4;
+    copy.stride_bytes = row_stride;
+    copy.rows = static_cast<u32>(viewport.top - viewport.bottom) / 8;
+    // It is carried out as a texture copy, which moves 16 bytes at a time
+    // (GPU::CarryOutPixelCopy): a draw it could not stand for is drawn
+    if (((copy.source | copy.dest) & 15) != 0) {
+        return false;
+    }
+    // What is read is not what is written
+    const u32 extent = copy.DestEnd() - copy.dest;
+    return copy.source + extent <= copy.dest || copy.dest + extent <= copy.source;
 }
 
 #ifdef CITRA_ENABLE_TRACE_MARKERS

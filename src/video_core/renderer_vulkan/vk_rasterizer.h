@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <memory>
 #include <optional>
 #include <unordered_map>
 #include "video_core/rasterizer_accelerated.h"
@@ -125,8 +126,85 @@ private:
     /// Internal implementation for AccelerateDrawBatch
     bool AccelerateDrawBatchInternal(bool is_indexed);
 
-    /// Setup index array for AccelerateDrawBatch
+    /// Setup index array for AccelerateDrawBatch: uploads the indices where that is needed and
+    /// says where the draw finds them (index_binding)
     void SetupIndexArray();
+
+    /**
+     * Depth drawn first.
+     *
+     * A game draws the solid parts of its scene in an order of its own, and a pixel is shaded
+     * for every one of them that is nearer than what was there, to be overwritten by the next
+     * that is nearer still (Monster Hunter 4: 2.6 times a pixel for its solid draws). The GPU
+     * rejects a hidden fragment before shading it only against what is drawn already. So for
+     * a run of draws in one render pass the solid ones are drawn twice: first for their depth
+     * alone, all of them, then in the game's order with the depth test at "equal" and depth
+     * not written, which shades each pixel for the draw that is seen there and for no other.
+     * For depth alone the order is free, so the last draw goes first: what is near tends to
+     * come late, and the far draws are then turned away by the depth test in that pass too.
+     *
+     * That makes the same picture, exactly, where it is done: for a draw that is opaque
+     * (replaces what is there in all four channels, no alpha test, no stencil), tests depth
+     * with "less or equal" and writes it, has its depth from the rasterizer (not from its
+     * fragment shader) and its vertices shaded on the GPU, by the same vertex shader both
+     * times, whose position is declared invariant. With "less or equal" the later of two
+     * draws of the very same depth wins, before and after; with "less" the earlier one does,
+     * which "equal" cannot give: those are drawn as they are. The other draws of the run
+     * (blended, alpha-tested, without depth) stay where they are in the order. What they
+     * find differs only where a solid draw after them is nearer than they are, and there
+     * that draw covers what they did, before and after. That holds as long as the solid draw
+     * is seen: a draw that writes depth and lets the colour below it show (blended, or not
+     * all four channels) can hide a solid draw that comes after it, whose depth, drawn first,
+     * would still have turned away what was drawn before both and shows through. So such a
+     * draw ends the run, as does one that writes depth otherwise than through "less" or
+     * "less or equal", or that tests or writes stencil.
+     *
+     * So the draws of such a run are held back (HeldDraw: put together as always, uniforms
+     * and vertices uploaded, pipeline found, but not recorded) until the pass ends or a draw
+     * comes that ends the run, and are recorded then. They are held from the pass's first
+     * draw, not from the first solid one: what a game draws before its solid draws (a sky, a
+     * backdrop) is mostly covered by them, and is turned away where it is only once their
+     * depth is there. In Monster Hunter 4 that is what makes it pay at all.
+     *
+     * Whether it pays is measured for each target: frames with and without take turns for a
+     * while, the GPU's time for the pass is compared (RenderManager's times of passes), and
+     * the better way is kept for some seconds, then tried again. Drawing depth first is not
+     * cheap: the vertices of those draws twice, and a pass over their depth in which an
+     * Adreno of the 6xx generation still runs a fragment shader for every pixel (it cannot
+     * leave the stage out of a draw; an empty one is what it runs here). Monster Hunter 4 on
+     * an Adreno 650 at 7x, scene pass 6.3 ms: the draws for depth alone about 1.5 ms, the
+     * shading they save about as much, the draws before them another 0.5 ms, in all 5.8 ms.
+     * A scene whose solid draws hardly hide each other (Luigi's Mansion: Dark Moon: a dozen
+     * such draws over a seventh of the screen) is left as it is by the turns.
+     *
+     * OFF unless asked for (DepthFirstByTurns in debug.azahar.experiment5, or AlwaysDepthFirst
+     * to do it for every run without measuring): with Mesa's Turnip on an Adreno 650 the GPU
+     * hangs within seconds when both of Monster Hunter 4's scene passes are drawn with it (the
+     * game draws its scene twice; TwinPassRule usually leaves the second out, and then nothing
+     * hangs). Four runs of four, none without depth first. It is the driver's known hang of
+     * the vertex stage (kernel: "GPU hang detected", CP, PC, VFD, VPC, SP and HLSQ busy),
+     * which is rare otherwise; drawing depth first makes long runs of draws that share one
+     * program, and the hang comes at a change of program after such draws. Until that hang is
+     * understood this stays out: a few percent of GPU time do not weigh up a lost device.
+     * NoDepthFirst overrides both. Variants and measuring aids: Common::TraceMarkers::Experiment5.
+     *
+     * Draws held back are recorded when their pass ends, and a submission ends it: that is why
+     * Scheduler::SubmitExecution marks the state as unset only after its callbacks have run.
+     */
+    struct DepthFirst;
+    struct HeldDraw;
+    std::unique_ptr<DepthFirst> depth_first;
+    /// Records the draws held back, if any: before anything else is recorded
+    void FlushHeldDraws();
+    /// Before a render pass ends: what was held of it is recorded
+    void PassEnds();
+    /// The draw just put together: held back if a run is under way or begins with it, recorded
+    /// otherwise (after what was held, if it ends a run)
+    void HoldOrRecord(HeldDraw& draw);
+    /// Has the draw's depth drawn first, if the two pipelines that takes are built
+    void MakeDepthFirst(HeldDraw& draw);
+    /// Records a draw: for its depth alone, or as it is in the game's order
+    void RecordHeld(const HeldDraw& draw, bool first);
 
     /// Setup vertex array for AccelerateDrawBatch
     void SetupVertexArray();
@@ -171,6 +249,13 @@ private:
 
     VertexLayout software_layout;
     std::array<u32, 16> binding_offsets{};
+    /// Where the draw being put together finds its indices
+    struct IndexBinding {
+        vk::Buffer buffer{};
+        u32 offset{};
+        vk::IndexType type{};
+    };
+    IndexBinding index_binding{};
     /// One bit a vertex binding: set if its data is taken from the emulated memory, where the
     /// game has it, and the offset is one into guest_memory; from stream_buffer otherwise
     u16 bindings_in_guest_memory{};
@@ -338,10 +423,17 @@ public:
         std::array<u64, 8> flat_by_table{};
         std::array<u64, 8> by_input{}; // NH, VH, NV, LN, SP, CP, -, distance
         u64 repeated{};                // looked up by normal and view for an earlier light
+        /// By how many straight pieces the table is made of (1 to 3; 0 for more, a curve):
+        /// what arithmetic could stand in for
+        std::array<u64, 4> by_pieces{};
     };
     LightingLookups TakeLightingLookups() {
         return std::exchange(lighting_lookups, {});
     }
+
+    /// The GPU's time for passes that were finished, as RenderManager gives it: for deciding
+    /// where depth is drawn first (DepthFirst). On the thread that draws.
+    void NotePassTime(const GpuPassMeter::Sum& sum);
 
     /// Measuring: where the fragment shader changes, which parts of its key differ from the one
     /// before (framebuffer, texture bits, single-level units, rows from the top, borders and
@@ -366,6 +458,8 @@ private:
     LightingLookups lighting_lookups{};
     /// Per lighting table: its one value if all its entries hold it with no slope, else -1
     std::array<s32, 24> lut_flat_value{};
+    /// Per lighting table, for the census: the straight pieces it is made of, 0 for over three
+    std::array<u8, 24> lut_pieces{};
     /// The tables that hold 0, and those that hold 1, so: a bit for each
     u32 lut_flat_zero{};
     u32 lut_flat_one{};

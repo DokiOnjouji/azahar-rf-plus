@@ -246,6 +246,21 @@ GpuPassMeter::GpuPassMeter(const Instance& instance_) : instance{instance_} {
     } catch (const vk::SystemError&) {
         // Nothing is measured then
     }
+#ifdef CITRA_ENABLE_TRACE_MARKERS
+    // (The device is made with the feature only in these builds)
+    if (pool && physical_device.getFeatures().pipelineStatisticsQuery) {
+        const vk::QueryPoolCreateInfo count_info = {
+            .queryType = vk::QueryType::ePipelineStatistics,
+            .queryCount = SLOTS,
+            .pipelineStatistics = vk::QueryPipelineStatisticFlagBits::eFragmentShaderInvocations,
+        };
+        try {
+            count_pool = instance.GetDevice().createQueryPoolUnique(count_info);
+        } catch (const vk::SystemError&) {
+            // Nothing is counted then
+        }
+    }
+#endif
 }
 
 GpuPassMeter::~GpuPassMeter() = default;
@@ -266,6 +281,12 @@ void GpuPassMeter::Begin(vk::CommandBuffer cmdbuf) {
     is_open = true;
     cmdbuf.resetQueryPool(*pool, open_slot * 2, 2);
     cmdbuf.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, *pool, open_slot * 2);
+    // The count spans the pass: begun before it and ended after it
+    is_counted = count_pool && Common::Hitches::IsEnabled();
+    if (is_counted) {
+        cmdbuf.resetQueryPool(*count_pool, open_slot, 1);
+        cmdbuf.beginQuery(*count_pool, open_slot, {});
+    }
 }
 
 void GpuPassMeter::End(vk::CommandBuffer cmdbuf, const Target& target, u32 draws) {
@@ -273,9 +294,13 @@ void GpuPassMeter::End(vk::CommandBuffer cmdbuf, const Target& target, u32 draws
         return;
     }
     is_open = false;
+    if (is_counted) {
+        cmdbuf.endQuery(*count_pool, open_slot);
+    }
     cmdbuf.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, *pool, open_slot * 2 + 1);
     std::scoped_lock lock{mutex};
-    pending.push_back(Pending{.slot = open_slot, .target = target, .draws = draws});
+    pending.push_back(
+        Pending{.slot = open_slot, .target = target, .draws = draws, .counted = is_counted});
 }
 
 std::vector<GpuPassMeter::Sum> GpuPassMeter::Take() {
@@ -307,6 +332,7 @@ std::vector<GpuPassMeter::Sum> GpuPassMeter::Take() {
         auto sum = std::ranges::find_if(sums, [&](const Sum& one) {
             return one.target.framebuffer == entry.target.framebuffer &&
                    one.target.loads == entry.target.loads &&
+                   one.target.depth_first == entry.target.depth_first &&
                    one.target.width == entry.target.width &&
                    one.target.height == entry.target.height;
         });
@@ -320,6 +346,16 @@ std::vector<GpuPassMeter::Sum> GpuPassMeter::Take() {
         }
         sum->passes++;
         sum->draws += entry.draws;
+        if (entry.counted) {
+            // (Ended before the pass's second time stamp, which is there)
+            std::array<u64, 2> count{};
+            const vk::Result counted = instance.GetDevice().getQueryPoolResults(
+                *count_pool, entry.slot, 1, sizeof(count), count.data(), sizeof(count),
+                vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWithAvailability);
+            if (counted == vk::Result::eSuccess && count[1] != 0) {
+                sum->fragments += count[0];
+            }
+        }
     }
     std::ranges::sort(sums, [](const Sum& a, const Sum& b) { return a.time > b.time; });
     return sums;
@@ -354,6 +390,10 @@ Scheduler::~Scheduler() = default;
 void Scheduler::Flush(vk::Semaphore signal, vk::Semaphore wait) {
     // When flushing, we only send data to the worker thread; no waiting is necessary.
     SubmitExecution(signal, wait);
+}
+
+void Scheduler::FlushLate(const vk::Semaphore* signal, const vk::Semaphore* wait) {
+    SubmitExecution(nullptr, nullptr, signal, wait);
 }
 
 void Scheduler::Finish(vk::Semaphore signal, vk::Semaphore wait) {
@@ -500,22 +540,34 @@ void Scheduler::AllocateWorkerCommandBuffers() {
     gpu_time.Begin(current_cmdbuf);
 }
 
-void Scheduler::SubmitExecution(vk::Semaphore signal_semaphore, vk::Semaphore wait_semaphore) {
-    state = StateFlags::AllDirty;
+void Scheduler::SubmitExecution(vk::Semaphore signal_semaphore, vk::Semaphore wait_semaphore,
+                                const vk::Semaphore* late_signal, const vk::Semaphore* late_wait) {
     const u64 signal_value = master_semaphore->NextTick();
 
     is_submitting = true;
     on_submit();
     is_submitting = false;
+    // Only now: the next command buffer has none of the state that was set in this one.
+    // What the callbacks record still goes into this one, and it may be draws (those the
+    // rasterizer held back are recorded when their pass ends, and a submission ends it:
+    // RasterizerVulkan::FlushHeldDraws). Binding them marks the state as set; marked before
+    // them, the next command buffer would begin with that mark and leave out whatever its
+    // first draw has in common with the last one here: no pipeline bound, no viewport, depth
+    // or blend state set, which draws wrong on some frames and can hang the GPU.
+    state = StateFlags::AllDirty;
     CITRA_TRACE_COUNT(Submits);
     CITRA_FRAME_DUMP("vk submit");
 
-    Record([signal_semaphore, wait_semaphore, signal_value, this](vk::CommandBuffer cmdbuf) {
+    Record([signal_semaphore, wait_semaphore, late_signal, late_wait, signal_value,
+            this](vk::CommandBuffer cmdbuf) {
         MICROPROFILE_SCOPE(Vulkan_Submit);
         CITRA_TRACE_SCOPE("vkQueueSubmit");
         std::scoped_lock lock{submit_mutex};
         gpu_time.End(cmdbuf, signal_value);
-        master_semaphore->SubmitWork(cmdbuf, wait_semaphore, signal_semaphore, signal_value);
+        // (Semaphores of a frame that got its image only now, see FlushLate)
+        const vk::Semaphore wait = late_wait ? *late_wait : wait_semaphore;
+        const vk::Semaphore signal = late_signal ? *late_signal : signal_semaphore;
+        master_semaphore->SubmitWork(cmdbuf, wait, signal, signal_value);
     });
 
     master_semaphore->Refresh();

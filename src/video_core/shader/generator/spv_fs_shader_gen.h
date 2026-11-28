@@ -38,7 +38,8 @@ class FragmentModule : public Sirit::Module {
     static constexpr u32 NUM_NON_PROC_TEX_UNITS = 3;
 
 public:
-    explicit FragmentModule(const FSConfig& config, const Profile& profile, bool half_combiners);
+    explicit FragmentModule(const FSConfig& config, const Profile& profile, bool half_combiners,
+                            bool light_blocks = true);
     ~FragmentModule();
 
     /// Emits SPIR-V bytecode corresponding to the provided pica fragment configuration
@@ -334,6 +335,8 @@ private:
     /// Whether the combiners work in half precision, and whether that is what is being written
     bool half_combiners{};
     bool relaxed{};
+    /// Whether a light that adds nothing at a pixel is skipped there (see WriteLighting)
+    bool light_blocks{true};
 
     Id void_id{};
     Id bool_id{};
@@ -406,9 +409,11 @@ private:
  * @param config ShaderCacheKey object generated for the current Pica state, used for the shader
  *               configuration (NOTE: Use state in this struct only, not the Pica registers!)
  * @param half_combiners whether the combiners are marked as needing no more than half precision
+ * @param light_blocks whether a light that adds nothing at a pixel is skipped there; false is
+ *                     the old order (Common::TraceMarkers::LegacyLightOrder)
  * @returns The words of the SPIR-V module
  */
 std::vector<u32> GenerateFragmentShader(const FSConfig& config, const Profile& profile,
-                                        bool half_combiners);
+                                        bool half_combiners, bool light_blocks = true);
 
 } // namespace Pica::Shader::Generator::SPIRV

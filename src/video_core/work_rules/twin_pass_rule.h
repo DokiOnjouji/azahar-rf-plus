@@ -6,6 +6,9 @@
 
 #include <array>
 #include <chrono>
+#include <functional>
+#include <string>
+#include <utility>
 #include <vector>
 #include "video_core/work_rules/draw_record.h"
 
@@ -30,11 +33,29 @@ namespace VideoCore {
  * is what blending two images that are all but the same comes to. A draw that is no twin is
  * drawn, and all after it.
  *
+ * With the second pass and the blending left out nobody reads the image the copy between the
+ * passes keeps, and the copy is a pass over the whole target for nothing. So it is put off,
+ * where it is nothing but a copy (DrawFacts::CopiesPixels): the target holds the first image
+ * as long as only twins come, and the copy is carried out after all, giving what it would have
+ * given, before the first thing that is not a twin left out: a draw that is drawn (one of the
+ * second pass, the blending, any other), a fill, a transfer, the result of a list put back, the
+ * end of the frame. If the blending is left out the copy is dropped, and what the game keeps
+ * there is older than the game has it. What else reads it is watched at every draw and
+ * transfer, with the copy carried out for some frames first, row of tiles by row of tiles: the
+ * rows something else reads are copied where the game has it and only the others are put off.
+ * (Monster Hunter 4 gives its buffers as 512 rows where they are 400, so that the scene's
+ * buffer taken whole as a texture, which is how the game shrinks it for its glow, has the kept
+ * image's last 112 rows in it.) Off with KeepSceneCopy.
+ *
  * Votes Redundant. Off with KeepSecondScenePass; ExplainScenePasses has it say why a draw of
  * a second pass was no twin.
  */
 class TwinPassRule final : public WorkRule {
 public:
+    /// `copy` carries out at once what a draw that copies pixels would have done
+    explicit TwinPassRule(std::function<void(const DrawPixelCopy&)> copy)
+        : host_copy{std::move(copy)} {}
+
     const char* Name() const override {
         return "scene drawn twice";
     }
@@ -44,6 +65,10 @@ public:
     Vote OnDraw(DrawFacts& facts) override;
     Vote OnFill(const FillFacts& facts) override;
     Vote OnTransfer(const TransferFacts& facts) override;
+    void OnOtherWork() override;
+    void OnFrameEnd(const FrameFacts& facts) override;
+    void OnGameAccess(PAddr from, PAddr to, bool write) override;
+    void OnSettle() override;
 
 private:
     enum class Phase : u8 {
@@ -81,6 +106,20 @@ private:
     void ExplainNoTwin(bool clears, DrawFacts& facts);
     /// A fill, a transfer or a copy is carried out: what runs of draws were under way are over
     void EndRuns();
+    /// The quad between the passes: whether it is put off, see above
+    bool PutsOffCopy(DrawFacts& facts);
+    /// The copy that was put off is carried out now, if there is one. `why` for the log.
+    void CarryOutCopy(const char* why);
+    /// Carries out the copy for the rows of tiles given, a bit each
+    void CopyRows(u64 rows);
+    /// The rows of the kept image that the stretch of memory has bytes of; those of them not yet
+    /// known to be read by more than the blending
+    u64 RowsOf(PAddr from, PAddr to) const;
+    u64 NewRowsRead(PAddr from, PAddr to) const;
+    /// Something read the stretch of memory, which is not the blending: the rows of the kept
+    /// image it has bytes of are copied where the game has it from then on
+    void NoteRead(PAddr from, PAddr to, const std::string& by);
+    void WatchTextures(DrawFacts& facts);
 
     Phase phase{};
     /// The colour buffer of the run of draws under way, and how many it has
@@ -112,6 +151,25 @@ private:
     /// For the log: the most float uniforms that differed, and by how much
     u32 most_differing{};
     float largest_shift{};
+
+    std::function<void(const DrawPixelCopy&)> host_copy;
+    /// The copy between the passes as the game last had it (where the first image is kept, as
+    /// memory), and in how many frames in a row it was that. Of its rows of tiles, a bit each:
+    /// those something other than the blending read; those put off for now, while they can
+    /// still be copied (`pending`); those that hold an older image than the game has there
+    /// (their copy was dropped)
+    DrawPixelCopy kept{};
+    u32 keep_frames{};
+    u64 rows_read{};
+    u64 rows_held{};
+    u64 rows_stale{};
+    bool pending{};
+    /// The draw just looked at was the blending
+    bool blending{};
+    /// For the log
+    bool put_off_said{};
+    u32 read_said{};
+    u32 carried_out_late{};
 };
 
 } // namespace VideoCore

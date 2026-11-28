@@ -43,6 +43,7 @@ class FrameLiveness;
 class RendererBase;
 class RightEyeDisabler;
 class WorkRules;
+struct DrawPixelCopy;
 
 /**
  * The GPU class is the high level interface to the video_core for core services.
@@ -119,6 +120,10 @@ public:
 
     /// Counts an access for the decoder's line in the log that did not have to wait
     void NoteAccess(WaitReason reason);
+
+    /// The game is about to read or write memory a surface covers, the decoder waited for:
+    /// what was put off of the GPU's work there is carried out first (WorkRules::GameAccess)
+    void NoteGameAccess(PAddr addr, u32 size, bool write);
 
     /// Whether the game is told a command is done when it hands it over (design B): then no
     /// thread of the game waits for the decoder, and emulated time may run on while it works
@@ -201,6 +206,10 @@ private:
     void MemoryFill(u32 index, u32 intr_index);
 
     void MemoryTransfer();
+
+    /// For a rule that put a draw off which only copies pixels: the copy is made now, as a
+    /// copy of rows of that memory the game could have asked for itself
+    void CarryOutPixelCopy(const DrawPixelCopy& copy);
 
     void VBlankCallback(uintptr_t user_data, s64 cycles_late);
 

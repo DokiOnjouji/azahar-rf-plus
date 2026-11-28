@@ -1191,9 +1191,14 @@ void RasterizerCache<T>::ApplyDownscaledTargetScale(SurfaceParams& color_params,
         target->shrunk_x = target->shrunk_xy = target->used_at_full_size = false;
     }
 
-    // With no upscaling, or too little of it to halve, the target keeps its size.
-    if (resolution_scale_factor < Common::ResolutionScale::Whole(2) || sample_count != 1 ||
-        !runtime.SupportsHalfScaleTargets() ||
+    // At every scale, the console's own too: the target then has fewer host pixels along that
+    // axis than the game gave it, and as many as the image the game shows. (It was from 2x up
+    // only. Below that a weak GPU, which is what runs at 1x and 1.5x, drew twice the pixels of
+    // the scene for the shrinking to drop: Luigi's Mansion, Dragon Quest VIII.)
+    const bool from_double =
+        (Common::TraceMarkers::Experiments4() & Common::TraceMarkers::HalfScaleFromDouble) != 0;
+    if ((from_double && resolution_scale_factor < Common::ResolutionScale::Whole(2)) ||
+        sample_count != 1 || !runtime.SupportsHalfScaleTargets() ||
         (Common::TraceMarkers::Experiments() & Common::TraceMarkers::LegacyFullScaleTargets)) {
         return;
     }
@@ -1765,6 +1770,15 @@ void RasterizerCache<T>::DownloadSurface(Surface& surface, SurfaceInterval inter
     const u32 flush_start = boost::icl::first(interval);
     const u32 flush_end = boost::icl::last_next(interval);
     ASSERT(flush_start >= surface.addr && flush_end <= surface.end);
+
+    // A target drawn at half the scale has, below 2x, fewer host pixels than the game's image
+    // has: read back, every second column or row of it would come twice. A game that reads its
+    // target is not only shrinking it for display, and has it at the full scale from the next
+    // frame on (from 2x up the halved image still holds every pixel of the game's).
+    if ((surface.half_scale_x || surface.half_scale_y) &&
+        surface.res_scale < Common::ResolutionScale::Whole(2)) {
+        NoteFullSizeUse(surface);
+    }
 
     // Identifies what is being read back.
     CITRA_TRACE_SCOPE_FMT("download {} {}x{} scale {} type {} @{:08X}",

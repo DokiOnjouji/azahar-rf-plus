@@ -56,6 +56,169 @@ struct DrawParams {
     bool is_indexed;
 };
 
+} // Anonymous namespace
+
+/// A draw put together and not recorded yet
+struct RasterizerVulkan::HeldDraw {
+    /// As it is drawn in the game's order. Of a draw whose depth is drawn first: with the
+    /// depth test at "equal" and depth not written.
+    PipelineInfo info{};
+    GraphicsPipeline* pipeline{};
+    /// For its depth alone, drawn before all of the run; no pipeline if it is not
+    PipelineInfo first_info{};
+    GraphicsPipeline* first_pipeline{};
+    PipelineCache::Bindings bindings{};
+    /// Its vertices: arrays the GPU shades, or shaded here and in the stream buffer
+    bool accelerated{};
+    DrawParams params{};
+    IndexBinding index{};
+    u32 stream_offset{};
+    u32 stream_count{};
+};
+
+struct RasterizerVulkan::DepthFirst {
+    /// What is known of a target: whether its passes have runs worth it, and what the turns
+    /// with and without came to
+    struct Target {
+        enum class State : u8 { Trying, On, Off };
+        u64 framebuffer{};
+        /// The viewport its draws have: a framebuffer can take passes of more than one kind (a
+        /// buffer the game draws the top screen's scene into and, lower down, the bottom
+        /// screen's sprites), and what is known of one says nothing of the other
+        u64 area{};
+        u64 frame{};
+        /// Draws that depth can be drawn first for, in the frame under way and the one before
+        u32 eligible{};
+        u32 eligible_before{};
+        /// (Off at first: a target is watched for a while before the turns are taken)
+        State state{State::Off};
+        u32 frames{};
+        bool on_now{};
+        bool decided_before{};
+        bool decided_on{};
+        /// Frames the decision holds: longer every time the turns find it does not pay
+        u32 hold{WARM_FRAMES};
+        /// The GPU's time for its passes in the turns, [1] with depth first, and how many
+        std::array<u64, 2> time_ns{};
+        std::array<u32, 2> passes{};
+    };
+    /// A run has to have this many such draws (in the frame before) to be worth the turns
+    static constexpr u32 MIN_ELIGIBLE = 12;
+    /// Frames a turn; frames of turns before the times are compared; frames to wait for the
+    /// last times to come back from the GPU; passes each way that make a comparison; frames a
+    /// decision holds before the turns are taken again
+    static constexpr u32 TURN_FRAMES = 8;
+    static constexpr u32 TRIAL_FRAMES = 4 * TURN_FRAMES;
+    static constexpr u32 WAIT_FRAMES = 30;
+    static constexpr u32 MIN_PASSES = 10;
+    static constexpr u32 HOLD_FRAMES = 1200;
+    static constexpr u32 LONGEST_HOLD = 16 * HOLD_FRAMES;
+    /// Frames a new target is drawn as it is before the first turns: what a scene costs while
+    /// it is being loaded says nothing
+    static constexpr u32 WARM_FRAMES = 180;
+
+    std::array<Target, 8> targets{};
+    std::vector<HeldDraw> held;
+    bool holding{};
+    /// Checking aid (DepthFirstOrderLog): the draws of the pass under way, a letter each
+    std::string order;
+    // Of the draw being put together (Draw): whether its depth can be drawn first, whether it
+    // ends a run, and what its fragment shader was chosen with
+    bool eligible{};
+    bool ends_run{};
+    bool veils{};
+    bool host_scissor{};
+
+    /// The target if it is known, for a draw whose depth cannot be drawn first
+    Target* Known(u64 framebuffer, u64 area, u64 frame) {
+        for (Target& target : targets) {
+            if (target.framebuffer == framebuffer && target.area == area) {
+                if (target.frame != frame) {
+                    NextFrame(target, frame);
+                }
+                return &target;
+            }
+        }
+        return nullptr;
+    }
+
+    Target& TargetFor(u64 framebuffer, u64 area, u64 frame) {
+        Target* found = nullptr;
+        Target* oldest = &targets[0];
+        for (Target& target : targets) {
+            if (target.framebuffer == framebuffer && target.area == area) {
+                found = &target;
+                break;
+            }
+            if (target.frame < oldest->frame) {
+                oldest = &target;
+            }
+        }
+        if (!found) {
+            *oldest = Target{};
+            oldest->framebuffer = framebuffer;
+            oldest->area = area;
+            found = oldest;
+        }
+        if (found->frame != frame) {
+            NextFrame(*found, frame);
+        }
+        return *found;
+    }
+
+    void NextFrame(Target& target, u64 frame) {
+        using State = Target::State;
+        target.eligible_before = target.eligible;
+        target.eligible = 0;
+        target.frame = frame;
+        target.frames++;
+        if (target.state != State::Trying) {
+            target.on_now = target.state == State::On;
+            if (target.frames <= target.hold) {
+                return;
+            }
+            target.state = State::Trying;
+            target.frames = 1;
+            target.time_ns = {};
+            target.passes = {};
+        }
+        if (target.frames <= TRIAL_FRAMES) {
+            // With, without, without, with: what drifts over the turns counts for both alike
+            const u32 turn = (target.frames - 1) / TURN_FRAMES;
+            target.on_now = turn == 0 || turn == 3;
+            return;
+        }
+        target.on_now = false;
+        const bool measured = target.passes[0] >= MIN_PASSES && target.passes[1] >= MIN_PASSES;
+        if (!measured && target.frames <= TRIAL_FRAMES + WAIT_FRAMES) {
+            return;
+        }
+        const double without =
+            measured ? static_cast<double>(target.time_ns[0]) / target.passes[0] : 0.0;
+        const double with =
+            measured ? static_cast<double>(target.time_ns[1]) / target.passes[1] : 0.0;
+        // (Worth it only by more than the times vary from turn to turn)
+        const bool on = measured && with < 0.97 * without;
+        if (measured && (!target.decided_before || on != target.decided_on)) {
+            LOG_INFO(Render_Vulkan,
+                     "Depth first for the passes into {:X}: {:.2f} ms a pass against {:.2f} "
+                     "without, over {} and {} passes of about {} such draws: {}",
+                     target.framebuffer, with / 1e6, without / 1e6, target.passes[1],
+                     target.passes[0], target.eligible_before,
+                     on ? "kept for now" : "left for now");
+        }
+        target.decided_before = target.decided_before || measured;
+        target.decided_on = measured ? on : target.decided_on;
+        target.state = on ? State::On : State::Off;
+        target.hold =
+            on ? HOLD_FRAMES : std::min(std::max(target.hold, HOLD_FRAMES / 2) * 2, LONGEST_HOLD);
+        target.frames = 0;
+        target.on_now = on;
+    }
+};
+
+namespace {
+
 /// How many states of draws are kept (RasterizerVulkan::DrawSite), each in the one slot its
 /// hash comes to
 constexpr u32 DRAW_SITE_BITS = 12;
@@ -389,6 +552,8 @@ RasterizerVulkan::RasterizerVulkan(Memory::MemorySystem& memory, Pica::PicaCore&
             data_watch.OnSubmit();
         }
     });
+    depth_first = std::make_unique<DepthFirst>();
+    renderpass_cache.SetBeforePassEnds([this] { PassEnds(); });
 
     // Prepare the static buffer descriptor set.
     const auto buffer_set = pipeline_cache.Acquire(DescriptorHeapType::Buffer);
@@ -419,7 +584,10 @@ RasterizerVulkan::RasterizerVulkan(Memory::MemorySystem& memory, Pica::PicaCore&
     update_queue.Flush();
 }
 
-RasterizerVulkan::~RasterizerVulkan() = default;
+RasterizerVulkan::~RasterizerVulkan() {
+    // (The render manager outlives this: a pass it ends from here on has nothing held)
+    renderpass_cache.SetBeforePassEnds({});
+}
 
 void RasterizerVulkan::TickFrame() {
     // The cache frees what the GPU is done with, going by how far its submissions got. That
@@ -900,7 +1068,8 @@ bool RasterizerVulkan::AccelerateDrawBatchInternal(bool is_indexed) {
     // since among them are the passes over the whole screen; now only those wait that would
     // be missed.
     const u32 vertices = regs.pipeline.num_vertices;
-    if (!pipeline_cache.BindPipeline(pipeline_info, !async_shaders, vertices)) {
+    GraphicsPipeline* pipeline = pipeline_cache.FindPipeline(pipeline_info, !async_shaders);
+    if (!pipeline) {
         if (vertices > 6 || !SmallDrawMustShow(is_indexed)) {
             return true;
         }
@@ -915,12 +1084,18 @@ bool RasterizerVulkan::AccelerateDrawBatchInternal(bool is_indexed) {
             LOG_SHADER_TIMING("Small draw shown with its vertices shaded on the CPU");
             return false;
         }
-        if (!pipeline_cache.BindPipeline(pipeline_info, true, vertices)) {
+        pipeline = pipeline_cache.FindPipeline(pipeline_info, true);
+        if (!pipeline) {
             return true;
         }
     }
 
-    const DrawParams params = {
+    HeldDraw draw{};
+    draw.info = pipeline_info;
+    draw.pipeline = pipeline;
+    draw.bindings = pipeline_cache.CurrentBindings();
+    draw.accelerated = true;
+    draw.params = {
         .vertex_count = regs.pipeline.num_vertices,
         .vertex_offset = -static_cast<s32>(vertex_info.vs_input_index_min),
         .binding_count = pipeline_info.state.vertex_layout.binding_count,
@@ -928,8 +1103,141 @@ bool RasterizerVulkan::AccelerateDrawBatchInternal(bool is_indexed) {
         .in_guest_memory = bindings_in_guest_memory,
         .is_indexed = is_indexed,
     };
+    draw.index = index_binding;
+    HoldOrRecord(draw);
+    return true;
+}
 
-    scheduler.Record([this, params](vk::CommandBuffer cmdbuf) {
+void RasterizerVulkan::HoldOrRecord(HeldDraw& draw) {
+    DepthFirst& state = *depth_first;
+    const u32 experiments = Common::TraceMarkers::Experiments4();
+    const u32 variants = Common::TraceMarkers::Experiments5();
+    const bool log_order = (variants & Common::TraceMarkers::DepthFirstOrderLog) != 0;
+    // Only where it is asked for: see the note on the driver's hang in the header
+    const bool asked_for = (experiments & Common::TraceMarkers::AlwaysDepthFirst) != 0 ||
+                           (variants & Common::TraceMarkers::DepthFirstByTurns) != 0;
+    if (state.ends_run || !asked_for || (experiments & Common::TraceMarkers::NoDepthFirst) != 0) {
+        // (What was held is before it in the game's order)
+        FlushHeldDraws();
+        RecordHeld(draw, false);
+        if (log_order) {
+            state.order += state.veils ? 'V' : state.ends_run ? 'X' : state.eligible ? 'e' : '.';
+        }
+        return;
+    }
+    const bool always = (experiments & Common::TraceMarkers::AlwaysDepthFirst) != 0;
+    // (The viewport, as four whole numbers in one)
+    const auto& viewport = draw.info.dynamic_info.viewport;
+    const u64 area = (static_cast<u64>(static_cast<u16>(viewport.left)) << 48) |
+                     (static_cast<u64>(static_cast<u16>(viewport.top)) << 32) |
+                     (static_cast<u64>(static_cast<u16>(viewport.right)) << 16) |
+                     static_cast<u64>(static_cast<u16>(viewport.bottom));
+    if (state.eligible) {
+        DepthFirst::Target& target =
+            state.TargetFor(renderpass_cache.OpenFramebuffer(), area, frame_count);
+        target.eligible++;
+        const bool worth_it = always || target.eligible_before >= DepthFirst::MIN_ELIGIBLE;
+        const bool wanted = worth_it && (always || target.on_now);
+        if (worth_it) {
+            // (For the times of passes with and without, see NotePassTime)
+            renderpass_cache.NoteDepthFirst(wanted ? 1 : 2);
+        }
+        if (wanted) {
+            state.holding = true;
+            MakeDepthFirst(draw);
+        }
+    } else if (!state.holding && (variants & Common::TraceMarkers::DepthFirstFromFirstSuch) == 0) {
+        // Held from the pass's first draw on, where depth will be drawn first: the draws for
+        // depth alone then come before every draw that writes colour, which is what lets the
+        // driver keep its coarse depth test for the pass (a draw for depth alone after one that
+        // tests depth and writes colour turns its writing off for the rest of the pass: Turnip,
+        // "Depth write + no color writes")
+        DepthFirst::Target* const target =
+            state.Known(renderpass_cache.OpenFramebuffer(), area, frame_count);
+        if (target && target->eligible_before >= DepthFirst::MIN_ELIGIBLE &&
+            (always || target->on_now)) {
+            state.holding = true;
+        }
+    }
+    if (log_order) {
+        state.order += draw.first_pipeline ? 'D' : (state.eligible ? 'e' : '.');
+        if (state.holding && !draw.first_pipeline && !state.eligible) {
+            state.order.back() = 'h';
+        }
+    }
+    if (!state.holding) {
+        RecordHeld(draw, false);
+        return;
+    }
+    state.held.push_back(draw);
+}
+
+void RasterizerVulkan::PassEnds() {
+    FlushHeldDraws();
+    DepthFirst& state = *depth_first;
+    if (state.order.empty()) {
+        return;
+    }
+    // (Now and then, and of passes with something to draw first)
+    const auto such = std::count_if(state.order.begin(), state.order.end(),
+                                    [](char letter) { return letter == 'D' || letter == 'e'; });
+    if (frame_count % 512 == 0 && such >= DepthFirst::MIN_ELIGIBLE) {
+        LOG_INFO(Render_Vulkan,
+                 "Depth first, the draws of a pass into {:X} (D depth first, e could be, h held, "
+                 ". as it comes, X ends a run, V as X: writes depth and lets colour through, | "
+                 "held ones recorded): {}",
+                 renderpass_cache.OpenFramebuffer(), state.order);
+    }
+    state.order.clear();
+}
+
+void RasterizerVulkan::MakeDepthFirst(HeldDraw& draw) {
+    using Pica::Shader::Generator::ProgramType;
+    // For its depth alone: no colour written, and the fragment shader that goes with that
+    const u32 variants = Common::TraceMarkers::Experiments5();
+    const PipelineCache::ChosenShader shader = pipeline_cache.ChosenFor(ProgramType::FS);
+    if ((variants & Common::TraceMarkers::DepthFirstOwnShader) == 0) {
+        pipeline_cache.UseFragmentShader(regs, user_config, true, depth_first->host_scissor, true,
+                                         0);
+    }
+    PipelineInfo first = draw.info;
+    first.state.blending.color_write_mask = 0;
+    GraphicsPipeline* const first_pipeline = pipeline_cache.FindPipeline(first, false);
+    pipeline_cache.RestoreShader(ProgramType::FS, shader);
+    // In its place in the order: shaded where it is what the depth drawn first left. Its own
+    // test, "less or equal" with the depth written again, lets through the same pixels (its
+    // depth is there already) and needs no pipeline of its own, but writing the depth a second
+    // time costs: Monster Hunter's scene pass 5.83 ms at "equal" against 5.99 (Adreno 650, 7x).
+    PipelineInfo then = draw.info;
+    GraphicsPipeline* then_pipeline = draw.pipeline;
+    if ((variants & Common::TraceMarkers::DepthFirstKeepsTest) == 0) {
+        then.state.depth_stencil.depth_compare_op.Assign(Pica::FramebufferRegs::CompareFunc::Equal);
+        then.state.depth_stencil.depth_write_enable.Assign(0);
+        then_pipeline = pipeline_cache.FindPipeline(then, false);
+    }
+    if (!first_pipeline || !then_pipeline) {
+        // (Not built yet: drawn as it is this time, which is as right)
+        return;
+    }
+    draw.first_info = first;
+    draw.first_pipeline = first_pipeline;
+    draw.info = then;
+    draw.pipeline = then_pipeline;
+}
+
+void RasterizerVulkan::RecordHeld(const HeldDraw& draw, bool first) {
+    pipeline_cache.BindFound(first ? draw.first_pipeline : draw.pipeline,
+                             first ? draw.first_info : draw.info, draw.bindings,
+                             draw.accelerated ? draw.params.vertex_count : draw.stream_count);
+    if (!draw.accelerated) {
+        scheduler.Record([this, offset = draw.stream_offset,
+                          vertex_count = draw.stream_count](vk::CommandBuffer cmdbuf) {
+            cmdbuf.bindVertexBuffers(0, stream_buffer.Handle(), offset);
+            cmdbuf.draw(vertex_count, 1, 0, 0);
+        });
+        return;
+    }
+    scheduler.Record([this, params = draw.params, index = draw.index](vk::CommandBuffer cmdbuf) {
         std::array<vk::DeviceSize, 16> offsets;
         std::transform(params.bindings.begin(), params.bindings.end(), offsets.begin(),
                        [](u32 offset) { return static_cast<vk::DeviceSize>(offset); });
@@ -946,13 +1254,70 @@ bool RasterizerVulkan::AccelerateDrawBatchInternal(bool is_indexed) {
                                      offsets.data());
         }
         if (params.is_indexed) {
+            cmdbuf.bindIndexBuffer(index.buffer, index.offset, index.type);
             cmdbuf.drawIndexed(params.vertex_count, 1, 0, params.vertex_offset, 0);
         } else {
             cmdbuf.draw(params.vertex_count, 1, 0, 0);
         }
     });
+}
 
-    return true;
+void RasterizerVulkan::FlushHeldDraws() {
+    DepthFirst& state = *depth_first;
+    if (!state.holding) {
+        return;
+    }
+    state.holding = false;
+    // (Taken out first: recording must find nothing held)
+    std::vector<HeldDraw> draws;
+    draws.swap(state.held);
+    const u32 variants = Common::TraceMarkers::Experiments5();
+    u32 firsts = 0;
+    // For depth alone the order is free, the nearest depth is left whichever way: the last draw
+    // first. A game that draws what is near last (Monster Hunter 4: its solid draws shade a
+    // pixel 2.6 times for the 0.9 times that are seen) then has the near depth down before the
+    // far draws come, and they are turned away by the depth test where they would have been
+    // drawn and drawn over.
+    const bool in_game_order = (variants & Common::TraceMarkers::DepthFirstInGameOrder) != 0;
+    for (u32 turn = 0; turn < ((variants & Common::TraceMarkers::DepthFirstTwice) ? 2u : 1u);
+         turn++) {
+        for (std::size_t i = 0; i < draws.size(); i++) {
+            const HeldDraw& draw = draws[in_game_order ? i : draws.size() - 1 - i];
+            if (draw.first_pipeline) {
+                RecordHeld(draw, true);
+                firsts++;
+            }
+        }
+    }
+    const bool twice = (variants & Common::TraceMarkers::DepthFirstPlaceTwice) != 0;
+    for (const HeldDraw& draw : draws) {
+        RecordHeld(draw, false);
+        if (twice && draw.first_pipeline) [[unlikely]] {
+            RecordHeld(draw, false);
+        }
+    }
+    if ((variants & Common::TraceMarkers::DepthFirstOrderLog) != 0) {
+        state.order += '|';
+    }
+    CITRA_FRAME_DUMP("  vk {} draws that were held recorded, depth first for {} of them",
+                     draws.size(), firsts);
+    draws.clear();
+    state.held.swap(draws);
+}
+
+void RasterizerVulkan::NotePassTime(const GpuPassMeter::Sum& sum) {
+    const u32 mode = sum.target.depth_first;
+    if (mode != 1 && mode != 2) {
+        return;
+    }
+    for (DepthFirst::Target& target : depth_first->targets) {
+        if (target.framebuffer == sum.target.framebuffer &&
+            target.state == DepthFirst::Target::State::Trying) {
+            const std::size_t with = mode == 1 ? 1 : 0;
+            target.time_ns[with] += static_cast<u64>(sum.time.count());
+            target.passes[with] += sum.passes;
+        }
+    }
 }
 
 bool RasterizerVulkan::SmallDrawMustShow(bool is_indexed) {
@@ -1091,10 +1456,7 @@ void RasterizerVulkan::SetupIndexArray() {
         site->index_generation = in_place_data.Generation();
     }
     if (in_place) {
-        scheduler.Record([buffer = guest_memory.Handle(), offset = *in_place,
-                          index_type](vk::CommandBuffer cmdbuf) {
-            cmdbuf.bindIndexBuffer(buffer, offset, index_type);
-        });
+        index_binding = {guest_memory.Handle(), *in_place, index_type};
         return;
     }
 
@@ -1110,11 +1472,7 @@ void RasterizerVulkan::SetupIndexArray() {
     }
 
     stream_buffer.Commit(index_buffer_size);
-
-    scheduler.Record(
-        [this, index_offset = index_offset, index_type = index_type](vk::CommandBuffer cmdbuf) {
-            cmdbuf.bindIndexBuffer(stream_buffer.Handle(), index_offset, index_type);
-        });
+    index_binding = {stream_buffer.Handle(), static_cast<u32>(index_offset), index_type};
 }
 
 void RasterizerVulkan::DrawTriangles() {
@@ -1665,13 +2023,59 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
                                    static_cast<u32>(right), static_cast<u32>(bottom)};
     }
 
+    // Whether the draw's depth can be drawn first, and whether it ends a run of draws held back
+    // for that: see DepthFirst for why these and no others
+    {
+        using Func = Pica::FramebufferRegs::CompareFunc;
+        using Factor = Pica::FramebufferRegs::BlendFactor;
+        using Equation = Pica::FramebufferRegs::BlendEquation;
+        const auto& depth_stencil = pipeline_info.state.depth_stencil;
+        const auto& blending = pipeline_info.state.blending;
+        const Func func = depth_stencil.depth_compare_op;
+        const bool writes_depth =
+            depth_stencil.depth_test_enable && depth_stencil.depth_write_enable;
+        const bool usual =
+            !shadow_rendering && regs.framebuffer.output_merger.fragment_operation_mode ==
+                                     Pica::FramebufferRegs::FragmentOperationMode::Default;
+        const bool replaces = blending.blend_enable
+                                  ? blending.src_color_blend_factor == Factor::One &&
+                                        blending.dst_color_blend_factor == Factor::Zero &&
+                                        blending.src_alpha_blend_factor == Factor::One &&
+                                        blending.dst_alpha_blend_factor == Factor::Zero &&
+                                        blending.color_blend_eq == Equation::Add &&
+                                        blending.alpha_blend_eq == Equation::Add
+                                  : blending.logic_op == Pica::FramebufferRegs::LogicOp::Copy;
+        // Covers what is below it wherever it passes: all four channels, nothing mixed in
+        const bool covers = replaces && !blending.rgb_blend_emulation &&
+                            !blending.alpha_blend_emulation && blending.color_write_mask == 0xF &&
+                            !color_unused;
+        // A draw that writes depth where it lets what is below show (blended, or without all
+        // the channels): a solid draw behind it that comes after it is not seen, and yet its
+        // depth, drawn first, would turn away what was drawn before both and shows through
+        depth_first->veils =
+            writes_depth && !covers &&
+            (Common::TraceMarkers::Experiments5() & Common::TraceMarkers::DepthFirstPastVeils) == 0;
+        depth_first->ends_run = !usual || depth_stencil.stencil_test_enable || depth_first->veils ||
+                                (writes_depth && func != Func::LessThan &&
+                                 func != Func::LessThanOrEqual && func != Func::Never);
+        const auto scissor_mode = regs.rasterizer.scissor_test.mode.Value();
+        const bool scissor_outside_shader =
+            scissor_mode == Pica::RasterizerRegs::ScissorMode::Disabled ||
+            (scissor_mode == Pica::RasterizerRegs::ScissorMode::Include && host_scissor);
+        depth_first->eligible = accelerate && !depth_first->ends_run && writes_depth &&
+                                func == Func::LessThanOrEqual && needs_color_fb && needs_depth_fb &&
+                                framebuffer->color_id && framebuffer->depth_id && covers &&
+                                depth_range.has_value() &&
+                                (alpha_test.enable == 0 || alpha_test.func == Func::Always) &&
+                                scissor_outside_shader && !regs.rasterizer.clip_enable;
+        depth_first->host_scissor = host_scissor;
+    }
+
     // Draw the vertex batch
     bool succeeded = true;
     if (accelerate) {
         succeeded = AccelerateDrawBatchInternal(is_indexed);
     } else {
-        pipeline_cache.BindPipeline(pipeline_info, true);
-
         const u32 vertex_count = static_cast<u32>(vertex_batch.size());
         const u32 vertex_size = vertex_count * sizeof(HardwareVertex);
         const auto [buffer, offset, _] = stream_buffer.Map(vertex_size, sizeof(HardwareVertex));
@@ -1679,10 +2083,15 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
         std::memcpy(buffer, vertex_batch.data(), vertex_size);
         stream_buffer.Commit(vertex_size);
 
-        scheduler.Record([this, offset = offset, vertex_count](vk::CommandBuffer cmdbuf) {
-            cmdbuf.bindVertexBuffers(0, stream_buffer.Handle(), offset);
-            cmdbuf.draw(vertex_count, 1, 0, 0);
-        });
+        HeldDraw draw{};
+        draw.pipeline = pipeline_cache.FindPipeline(pipeline_info, true);
+        draw.info = pipeline_info;
+        draw.bindings = pipeline_cache.CurrentBindings();
+        draw.stream_offset = static_cast<u32>(offset);
+        draw.stream_count = vertex_count;
+        if (draw.pipeline) {
+            HoldOrRecord(draw);
+        }
     }
 
     vertex_batch.clear();
@@ -1694,6 +2103,8 @@ void RasterizerVulkan::DrawAsClear(const Framebuffer* framebuffer,
                                    const Common::Rectangle<u32>& draw_rect,
                                    const Common::Rectangle<s32>& area,
                                    const std::array<u8, 4>& colour) {
+    // (Draws of the pass that are held back come before it)
+    FlushHeldDraws();
     // (As a draw would: a pass that begins here does not load the colour it overwrites)
     renderpass_cache.BeginRendering(framebuffer, draw_rect, true, false);
     const vk::ClearAttachment attachment = {
@@ -2313,6 +2724,7 @@ void RasterizerVulkan::CountLightingLookups(u64 pixels) {
                 counts.flat += pixels;
                 counts.flat_by_table[lookup.table] += pixels;
             }
+            counts.by_pieces[lut_pieces[lookup.lut] & 3] += pixels;
             const bool needless = (i >= light_first && light_zero) ||
                                   (i >= spec0_first && i < spec1_first && zero(i)) ||
                                   (i >= spec1_first && spec1_zero);
@@ -2369,6 +2781,18 @@ void RasterizerVulkan::SyncAndUploadLUTsLF() {
                    source_lut[i].value == source_lut[0].value;
         }
         lut_flat_value[index] = flat ? static_cast<s32>(source_lut[0].value.Value()) : -1;
+        // (Census: an entry goes on the piece of the one before it where it has its slope and
+        // begins where that one ends, to half a step of the table's values)
+        // (From the table itself: what was written to the upload buffer is not read back)
+        u32 pieces = 1;
+        for (u32 i = 1; i < source_lut.size() && pieces <= 3; i++) {
+            const float reached = source_lut[i - 1].ToFloat() + source_lut[i - 1].DiffToFloat();
+            if (source_lut[i].DiffToFloat() != source_lut[i - 1].DiffToFloat() ||
+                std::abs(source_lut[i].ToFloat() - reached) > 0.5f / 4095.f) {
+                pieces++;
+            }
+        }
+        lut_pieces[index] = static_cast<u8>(pieces <= 3 ? pieces : 0);
         const u32 bit = 1u << index;
         lut_flat_zero = flat && source_lut[0].value == 0 ? lut_flat_zero | bit
                                                          : lut_flat_zero & ~bit;

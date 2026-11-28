@@ -295,12 +295,17 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFragmentShader(
         (Common::TraceMarkers::Experiments2() & Common::TraceMarkers::LegacyStageRounding) != 0;
     const bool full_combiners =
         (Common::TraceMarkers::Experiments4() & Common::TraceMarkers::FullPrecisionCombiners) != 0;
-    const auto named = [legacy_rounding, full_combiners](u64 hash, u32 with) {
+    const bool legacy_lights =
+        (Common::TraceMarkers::Experiments4() & Common::TraceMarkers::LegacyLightOrder) != 0;
+    const auto named = [legacy_rounding, full_combiners, legacy_lights](u64 hash, u32 with) {
         if (with != 0) {
             hash = Common::HashCombine(hash, u64{with});
         }
         if (full_combiners) {
             hash = Common::HashCombine(hash, u64{1} << 41);
+        }
+        if (legacy_lights) {
+            hash = Common::HashCombine(hash, u64{1} << 42);
         }
         return legacy_rounding ? Common::HashCombine(hash, u64{1} << 40) : hash;
     };
@@ -316,7 +321,7 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFragmentShader(
         LOG_NEW_OBJECT(Render_Vulkan, "New FS config {:016X}", fs_config_hash);
 
         parent.shader_workers.QueueWork([fs_config, user, this, &shader, fs_config_hash, variant,
-                                         legacy_rounding, full_combiners,
+                                         legacy_rounding, full_combiners, legacy_lights,
                                          queued = ShaderTiming::Clock::now()]() {
             CITRA_TRACE_SCOPE("Vulkan::CompileFS");
             CITRA_HITCH_SCOPE(ShaderCompile);
@@ -325,7 +330,9 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFragmentShader(
             std::vector<u32> spirv;
             const bool use_spirv = parent.profile.vk_use_spirv_generator;
             if (use_spirv && !fs_config.UsesSpirvIncompatibleConfig()) {
-                spirv = SPIRV::GenerateFragmentShader(fs_config, parent.profile, !full_combiners);
+                // (The variant the shader is named for, whatever the switches say by now)
+                spirv = SPIRV::GenerateFragmentShader(fs_config, parent.profile, !full_combiners,
+                                                      !legacy_lights);
 #ifdef CITRA_ENABLE_TRACE_MARKERS
                 if (variant & Common::TraceMarkers::RelaxedShaderPrecision) {
                     spirv = RelaxPrecision(spirv);
@@ -355,7 +362,8 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFragmentShader(
             }
 #endif
 
-            if (user.IsCacheable() && variant == 0 && !legacy_rounding && !full_combiners) {
+            if (user.IsCacheable() && variant == 0 && !legacy_rounding && !full_combiners &&
+                !legacy_lights) {
                 // Only cache to disk if the user config is cacheable
                 AppendFSSPIRV(fs_cache, spirv, fs_config_hash);
                 FSConfigEntry entry{.version = FSConfigEntry::EXPECTED_VERSION,

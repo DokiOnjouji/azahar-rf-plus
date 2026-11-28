@@ -441,6 +441,71 @@ enum Experiment4 : std::uint32_t {
     /// sampled, an empty one stands in: what all their memory traffic costs, the most storing
     /// them in fewer bytes could save (pictures wrong)
     SkipNarrowTextures = 4194304,
+    /// A render target the game shrinks to half when it shows it is drawn at half the scale only
+    /// from 2x up, as before: below that it is drawn at the full scale and half its pixels are
+    /// thrown away (VideoCore::RasterizerCache::ApplyDownscaledTargetScale)
+    HalfScaleFromDouble = 8388608,
+    /// The copy that keeps the first image of a scene drawn twice is carried out where the game
+    /// has it, as before, also while nothing reads what it keeps (VideoCore::TwinPassRule)
+    KeepSceneCopy = 16777216,
+    /// Measuring aid: only draws that write depth and neither blend nor test alpha are carried
+    /// out where there is a depth buffer: how often a pixel is shaded by them alone, the part of
+    /// the overdraw that drawing depth first could save (pictures wrong)
+    OnlyOpaqueDraws = 33554432,
+    /// Fragment shaders work out every light at every pixel, as before, also one that adds
+    /// nothing there (its attenuation is zero, or it faces away)
+    /// (Pica::Shader::Generator::SPIRV::FragmentModule::WriteLighting)
+    LegacyLightOrder = 67108864,
+    /// Vulkan, frames drawn into the display's images: where none is at hand the thread that
+    /// decodes the game's commands waits for one, as before, in place of the render thread
+    /// (Vulkan::PresentWindow::GetRenderFrame)
+    LegacyImageWait = 134217728,
+    /// Checking aid for the above: every frame gets its image on the render thread, also when
+    /// one is at hand
+    AlwaysLateImage = 268435456,
+    /// Vulkan: the draws of a render pass are recorded as they come, none of them first for its
+    /// depth alone, whatever else is asked for (Vulkan::RasterizerVulkan::DepthFirst)
+    NoDepthFirst = 536870912,
+    /// Checking and measuring aid for the above: depth is drawn first in every run of draws it
+    /// can be drawn first in, without the turns that find out whether it pays
+    AlwaysDepthFirst = 1073741824,
+};
+
+/// More of the same, read from `debug.azahar.experiment5`.
+enum Experiment5 : std::uint32_t {
+    /// Depth drawn first (Vulkan::RasterizerVulkan::DepthFirst): a draw whose depth was drawn
+    /// first is drawn in its place with the test and the depth write the game gave it, not with
+    /// the test at "equal" and depth not written
+    DepthFirstKeepsTest = 1,
+    /// Checking aid, pictures wrong: a draw that writes depth and lets the colour below it show
+    /// does not end a run of draws held back, as at first
+    DepthFirstPastVeils = 2,
+    /// Depth drawn first: draws are held back only from the first whose depth can be drawn
+    /// first, as at first, not from the first draw of the pass
+    DepthFirstFromFirstSuch = 4,
+    /// Measuring aid: depth is drawn first with the draw's own fragment shader, its colour
+    /// masked out, not with the one that leaves the colour out (what a GPU that cannot leave
+    /// the fragment stage out of a draw pays for a shader whose result nobody uses)
+    DepthFirstOwnShader = 8,
+    /// Checking aid: the order of a pass's draws as depth first takes them, in the log every
+    /// few seconds
+    DepthFirstOrderLog = 16,
+    /// Measuring aids: a draw whose depth was drawn first is drawn twice in its place, and the
+    /// draws for depth alone are drawn twice: what each part costs, found by adding to the
+    /// GPU's work (taking work away makes the GPU's clock drop, and times stop comparing)
+    DepthFirstPlaceTwice = 32,
+    DepthFirstTwice = 64,
+    /// Depth drawn first: the draws for depth alone come in the game's order, as at first, not
+    /// the last one first
+    DepthFirstInGameOrder = 128,
+    /// Depth is drawn first where turns of frames with and without find that it pays. It is
+    /// NOT done unless this is set (or AlwaysDepthFirst): see the note on the driver's hang at
+    /// Vulkan::RasterizerVulkan::DepthFirst.
+    DepthFirstByTurns = 256,
+    /// A render pass that another follows directly ends with that one's images in its barrier
+    /// (and that one, if it is a single draw, with none), as it was: see
+    /// Vulkan::RenderManager::BeginRendering.
+    LegacyPassBarrier = 512,
 };
 
 /// A hold-up of the emulation asked for through `debug.azahar.stall`, as
@@ -461,6 +526,8 @@ std::uint32_t Experiments2();
 std::uint32_t Experiments3();
 /// Currently active Experiment4 flags.
 std::uint32_t Experiments4();
+/// Currently active Experiment5 flags.
+std::uint32_t Experiments5();
 /// The hold-up currently asked for.
 InjectedStall Stall();
 /// Emulated time the recompiled code has run for, all cores, since the start
@@ -477,6 +544,9 @@ constexpr std::uint32_t Experiments3() {
     return 0;
 }
 constexpr std::uint32_t Experiments4() {
+    return 0;
+}
+constexpr std::uint32_t Experiments5() {
     return 0;
 }
 constexpr InjectedStall Stall() {

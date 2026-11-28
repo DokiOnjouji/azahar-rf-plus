@@ -149,12 +149,19 @@ public:
         u32 depth{};
         /// 1: loads colour, 2: loads depth, 4: stores depth
         u32 loads{};
+        /// Of a pass with a run of draws that depth can be drawn first for
+        /// (RasterizerVulkan::HeldDraw): 1 if it was, 2 if it was not, to compare the two
+        u32 depth_first{};
     };
     struct Sum {
         Target target;
         std::chrono::nanoseconds time{};
         u32 passes{};
         u32 draws{};
+        /// Runs of the fragment shader in those passes, counted in builds that measure and
+        /// only while hitches are tracked (0 otherwise): against the area's pixels, how often
+        /// a pixel is shaded
+        u64 fragments{};
     };
 
     explicit GpuPassMeter(const Instance& instance);
@@ -174,15 +181,19 @@ private:
         u32 slot;
         Target target;
         u32 draws;
+        bool counted;
     };
 
     const Instance& instance;
     vk::UniqueQueryPool pool;
+    /// Fragment shader runs, a query for each slot (none where the device does not count them)
+    vk::UniqueQueryPool count_pool;
     double tick_ns{};
     u64 valid_mask{};
     u32 next_slot{};
     u32 open_slot{};
     bool is_open{};
+    bool is_counted{};
     std::mutex mutex;
     std::deque<Pending> pending;
     std::array<u64, SLOTS> last_begin{};
@@ -197,6 +208,10 @@ public:
 
     /// Sends the current execution context to the GPU.
     void Flush(vk::Semaphore signal = nullptr, vk::Semaphore wait = nullptr);
+
+    /// The same with semaphores that are only known once the commands recorded before this are
+    /// carried out: they are read where they are kept at that point, and may be null then
+    void FlushLate(const vk::Semaphore* signal, const vk::Semaphore* wait);
 
     /// Sends the current execution context to the GPU and waits for it to complete.
     void Finish(vk::Semaphore signal = nullptr, vk::Semaphore wait = nullptr);
@@ -378,7 +393,9 @@ private:
 
     void AllocateWorkerCommandBuffers();
 
-    void SubmitExecution(vk::Semaphore signal_semaphore, vk::Semaphore wait_semaphore);
+    void SubmitExecution(vk::Semaphore signal_semaphore, vk::Semaphore wait_semaphore,
+                         const vk::Semaphore* late_signal = nullptr,
+                         const vk::Semaphore* late_wait = nullptr);
 
     void AcquireNewChunk();
 

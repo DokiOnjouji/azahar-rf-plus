@@ -177,6 +177,30 @@ void PollLoadStateRequest() {
     }
 }
 
+/// The same for saving one: `adb shell setprop debug.azahar.save_state 1`, for a scene reached
+/// by pressing through a game to be reached by loading from then on. A value already there when
+/// the game starts is not acted on: it would save over the slot before anything is shown.
+void PollSaveStateRequest() {
+    static bool seen = false;
+    static int last_slot = 0;
+    char value[PROP_VALUE_MAX]{};
+    const int slot =
+        __system_property_get("debug.azahar.save_state", value) > 0 ? std::atoi(value) : 0;
+    if (!seen) {
+        seen = true;
+        last_slot = slot;
+        return;
+    }
+    if (slot == last_slot) {
+        return;
+    }
+    last_slot = slot;
+    if (slot > 0) {
+        LOG_INFO(Frontend, "Saving save state {} on request", slot);
+        Core::System::GetInstance().SendSignal(Core::System::Signal::Save, slot);
+    }
+}
+
 /// Writes where the recompiler has the host code of each block of the game when
 /// `debug.azahar.dump_blocks` changes, for telling the samples a CPU profile has in recompiled
 /// code apart by the game's own code. The file, recompiler-blocks.txt next to the frame
@@ -291,6 +315,7 @@ void EmuWindow_Android::ReportFrameWork() {
     KeepOffSlowCores();
 #ifdef CITRA_ENABLE_TRACE_MARKERS
     PollLoadStateRequest();
+    PollSaveStateRequest();
     PollBlockDumpRequest();
     PollReapplyRequest();
     PollLayoutRequest();

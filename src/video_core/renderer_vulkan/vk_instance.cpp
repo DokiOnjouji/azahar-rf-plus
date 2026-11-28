@@ -607,6 +607,10 @@ bool Instance::CreateDevice() {
                 .shaderClipDistance = features.shaderClipDistance,
                 // ETC1 textures kept in their blocks (Instance::GetEtcBlockTraits)
                 .textureCompressionETC2 = features.textureCompressionETC2,
+#ifdef CITRA_ENABLE_TRACE_MARKERS
+                // Measuring: how often the pixels of a render pass are shaded (GpuPassMeter)
+                .pipelineStatisticsQuery = features.pipelineStatisticsQuery,
+#endif
             },
         },
         vk::PhysicalDevicePortabilitySubsetFeaturesKHR{},

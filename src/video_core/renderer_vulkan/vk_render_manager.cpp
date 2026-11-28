@@ -167,10 +167,23 @@ void RenderManager::BeginRendering(const Framebuffer* framebuffer, Common::Recta
     if (depth != PixelFormat::Invalid) {
         new_pass.clears[attachment++] = clear_values[1];
     }
-    images = attached;
-    aspects = framebuffer->Aspects();
-    shadow_rendering = framebuffer->shadow_rendering;
+    // What a pass makes visible as it ends is what it drew to. The images of the pass that
+    // begins here were taken at once: a pass followed directly by another then ended with the
+    // other's images in its barrier, and the other, if it was one draw, with none at all.
+    if ((Common::TraceMarkers::Experiments5() & Common::TraceMarkers::LegacyPassBarrier) != 0) {
+        images = attached;
+        aspects = framebuffer->Aspects();
+        shadow_rendering = framebuffer->shadow_rendering;
+        BeginRendering(new_pass);
+        return;
+    }
+    next_images = attached;
+    next_aspects = framebuffer->Aspects();
+    next_shadow_rendering = framebuffer->shadow_rendering;
     BeginRendering(new_pass);
+    next_images = {};
+    next_aspects = {};
+    next_shadow_rendering = false;
 }
 
 void RenderManager::BeginRendering(const RenderPass& new_pass) {
@@ -200,6 +213,12 @@ void RenderManager::BeginRendering(const RenderPass& new_pass) {
     });
 
     pass = new_pass;
+    if ((Common::TraceMarkers::Experiments5() & Common::TraceMarkers::LegacyPassBarrier) == 0) {
+        // (None for a pass begun by its render pass alone: the blits see to their own)
+        images = next_images;
+        aspects = next_aspects;
+        shadow_rendering = next_shadow_rendering;
+    }
     pass_draws = 1;
     pass_target = next_target;
     next_target = {};
@@ -251,6 +270,10 @@ void RenderManager::CarryOutClears() {
 void RenderManager::EndPass() {
     if (!pass.render_pass) {
         return;
+    }
+    if (before_pass_ends) {
+        // (Draws of this pass that were held back are recorded now)
+        before_pass_ends();
     }
 
     CITRA_FRAME_DUMP("vk renderpass end");

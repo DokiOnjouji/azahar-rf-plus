@@ -523,6 +523,11 @@ void RendererVulkan::PrepareDraw(Frame* frame, const Layout::FramebufferLayout& 
                       renderpass = clear ? frame->renderpass : frame->renderpass_uncleared,
                       parts = std::move(parts_to_clear),
                       index = current_pipeline](vk::CommandBuffer cmdbuf) {
+        if (!frame->framebuffer) {
+            // It was to get its image of the display here and there was none to be had
+            // (PresentWindow::GetRenderFrame): nothing is drawn, see drawn_frame
+            return;
+        }
         draw_meter.Begin(cmdbuf);
         // (the frame is as large as the layout, or the layout lying on its side)
         const vk::Viewport viewport = {
@@ -654,7 +659,12 @@ void RendererVulkan::RenderToWindow(PresentWindow& window, const Layout::Framebu
 
         DrawScreens(frame, layout, flipped);
         frame_rotation = 0;
-        scheduler.Flush(frame->render_ready, direct ? frame->image_acquired : vk::Semaphore{});
+        if (direct) {
+            // (Of a frame that gets its image on the render thread they are not known yet)
+            scheduler.FlushLate(&frame->render_ready, &frame->image_acquired);
+        } else {
+            scheduler.Flush(frame->render_ready);
+        }
         window.Present(frame, composing_vblank);
         if ((secondaryWindowEnabled && isSecondaryWindow) || (!secondaryWindowEnabled)) {
             Core::PerfStats::game_frames_updated = false;
@@ -1330,10 +1340,13 @@ void RendererVulkan::DrawSingleScreen(u32 screen_id, float x, float y, float w, 
     // (A post-processing shader's second layer is the same picture here)
     draw_info.screen_id_r = screen_id;
 
-    scheduler.Record([this, offset = offset, info = draw_info,
-                      pipeline = (layer_blends ? present_pipelines
-                                               : opaque_present_pipelines)[pipeline]](
+    scheduler.Record([this, offset = offset, info = draw_info, frame = drawn_frame,
+                      pipeline =
+                          (layer_blends ? present_pipelines : opaque_present_pipelines)[pipeline]](
                          vk::CommandBuffer cmdbuf) {
+        if (!frame->framebuffer) {
+            return;
+        }
         const u32 first_vertex = static_cast<u32>(offset) / sizeof(ScreenRectVertex);
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline);
         cmdbuf.pushConstants(*present_pipeline_layout,
@@ -1407,10 +1420,13 @@ void RendererVulkan::DrawSingleScreenStereo(u32 screen_id_l, u32 screen_id_r, fl
     draw_info.image_size =
         Common::MakeVec(image_width, image_height, 1.0f / image_width, 1.0f / image_height);
 
-    scheduler.Record([this, offset = offset, info = draw_info,
+    scheduler.Record([this, offset = offset, info = draw_info, frame = drawn_frame,
                       pipeline = (layer_blends ? present_pipelines
                                                : opaque_present_pipelines)[current_pipeline]](
                          vk::CommandBuffer cmdbuf) {
+        if (!frame->framebuffer) {
+            return;
+        }
         const u32 first_vertex = static_cast<u32>(offset) / sizeof(ScreenRectVertex);
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline);
         cmdbuf.pushConstants(*present_pipeline_layout,
@@ -1552,6 +1568,7 @@ void RendererVulkan::DrawBottomScreen(const Layout::FramebufferLayout& layout,
 
 void RendererVulkan::DrawScreens(Frame* frame, const Layout::FramebufferLayout& layout,
                                  bool flipped) {
+    drawn_frame = frame;
     if (settings.bg_color_update_requested.exchange(false)) {
         clear_color.float32[0] = Settings::values.bg_red.GetValue();
         clear_color.float32[1] = Settings::values.bg_green.GetValue();
@@ -1614,10 +1631,14 @@ void RendererVulkan::DrawScreens(Frame* frame, const Layout::FramebufferLayout& 
 
     DrawCursor(layout);
 
-    scheduler.Record([this, kind = isSecondaryWindow ? 1 : 0](vk::CommandBuffer cmdbuf) {
-        cmdbuf.endRenderPass();
-        draw_meter.End(cmdbuf, kind);
-    });
+    scheduler.Record(
+        [this, frame = drawn_frame, kind = isSecondaryWindow ? 1 : 0](vk::CommandBuffer cmdbuf) {
+            if (!frame->framebuffer) {
+                return;
+            }
+            cmdbuf.endRenderPass();
+            draw_meter.End(cmdbuf, kind);
+        });
 
     if (before_presets) {
         // (The game's images again, for the next window and frame)
@@ -1794,7 +1815,11 @@ void RendererVulkan::DrawCursor(const Layout::FramebufferLayout& layout) {
     std::memcpy(data, vertices, size);
     vertex_buffer.Commit(size);
 
-    scheduler.Record([this, offset = offset, pipeline = cursor_pipeline](vk::CommandBuffer cmdbuf) {
+    scheduler.Record([this, offset = offset, frame = drawn_frame,
+                      pipeline = cursor_pipeline](vk::CommandBuffer cmdbuf) {
+        if (!frame->framebuffer) {
+            return;
+        }
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline);
         cmdbuf.bindVertexBuffers(0, vertex_buffer.Handle(), {0});
         const u32 first_vertex = static_cast<u32>(offset) / (sizeof(float) * 2);
@@ -2006,6 +2031,9 @@ void RendererVulkan::ReportGpuTime() {
         report_lookups.flat += lookups.flat;
         report_lookups.needless += lookups.needless;
         report_lookups.repeated += lookups.repeated;
+        for (std::size_t i = 0; i < lookups.by_pieces.size(); i++) {
+            report_lookups.by_pieces[i] += lookups.by_pieces[i];
+        }
         for (std::size_t i = 0; i < lookups.by_table.size(); i++) {
             report_lookups.by_table[i] += lookups.by_table[i];
             report_lookups.flat_by_table[i] += lookups.flat_by_table[i];
@@ -2013,6 +2041,8 @@ void RendererVulkan::ReportGpuTime() {
         }
     }
     for (const GpuPassMeter::Sum& sum : renderpass_cache.TakePassTimes()) {
+        // (Where depth is drawn first goes by these, see RasterizerVulkan::DepthFirst)
+        rasterizer.NotePassTime(sum);
         const auto same = std::ranges::find_if(reported_passes, [&](const auto& one) {
             return one.target.framebuffer == sum.target.framebuffer &&
                    one.target.loads == sum.target.loads && one.target.width == sum.target.width &&
@@ -2025,6 +2055,7 @@ void RendererVulkan::ReportGpuTime() {
         same->time += sum.time;
         same->passes += sum.passes;
         same->draws += sum.draws;
+        same->fragments += sum.fragments;
     }
 
     static constexpr u32 REPORT_VBLANKS = 300;
@@ -2042,13 +2073,18 @@ void RendererVulkan::ReportGpuTime() {
         return sum.spans == 0 ? 0.0 : ms(sum.time) / sum.spans;
     };
     const double wall = ms(now - report_start);
-    const auto window_text = [&](const PresentWindow& window, const GpuSpanMeter::Sum& draw,
+    const auto window_text = [&](PresentWindow& window, const GpuSpanMeter::Sum& draw,
                                  const GpuSpanMeter::Sum& copy) {
         const vk::Extent2D extent = window.Extent();
         std::string text = fmt::format("{} frames of {}x{} drawn in {:.2f} ms each", draw.spans,
                                        extent.width, extent.height, per_span(draw));
         if (copy.spans != 0) {
             text += fmt::format(" and copied in {:.2f} ms", per_span(copy));
+        }
+        if (const auto [late, waited] = window.TakeLateImages(); late != 0) {
+            text += fmt::format(", {} of them with the display's image waited for on the render "
+                                "thread, {:.2f} ms each",
+                                late, ms(waited) / late);
         }
         return text;
     };
@@ -2068,16 +2104,17 @@ void RendererVulkan::ReportGpuTime() {
              Settings::values.screen_upscaling_sharpness.GetValue());
     if (const auto& counts = report_switches; counts.draws != 0) {
         const auto per = [](u32 value) { return static_cast<double>(value) / REPORT_VBLANKS; };
-        LOG_INFO(Render_Vulkan,
-                 "Pipelines, a VBlank: {:.1f} draws, {:.1f} switches; of the switches {:.1f} with "
-                 "the same shaders (state differing: blending {:.1f}, attachments {:.1f}, vertex "
-                 "layout {:.1f}, rasterization {:.1f}, depth and stencil {:.1f}), {:.1f} with a new "
-                 "fragment shader only, {:.1f} a new vertex shader only, {:.1f} both new",
-                 per(counts.draws), per(counts.switches), per(counts.same_shaders),
-                 per(counts.state_differs[0]), per(counts.state_differs[1]),
-                 per(counts.state_differs[2]), per(counts.state_differs[3]),
-                 per(counts.state_differs[4]), per(counts.new_fragment), per(counts.new_vertex),
-                 per(counts.both_new));
+        LOG_INFO(
+            Render_Vulkan,
+            "Pipelines, a VBlank: {:.1f} draws, {:.1f} switches; of the switches {:.1f} with "
+            "the same shaders (state differing: blending {:.1f}, attachments {:.1f}, vertex "
+            "layout {:.1f}, rasterization {:.1f}, depth and stencil {:.1f}), {:.1f} with a new "
+            "fragment shader only, {:.1f} a new vertex shader only, {:.1f} both new",
+            per(counts.draws), per(counts.switches), per(counts.same_shaders),
+            per(counts.state_differs[0]), per(counts.state_differs[1]),
+            per(counts.state_differs[2]), per(counts.state_differs[3]),
+            per(counts.state_differs[4]), per(counts.new_fragment), per(counts.new_vertex),
+            per(counts.both_new));
     }
     report_switches = {};
     if (const auto& changes = report_fs_changes; changes.changes != 0) {
@@ -2123,11 +2160,14 @@ void RendererVulkan::ReportGpuTime() {
         LOG_INFO(Render_Vulkan,
                  "Lighting lookups: {:.1f} lit draws a VBlank, {:.1f} Mpixels; a pixel {:.2f} "
                  "lookups, {:.2f} of them into flat tables, {:.2f} needless (a flat zero), "
-                 "{:.2f} repeats of one for an earlier light;{}; by input:{}",
+                 "{:.2f} repeats of one for an earlier light;{}; by input:{}; into tables of one "
+                 "straight piece {:.2f}, of two {:.2f}, of three {:.2f}, curves {:.2f}",
                  static_cast<double>(lookups.lit_draws) / REPORT_VBLANKS,
                  static_cast<double>(lookups.lit_pixels) / REPORT_VBLANKS / 1e6,
                  per_pixel(lookups.lookups), per_pixel(lookups.flat), per_pixel(lookups.needless),
-                 per_pixel(lookups.repeated), tables, by_input);
+                 per_pixel(lookups.repeated), tables, by_input, per_pixel(lookups.by_pieces[1]),
+                 per_pixel(lookups.by_pieces[2]), per_pixel(lookups.by_pieces[3]),
+                 per_pixel(lookups.by_pieces[0]));
     }
     report_lookups = {};
     std::vector<GpuPassMeter::Sum> passes = std::move(reported_passes);
@@ -2143,16 +2183,25 @@ void RendererVulkan::ReportGpuTime() {
         }
         for (std::size_t i = 0; i < std::min<std::size_t>(passes.size(), 9); i++) {
             const GpuPassMeter::Sum& sum = passes[i];
-            text += fmt::format("{} {:X} {}x{} formats {}/{}{}{}{}: {:.2f} passes of {:.0f} draws, "
-                                "{:.2f} ms",
-                                i == 0 ? "" : ";", sum.target.framebuffer & 0xFFFFF,
-                                sum.target.width, sum.target.height, sum.target.color,
-                                sum.target.depth, (sum.target.loads & 1) != 0 ? " loads colour" : "",
-                                (sum.target.loads & 2) != 0 ? " loads depth" : "",
-                                (sum.target.loads & 4) != 0 ? " stores depth" : "",
-                                static_cast<double>(sum.passes) / REPORT_VBLANKS,
-                                sum.passes != 0 ? static_cast<double>(sum.draws) / sum.passes : 0.0,
-                                ms(sum.time) / REPORT_VBLANKS);
+            text +=
+                fmt::format("{} {:X} {}x{} formats {}/{}{}{}{}: {:.2f} passes of {:.0f} draws, "
+                            "{:.2f} ms",
+                            i == 0 ? "" : ";", sum.target.framebuffer & 0xFFFFF, sum.target.width,
+                            sum.target.height, sum.target.color, sum.target.depth,
+                            (sum.target.loads & 1) != 0 ? " loads colour" : "",
+                            (sum.target.loads & 2) != 0 ? " loads depth" : "",
+                            (sum.target.loads & 4) != 0 ? " stores depth" : "",
+                            static_cast<double>(sum.passes) / REPORT_VBLANKS,
+                            sum.passes != 0 ? static_cast<double>(sum.draws) / sum.passes : 0.0,
+                            ms(sum.time) / REPORT_VBLANKS);
+            if (sum.fragments != 0 && sum.passes != 0) {
+                // (Measuring builds, hitches tracked: how often a pixel of the area is shaded
+                // in a pass, the work a pass with the depth laid down first could leave out)
+                text +=
+                    fmt::format(", a pixel shaded {:.2f} times a pass",
+                                static_cast<double>(sum.fragments) / sum.passes /
+                                    (static_cast<double>(sum.target.width) * sum.target.height));
+            }
         }
         LOG_INFO(Render_Vulkan,
                  "Render passes, a VBlank: {:.1f} in {:.2f} ms{}, into {} targets:{}",

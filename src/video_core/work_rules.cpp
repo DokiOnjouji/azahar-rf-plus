@@ -22,6 +22,22 @@ constexpr u32 TIMED_EVERY = 64;
 WorkRules::WorkRules() = default;
 WorkRules::~WorkRules() = default;
 
+namespace {
+
+/// The rules are at work for as long as this lives
+struct Busy {
+    explicit Busy(bool& flag_) : flag{flag_}, was{flag_} {
+        flag = true;
+    }
+    ~Busy() {
+        flag = was;
+    }
+    bool& flag;
+    bool was;
+};
+
+} // Anonymous namespace
+
 void WorkRules::AddRule(std::unique_ptr<WorkRule> rule) {
     auto entry = std::make_unique<Entry>();
     entry->rule = std::move(rule);
@@ -64,6 +80,7 @@ Vote WorkRules::AskAll(u32 Counts::*kind, Ask&& ask) {
 
 bool WorkRules::LeavesOutDraw(DrawFacts& facts) {
     using Clock = std::chrono::steady_clock;
+    const Busy at_work{busy};
     const Vote vote = AskAll(&Counts::draws, [&](Entry& entry) {
         if (!timed) [[likely]] {
             return entry.rule->OnDraw(facts);
@@ -80,16 +97,43 @@ bool WorkRules::LeavesOutDraw(DrawFacts& facts) {
 }
 
 bool WorkRules::LeavesOutFill(const FillFacts& facts) {
+    const Busy at_work{busy};
     return AskAll(&Counts::fills, [&](Entry& entry) { return entry.rule->OnFill(facts); }) !=
            Vote::Carry;
 }
 
 bool WorkRules::LeavesOutTransfer(const TransferFacts& facts) {
+    const Busy at_work{busy};
     return AskAll(&Counts::transfers,
                   [&](Entry& entry) { return entry.rule->OnTransfer(facts); }) != Vote::Carry;
 }
 
+void WorkRules::OtherWork() {
+    const Busy at_work{busy};
+    for (auto& entry : entries) {
+        entry->rule->OnOtherWork();
+    }
+}
+
+void WorkRules::GameAccess(PAddr from, PAddr to, bool write) {
+    if (busy) {
+        return;
+    }
+    const Busy at_work{busy};
+    for (auto& entry : entries) {
+        entry->rule->OnGameAccess(from, to, write);
+    }
+}
+
+void WorkRules::Settle() {
+    const Busy at_work{busy};
+    for (auto& entry : entries) {
+        entry->rule->OnSettle();
+    }
+}
+
 void WorkRules::EndFrame(const FrameFacts& facts) {
+    const Busy at_work{busy};
     for (auto& entry : entries) {
         entry->rule->OnFrameEnd(facts);
         entry->reported.draws += entry->frame.draws;

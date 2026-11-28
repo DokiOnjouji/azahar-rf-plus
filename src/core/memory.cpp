@@ -1228,6 +1228,7 @@ public:
                 NoteWriteToGpuWritten(physical_start, overlap_size);
             }
             system.GPU().WaitIdle(kind);
+            system.GPU().NoteGameAccess(physical_start, overlap_size, mode != FlushMode::Flush);
 
             auto* rasterizer = renderer.Rasterizer();
             Common::Hitches::NoteGpuCall(mode == FlushMode::Flush

@@ -2,6 +2,7 @@
 // Licensed under GPLv2 or any later version
 // Refer to the misc/licenses/gplv2.txt file included.
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -25,8 +26,8 @@ class Swapchain;
 class Scheduler;
 class RenderManager;
 
-/// What a frame is drawn into: an image apart that is then copied into one of the swapchain, or that
-/// one itself (PresentWindow::DrawsIntoSwapchain)
+/// What a frame is drawn into: an image apart that is then copied into one of the swapchain, or
+/// that one itself (PresentWindow::DrawsIntoSwapchain)
 struct Frame {
     u32 width;
     u32 height;
@@ -58,6 +59,15 @@ struct Frame {
     u64 tick{};
     /// By how many degrees what is drawn into it is turned
     u32 rotation{};
+
+    // Of one that stands for an image of the swapchain not yet at hand
+    // (PresentWindow::GetRenderFrame):
+    bool late{};
+    /// The image it came to stand for, on the render thread: null while there is none, and for
+    /// good if none could be had. What draws into it finds `framebuffer` null then.
+    Frame* bound{};
+    /// The images it was made to be like, see PresentWindow::image_generation
+    u32 generation{};
 };
 
 class PresentWindow final {
@@ -71,6 +81,15 @@ public:
 
     /// Returns the last used render frame. Null where there is nothing to draw into, because the
     /// window's surface is gone and no new one has come yet.
+    ///
+    /// Where frames are images of the swapchain and none is at hand, the frame returned stands
+    /// for the next that will be (Frame::late): it has their size and turn, and the rest of it is
+    /// filled in on the render thread, which is where the image is waited for, by a command
+    /// recorded here. So what is recorded after this may read the frame's framebuffer and
+    /// semaphores only when it is carried out, and finds the framebuffer null if no image could
+    /// be had. The thread that decodes the game's commands goes on with the next frame meanwhile:
+    /// on a slow GPU, where the display's images come free late, it used to wait here for most of
+    /// a frame with its own work still to do.
     Frame* GetRenderFrame();
 
     /// Whether frames are images of the swapchain. They are as large as those are and turned
@@ -79,9 +98,17 @@ public:
         return draws_into_swapchain;
     }
 
-    /// The time the GPU took to copy frames into images of the swapchain, since this was last called
+    /// The time the GPU took to copy frames into images of the swapchain, since this was last
+    /// called
     GpuSpanMeter::Sum TakeCopyTime() {
         return copy_meter.Take()[0];
+    }
+
+    /// Frames whose image of the display was waited for on the render thread and for how long
+    /// in all, since this was last called
+    std::pair<u32, std::chrono::nanoseconds> TakeLateImages() {
+        return {late_count.exchange(0, std::memory_order_relaxed),
+                std::chrono::nanoseconds{late_wait_ns.exchange(0, std::memory_order_relaxed)}};
     }
 
     /// Recreates the render frame to match provided parameters.
@@ -141,6 +168,8 @@ private:
     bool RemakeImages(bool new_surface, std::stop_token token);
     void MakeImageFrames();
     void DestroyImageFrames();
+    /// On the render thread: waits for an image and has the frame stand for it
+    void BindLate(Frame* frame);
     /// Whether something changed that the swapchain was made for
     bool IsOutdated();
 
@@ -216,6 +245,32 @@ private:
     std::vector<vk::Semaphore> acquire_semaphores;
     std::vector<u64> acquire_ticks;
     u32 next_acquire_slot{};
+
+    /// Frames that stand for images not yet at hand, see GetRenderFrame: more than the emulation
+    /// gets ahead of the render thread by
+    static constexpr u32 LATE_FRAMES = 4;
+    std::array<Frame, LATE_FRAMES> late_frames{};
+    u32 next_late_frame{};
+    // Under queue_mutex: which of them are with a frame under way; how many of those wait for
+    // their image; a number that changes whenever the images are made anew; that the window is
+    // going away
+    std::array<bool, LATE_FRAMES> late_in_use{};
+    u32 late_unbound{};
+    u32 image_generation{};
+    /// What a frame drawn for one of the images is like, for a stand-in: kept apart from the
+    /// images themselves, which the present thread makes anew without queue_mutex
+    struct ImageShape {
+        u32 width{};
+        u32 height{};
+        u32 rotation{};
+        vk::RenderPass renderpass{};
+        vk::RenderPass renderpass_uncleared{};
+        bool valid{};
+    } image_shape{};
+    bool closing{};
+    /// For the log: frames that got their image late, and for how long the render thread waited
+    std::atomic<u32> late_count{};
+    std::atomic<u64> late_wait_ns{};
 };
 
 } // namespace Vulkan

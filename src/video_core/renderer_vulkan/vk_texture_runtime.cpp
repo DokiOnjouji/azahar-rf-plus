@@ -1474,8 +1474,8 @@ Surface::Surface(TextureRuntime& runtime_, const VideoCore::SurfaceParams& param
     // (its faces are copied in as they are, the other way up to the cube's own) and not one that
     // is enlarged or filtered (a filter writes pixels).
     if (pixel_format == VideoCore::PixelFormat::ETC1 && runtime.EtcBlockTraits() &&
-        texture_type == VideoCore::TextureType::Texture2D && res_scale.IsNative() &&
-        sample_count == 1 && False(flags & VideoCore::SurfaceFlagBits::ShadowSource)) {
+        texture_type == VideoCore::TextureType::Texture2D && !IsScaled() && sample_count == 1 &&
+        False(flags & VideoCore::SurfaceFlagBits::ShadowSource)) {
         traits = *runtime.EtcBlockTraits();
         keeps_etc_blocks = true;
     }
@@ -1534,8 +1534,9 @@ Surface::Surface(TextureRuntime& runtime_, const VideoCore::SurfaceParams& param
                                need_format_list, DebugName(false), image_stencil_sampled);
     raw_images.emplace_back(handles[Type::Base].image);
 
-    // Upscaled image
-    if (!res_scale.IsNative()) {
+    // The image at the surface's scale (smaller than the guest's along an axis where a target
+    // has half of the console's own resolution there)
+    if (IsScaled()) {
         handles[Type::Scaled].Create(GetScaledWidth(), GetScaledHeight(), levels, texture_type,
                                      format, vk::SampleCountFlagBits::e1, usage, flags,
                                      traits.aspect, need_format_list, DebugName(true),
@@ -1552,7 +1553,7 @@ Surface::Surface(TextureRuntime& runtime_, const VideoCore::SurfaceParams& param
         raw_images.emplace_back(handles[Type::MultiSampled].image);
     }
 
-    current = !res_scale.IsNative() ? Type::Scaled : Type::Base;
+    current = IsScaled() ? Type::Scaled : Type::Base;
 
     runtime.renderpass_cache.EndRendering();
     scheduler.Record([raw_images, aspect = traits.aspect,
@@ -1710,7 +1711,7 @@ void Surface::Upload(const VideoCore::BufferTextureCopy& upload,
 
     runtime.upload_buffer.Commit(staging.size);
 
-    if (!res_scale.IsNative()) {
+    if (IsScaled()) {
         ASSERT_MSG(handles[Type::Scaled], "Scaled allocation missing during upload");
 
         const VideoCore::TextureBlit blit = {
@@ -1817,7 +1818,7 @@ void Surface::Download(const VideoCore::BufferTextureCopy& download,
         return;
     }
 
-    if (!res_scale.IsNative()) {
+    if (IsScaled()) {
         const VideoCore::TextureBlit blit = {
             .src_level = download.texture_level,
             .dst_level = download.texture_level,
@@ -1953,7 +1954,7 @@ void Surface::ScaleUp(Common::ResolutionScale new_scale, u8 new_sample_count) {
         handles[Type::MultiSampled].Create(
             GetScaledWidth(), GetScaledHeight(), levels, texture_type, traits.native,
             vk::SampleCountFlagBits(sample_count), traits.usage, flags, traits.aspect, false,
-            DebugName(!res_scale.IsNative(), false, sample_count));
+            DebugName(IsScaled(), false, sample_count));
 
         // The multi-sampled image is just a transient image that is almost always immediately
         // resolved into the current image, and should not be representative of the entire surface!
@@ -2184,7 +2185,7 @@ bool Surface::CanSwapForOverwrite() const noexcept {
     return has_image_params && levels == 1 && sample_count == 1 &&
            texture_type == VideoCore::TextureType::Texture2D &&
            traits.aspect == vk::ImageAspectFlagBits::eColor &&
-           current == (!res_scale.IsNative() ? Type::Scaled : Type::Base);
+           current == (IsScaled() ? Type::Scaled : Type::Base);
 }
 
 vk::ImageView Surface::SwapForOverwrite(const Common::Rectangle<u32>& rect) noexcept {

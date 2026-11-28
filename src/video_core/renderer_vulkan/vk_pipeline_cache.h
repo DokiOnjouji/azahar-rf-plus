@@ -77,6 +77,23 @@ public:
     /// `vertices` is for the log only: what a draw that had to wait was
     bool BindPipeline(PipelineInfo& info, bool wait_built = false, u32 vertices = 0);
 
+    /// The two halves of BindPipeline, for a draw that is recorded later than it is put
+    /// together (RasterizerVulkan::HeldDraw). What a draw is bound with besides its pipeline:
+    /// the descriptor sets and the offsets into the uniform buffers.
+    struct Bindings {
+        std::array<vk::DescriptorSet, NumRasterizerSets> sets;
+        std::array<u32, NumDynamicOffsets> offsets;
+    };
+    [[nodiscard]] Bindings CurrentBindings() const {
+        return {bound_descriptor_sets, offsets};
+    }
+    /// The pipeline for the information with the shaders chosen now. Null if it is not built
+    /// and was not to be waited for. Records nothing.
+    GraphicsPipeline* FindPipeline(PipelineInfo& info, bool wait_built);
+    /// Records the binding of a pipeline FindPipeline gave for that information
+    void BindFound(GraphicsPipeline* pipeline, const PipelineInfo& info, const Bindings& bindings,
+                   u32 vertices);
+
     Pica::Shader::Generator::ExtraVSConfig CalcExtraConfig(
         const Pica::Shader::Generator::PicaVSConfig& config);
 

@@ -178,6 +178,12 @@ PresentWindow::PresentWindow(Frontend::EmuWindow& emu_window_, const Instance& i
 }
 
 PresentWindow::~PresentWindow() {
+    {
+        // (The render thread may be waiting for an image for a frame, see BindLate)
+        std::scoped_lock lock{queue_mutex};
+        closing = true;
+    }
+    free_cv.notify_all();
     scheduler.Finish();
     const vk::Device device = instance.GetDevice();
     if (draws_into_swapchain) {
@@ -333,9 +339,30 @@ void PresentWindow::MakeImageFrames() {
     }
     acquire_ticks.assign(acquire_semaphores.size(), 0);
     next_acquire_slot = 0;
+    {
+        // (A frame that stands for one of the images there were does not get one of these)
+        std::scoped_lock lock{queue_mutex};
+        image_generation++;
+        if (!swap_chain.empty()) {
+            const Frame& like = swap_chain.front();
+            image_shape = ImageShape{
+                .width = like.width,
+                .height = like.height,
+                .rotation = like.rotation,
+                .renderpass = like.renderpass,
+                .renderpass_uncleared = like.renderpass_uncleared,
+                .valid = true,
+            };
+        }
+    }
 }
 
 void PresentWindow::DestroyImageFrames() {
+    {
+        // (No stand-in is made for images that are going away)
+        std::scoped_lock lock{queue_mutex};
+        image_shape.valid = false;
+    }
     const vk::Device device = instance.GetDevice();
     for (Frame& frame : swap_chain) {
         device.destroyFramebuffer(frame.framebuffer);
@@ -357,6 +384,37 @@ Frame* PresentWindow::GetRenderFrame() {
 
     if (draws_into_swapchain) {
         std::unique_lock lock{queue_mutex};
+        const u32 experiments = Common::TraceMarkers::Experiments4();
+        // (Once one frame has its image coming, those after it queue up behind it)
+        const bool late = (experiments & Common::TraceMarkers::LegacyImageWait) == 0 &&
+                          !surface_lost && image_shape.valid &&
+                          (free_queue.empty() || late_unbound != 0 ||
+                           (experiments & Common::TraceMarkers::AlwaysLateImage) != 0);
+        if (late) {
+            if (!wants_images) {
+                wants_images = true;
+                frame_cv.notify_all();
+            }
+            // (All of them under way: the render thread is that far behind. Waited for.)
+            free_cv.wait(lock, [this] { return !late_in_use[next_late_frame] || closing; });
+            const u32 slot = next_late_frame;
+            next_late_frame = (next_late_frame + 1) % LATE_FRAMES;
+            late_in_use[slot] = true;
+            late_unbound++;
+            const ImageShape& like = image_shape;
+            Frame* frame = &late_frames[slot];
+            *frame = Frame{};
+            frame->width = like.width;
+            frame->height = like.height;
+            frame->rotation = like.rotation;
+            frame->renderpass = like.renderpass;
+            frame->renderpass_uncleared = like.renderpass_uncleared;
+            frame->late = true;
+            frame->generation = image_generation;
+            lock.unlock();
+            scheduler.Record([this, frame](vk::CommandBuffer) { BindLate(frame); });
+            return frame;
+        }
         if (!wants_images || free_queue.empty()) {
             wants_images = true;
             waits_for_image = free_queue.empty();
@@ -406,6 +464,45 @@ Frame* PresentWindow::GetRenderFrame() {
 
     device.resetFences(frame->present_done);
     return frame;
+}
+
+void PresentWindow::BindLate(Frame* frame) {
+    CITRA_TRACE_SCOPE("Vulkan::WaitDisplayImage");
+    const auto start = std::chrono::steady_clock::now();
+    Frame* image = nullptr;
+    {
+        std::unique_lock lock{queue_mutex};
+        if (free_queue.empty()) {
+            waits_for_image = true;
+            frame_cv.notify_all();
+        }
+        free_cv.wait(lock, [this] { return !free_queue.empty() || surface_lost || closing; });
+        waits_for_image = false;
+        late_unbound--;
+        // (Images made anew since may be of another size than what is drawn for this one)
+        if (!free_queue.empty() && !surface_lost && !closing &&
+            frame->generation == image_generation) {
+            image = free_queue.front();
+            free_queue.pop();
+            images_drawn_into++;
+        }
+    }
+    if (!image) {
+        return;
+    }
+    frame->framebuffer = image->framebuffer;
+    frame->image = image->image;
+    frame->image_view = image->image_view;
+    frame->render_ready = image->render_ready;
+    frame->image_index = image->image_index;
+    frame->image_acquired = image->image_acquired;
+    frame->acquire_slot = image->acquire_slot;
+    frame->bound = image;
+    late_count.fetch_add(1, std::memory_order_relaxed);
+    late_wait_ns.fetch_add(static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                std::chrono::steady_clock::now() - start)
+                                                .count()),
+                           std::memory_order_relaxed);
 }
 
 void PresentWindow::UpdateDisplay() {
@@ -468,8 +565,27 @@ void PresentWindow::Present(Frame* frame, u64 vblank) {
     }
 
     scheduler.Record([this, frame](vk::CommandBuffer) {
+        Frame* shown = frame;
+        if (frame->late) {
+            // What is shown is the image it came to stand for, if it got one
+            shown = frame->bound;
+            if (shown) {
+                shown->game_frame = frame->game_frame;
+                shown->submitted = frame->submitted;
+                shown->present_id = frame->present_id;
+                shown->desired_time = frame->desired_time;
+                shown->tick = frame->tick;
+            }
+        }
         std::unique_lock lock{queue_mutex};
-        present_queue.push(frame);
+        if (frame->late) {
+            late_in_use[static_cast<std::size_t>(frame - late_frames.data())] = false;
+            free_cv.notify_all();
+            if (!shown) {
+                return;
+            }
+        }
+        present_queue.push(shown);
         if (draws_into_swapchain) {
             images_drawn_into--;
             frame_cv.notify_all();
@@ -636,7 +752,9 @@ bool PresentWindow::AcquireAhead(std::chrono::nanoseconds patience, std::stop_to
         free_queue.push(&frame);
         images_held++;
     }
-    free_cv.notify_one();
+    // (All of them: the thread that decodes, waiting for an image or for a stand-in, and the
+    // render thread waiting to bind one, wait on this with different conditions)
+    free_cv.notify_all();
     return true;
 }
 

@@ -68,6 +68,12 @@ public:
         return {res_scale, half_scale_x, half_scale_y};
     }
 
+    /// Whether the host's image is of another size than the guest's: at a resolution scale, or
+    /// at the console's own with half of it along an axis (fewer host pixels than guest pixels)
+    [[nodiscard]] bool IsScaled() const noexcept {
+        return !res_scale.IsNative() || half_scale_x || half_scale_y;
+    }
+
     [[nodiscard]] u32 GetScaledWidth() const noexcept {
         return Scaling().X(width);
     }

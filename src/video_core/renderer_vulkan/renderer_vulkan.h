@@ -144,6 +144,10 @@ private:
     u64 composing_vblank{};
     /// By how many degrees the frame being drawn is turned, see Swapchain::GetPreRotation
     u32 frame_rotation{};
+    /// The frame the screens are being drawn into. One that gets its image of the display on the
+    /// render thread (PresentWindow::GetRenderFrame) may come to have none: what is recorded to
+    /// draw into it looks at its framebuffer when it is carried out, and does nothing without.
+    const Frame* drawn_frame{};
     void PrepareRendertarget();
     void LimitFramesAheadOfGpu() override;
     bool AlwaysLimitsFramesAheadOfGpu() const override;
