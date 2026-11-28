@@ -117,6 +117,12 @@ public:
     }
     /// Lets go of what is kept under `slot`
     virtual void ReleaseListResult([[maybe_unused]] u32 slot) {}
+    /// Whether what CaptureListResult would keep under `slot` fits the memory set aside for it
+    virtual bool ListResultFits([[maybe_unused]] u32 slot,
+                                [[maybe_unused]] const Common::Rectangle<s32>& area,
+                                [[maybe_unused]] bool depth) {
+        return true;
+    }
     /// For checking: how many pixels of the colour in `area` of the target differ from what is
     /// kept under `slot`, ~0 if they cannot be compared. Waits for the GPU.
     virtual u32 VerifyListResult([[maybe_unused]] u32 slot,

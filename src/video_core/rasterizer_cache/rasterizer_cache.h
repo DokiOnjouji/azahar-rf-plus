@@ -2134,6 +2134,9 @@ void RasterizerCache<T>::InvalidateRegion(PAddr addr, u32 size, SurfaceId region
         }
     } else {
         dirty_regions.erase(invalid_interval);
+        // The game wrote there: what a fill or a list left is no longer known to be there
+        // (Pica::PicaCore::PriorRules)
+        memory.NoteCpuWritten(addr, size);
     }
 
     for (const SurfaceId surface_id : remove_surfaces) {

@@ -788,6 +788,13 @@ public:
     /// Decoder thread: a sum of how often the emulated GPU wrote the pages of a stretch (what
     /// NoteGpuWritten was told), which changes whenever it writes any of them
     u32 GpuWriteCount(PAddr addr, u32 size) const;
+    /// The rasterizer was told that the game wrote a stretch a surface covers (the decoder is
+    /// idle then). Counted on its own: a texture's key hashes what memory holds, and a game that
+    /// writes a texture again as it was has not changed it (Monster Hunter 4's panel).
+    void NoteCpuWritten(PAddr addr, u32 size);
+    /// Decoder thread: how often the game wrote the pages of a stretch where a surface covers
+    /// it (what NoteCpuWritten was told), likewise
+    u32 CpuWriteCount(PAddr addr, u32 size) const;
     /// Decoder thread: whether what it is on is a transfer or copy, and not a command list.
     /// What is noted as read is armed again only for commands of that kind.
     void SetGpuReader(bool transfer);

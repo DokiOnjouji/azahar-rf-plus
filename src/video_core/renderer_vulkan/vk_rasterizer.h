@@ -73,6 +73,7 @@ public:
     bool CaptureListResult(u32 slot, const Common::Rectangle<s32>& area, bool depth) override;
     bool RestoreListResult(u32 slot, const Common::Rectangle<s32>& area, bool depth) override;
     void ReleaseListResult(u32 slot) override;
+    bool ListResultFits(u32 slot, const Common::Rectangle<s32>& area, bool depth) override;
     u32 VerifyListResult(u32 slot, const Common::Rectangle<s32>& area) override;
 
     /// Switches the disk resources to the specified title
@@ -306,13 +307,21 @@ private:
         std::unique_ptr<Surface> color;
         std::unique_ptr<Surface> depth;
     };
-    std::array<KeptListResult, 32> kept_list_results;
+    /// One for each record of Pica::PicaCore's ListRepeat
+    std::array<KeptListResult, 64> kept_list_results;
     /// Kept images let go of or replaced, destroyed once the GPU is past the commands that
     /// may use them (as the cache does with its surfaces)
     std::vector<std::pair<std::unique_ptr<Surface>, u64>> retired_list_images;
     void RetireListImage(std::unique_ptr<Surface>& image);
+    /// What is kept of lists stays within a budget: at a high resolution scale one screen and
+    /// its depth are tens of MiB
+    static constexpr u64 KEPT_LIST_BUDGET = 96 * 1024 * 1024;
+    /// The bytes kept with an image of `rect` under `slot` in place of what is there
+    u64 KeptListBytes(u32 slot, const Common::Rectangle<u32>& rect, bool depth) const;
     /// What the draws left, copied for VerifyListResult
     std::unique_ptr<Surface> verify_image;
+    /// Reasons a list's result could not be kept that were told (a bit each)
+    u32 capture_failures_told{};
     bool next_draw_overwrites_depth{};
 
 public:

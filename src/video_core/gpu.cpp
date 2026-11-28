@@ -923,6 +923,7 @@ void GPU::ReportDecoderWaits() {
              decoder_ms, commands, waited_ms, waits);
     // Lists sent again unchanged that were not drawn again (Pica::PicaCore::ProcessCmdList)
     const auto repeats = impl->pica.TakeListRepeatFigures();
+    // clang-format off
     static constexpr std::array<std::string_view, Pica::PicaCore::ListRepeatEndCount> end_names{
         "same",           "different",      "first run",       "shadow or flipped",
         "assembler busy", "scissor out",    "first not over",  "first not covering",
@@ -931,7 +932,8 @@ void GPU::ReportDecoderWaits() {
         "own colour read", "own colour outside", "texture bytes", "texture data",
         "immediate",      "jumped",         "no draws",        "assembler at end",
         "capture failed", "not followed",   "backed off",      "gs uniform input",
-        "gs busy at end"};
+        "gs busy at end", "few draws",      "no room",         "over budget"};
+    // clang-format on
     std::string ends;
     for (std::size_t i = 0; i < end_names.size(); i++) {
         if (repeats.ends[i] != 0) {
@@ -942,12 +944,35 @@ void GPU::ReportDecoderWaits() {
         repeats.not_put_back != 0 || !ends.empty()) {
         LOG_INFO(HW_GPU,
                  "Lists sent again unchanged, a vblank: {:.2f} not drawn again ({:.1f} draws "
-                 "left out); {:.2f} checked and different; {} results kept, {} that could not "
-                 "be put back; recorded runs ended: {}; drawn again to compare {}, different {}",
+                 "left out); {:.2f} checked and different; {} results kept ({} of colour "
+                 "alone), {} that could not be put back, {} lists found by where they draw; "
+                 "recorded runs ended: {}; drawn again to compare {}, different {}",
                  static_cast<double>(repeats.repeated) / REPORT_VBLANKS,
                  static_cast<double>(repeats.draws_left_out) / REPORT_VBLANKS,
                  static_cast<double>(repeats.different) / REPORT_VBLANKS, repeats.kept,
-                 repeats.not_put_back, ends, repeats.verified, repeats.verified_different);
+                 repeats.kept_colour_only, repeats.not_put_back, repeats.found_by_role, ends,
+                 repeats.verified, repeats.verified_different);
+    }
+    std::string bottom_ends;
+    for (std::size_t i = 0; i < end_names.size(); i++) {
+        if (repeats.bottom_ends[i] != 0) {
+            bottom_ends += fmt::format("{} {}, ", end_names[i], repeats.bottom_ends[i]);
+        }
+    }
+    if (repeats.bottom_repeated != 0 || !bottom_ends.empty()) {
+        LOG_INFO(HW_GPU,
+                 "Bottom-screen lists (viewport 240x320), a vblank: {:.2f} not drawn again ({:.1f} "
+                 "draws left out); recorded runs ended: {}; what was there before known, colour "
+                 "by first draw {} / fill {} / list {}, depth by first draw {} / fill {} / list "
+                 "{}",
+                 static_cast<double>(repeats.bottom_repeated) / REPORT_VBLANKS,
+                 static_cast<double>(repeats.bottom_draws_left_out) / REPORT_VBLANKS, bottom_ends,
+                 repeats.prior_colour[Pica::PicaCore::PriorFirstDraw],
+                 repeats.prior_colour[Pica::PicaCore::PriorFill],
+                 repeats.prior_colour[Pica::PicaCore::PriorListResult],
+                 repeats.prior_depth[Pica::PicaCore::PriorFirstDraw],
+                 repeats.prior_depth[Pica::PicaCore::PriorFill],
+                 repeats.prior_depth[Pica::PicaCore::PriorListResult]);
     }
 }
 
@@ -1511,12 +1536,18 @@ void GPU::MemoryFill(u32 index, u32 intr_index) {
     if (work_rules->LeavesOutFill(
             FillFacts{config.GetStartAddress(), config.GetEndAddress(), config})) {
         CITRA_FRAME_DUMP("  fill left out: {}", work_rules->LastWhy());
-    } else if (!impl->rasterizer->AccelerateFill(config)) {
-        CITRA_TRACE_SCOPE("GPU::MemoryFill (software fallback)");
-        CITRA_FRAME_DUMP("  fill: SOFTWARE fallback");
-        impl->memory.NoteGpuWritten(config.GetStartAddress(),
-                                    config.GetEndAddress() - config.GetStartAddress());
-        impl->sw_blitter->MemoryFill(config);
+    } else {
+        if (!impl->rasterizer->AccelerateFill(config)) {
+            CITRA_TRACE_SCOPE("GPU::MemoryFill (software fallback)");
+            CITRA_FRAME_DUMP("  fill: SOFTWARE fallback");
+            impl->memory.NoteGpuWritten(config.GetStartAddress(),
+                                        config.GetEndAddress() - config.GetStartAddress());
+            impl->sw_blitter->MemoryFill(config);
+        }
+        // What it made over holds its value until the GPU writes there again: a list drawn
+        // over it can be put back (Pica::PicaCore::PriorRules)
+        impl->pica.NoteMemoryFill(config.GetStartAddress(), config.GetEndAddress(),
+                                  config.value_32bit, config.control & 0x300u);
     }
 
     // Treat fill as texture transfer from VRAM
@@ -1550,6 +1581,8 @@ void GPU::MemoryTransfer() {
     MICROPROFILE_SCOPE(GPU_DisplayTransfer);
     CITRA_TRACE_SCOPE(config.is_texture_copy ? "GPU::TextureCopy" : "GPU::DisplayTransfer");
     CITRA_HITCH_SCOPE(GpuEmulation);
+    // Lists drawn after it are counted anew by where they draw (Pica::PicaCore::ListRole)
+    impl->pica.NoteTransfer();
 
     // Notify debugger about the display transfer.
     if (impl->debug_context) {

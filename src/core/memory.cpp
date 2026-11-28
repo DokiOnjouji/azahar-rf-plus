@@ -423,6 +423,10 @@ public:
     /// changed by it, whatever it writes beside (a small texture in the page a target begins in)
     std::vector<u32> gpu_write_counts;
     std::vector<u64> gpu_write_cells;
+    /// The same of the game's writes where a surface covers them (NoteCpuWritten, the decoder
+    /// idle)
+    std::vector<u32> cpu_write_counts;
+    std::vector<u64> cpu_write_cells;
     /// Emulation thread: bit 0 for a page known to be read by the decoder for a list and bit
     /// 4 for a transfer, bit 1 while it is armed; bit 2 for one known to be written by it and
     /// bit 3 while it is shut
@@ -1320,6 +1324,8 @@ MemorySystem::Impl::Impl(Core::System& system_)
     written_cells_noted.resize(surface_cells.size());
     gpu_write_counts.resize(surface_cells.size());
     gpu_write_cells.resize(surface_cells.size());
+    cpu_write_counts.resize(surface_cells.size());
+    cpu_write_cells.resize(surface_cells.size());
     reference_state.resize(surface_cells.size());
     gpu_wrote.resize(surface_cells.size());
     looks_taken.resize(surface_cells.size());
@@ -2138,6 +2144,41 @@ void MemorySystem::TrackGpuReferences(bool track) {
 
 void MemorySystem::NoteGpuReference(PAddr addr, u32 size, GpuReference kind) {
     impl->NoteGpuPages(addr, size, impl->gpu_reader, kind);
+}
+
+void MemorySystem::NoteCpuWritten(PAddr addr, u32 size) {
+    if (size != 0) {
+        const u64 last = u64{addr} + size - 1;
+        for (u64 at = addr & ~CITRA_PAGE_MASK; at <= last; at += CITRA_PAGE_SIZE) {
+            if (const auto page = Impl::CellPage(static_cast<PAddr>(at))) {
+                const u32 first = at < addr ? addr & CITRA_PAGE_MASK : 0;
+                const u32 end = at + CITRA_PAGE_MASK > last
+                                    ? static_cast<u32>(last) & CITRA_PAGE_MASK
+                                    : CITRA_PAGE_MASK;
+                impl->cpu_write_counts[*page]++;
+                impl->cpu_write_cells[*page] |= Impl::CellMask(first, end);
+            }
+        }
+    }
+}
+
+u32 MemorySystem::CpuWriteCount(PAddr addr, u32 size) const {
+    u32 count = 0;
+    if (size != 0) {
+        const u64 last = u64{addr} + size - 1;
+        for (u64 at = addr & ~CITRA_PAGE_MASK; at <= last; at += CITRA_PAGE_SIZE) {
+            if (const auto page = Impl::CellPage(static_cast<PAddr>(at))) {
+                const u32 first = at < addr ? addr & CITRA_PAGE_MASK : 0;
+                const u32 end = at + CITRA_PAGE_MASK > last
+                                    ? static_cast<u32>(last) & CITRA_PAGE_MASK
+                                    : CITRA_PAGE_MASK;
+                if ((impl->cpu_write_cells[*page] & Impl::CellMask(first, end)) != 0) {
+                    count += impl->cpu_write_counts[*page];
+                }
+            }
+        }
+    }
+    return count;
 }
 
 void MemorySystem::NoteGpuWritten(PAddr addr, u32 size) {

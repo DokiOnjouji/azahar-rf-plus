@@ -340,6 +340,28 @@ private:
     /// The draw about to be made, in a list that is recorded or checked. True: DrawArrays is to
     /// make nothing of it (the list is being checked).
     bool RepeatOnDraw(bool is_indexed, Facts& facts);
+    /// What `area` of a list's target held before its first draw, for colour and for depth, as
+    /// a key; see PriorRules. nullopt where nothing is known of the colour; `with_depth` says
+    /// whether it is known of depth and stencil.
+    std::optional<u64> PriorContentKey(Facts& facts, const Common::Rectangle<s32>& area,
+                                       bool& with_depth);
+    struct PriorRules;
+    /// The area of the target the draw about to be made can reach: the viewport, within the
+    /// scissor where that includes
+    Common::Rectangle<s32> RepeatDrawArea() const;
+    /// A run of the list under `slot` left in its target what its keys tell: noted for the
+    /// lists after it (PriorRules::ListResult)
+    void NoteListResult(u32 slot);
+    /// Keeps what the draws of the run under way left in its area as the image of the first
+    /// `draws` draws of the list recorded under `slot` (room permitting). Same where it was
+    /// kept, else why not (ListRepeatEnd).
+    u32 KeepRunImage(u32 slot, u32 draws);
+    /// Where the first draw of the list at `head` goes, from the registers as they are and
+    /// what the list writes before it: its colour and depth buffers, the target's size and the
+    /// viewport, as a key. 0 where the list jumps before it draws, none where it draws nothing.
+    std::optional<u64> ListRole(const u8* head, u32 size) const;
+    /// Checking aid: what the target holds against the image kept under `slot` (VerifyListRepeat)
+    void VerifyKeptImage(PAddr list, u32 slot);
     /// A key over everything the pixels of the draw about to be made go by: the registers, the
     /// programs and what they read of their uniforms, the tables, the vertex and index data,
     /// the textures. False where it cannot be made.
@@ -347,6 +369,10 @@ private:
     /// The float uniforms a program can read from `main` as its bool uniforms are, a bit for
     /// each; every one of them where it reads from a table by an index
     std::array<u64, 2> ProgramUniformsRead(ShaderSetup& setup, u32 main);
+    /// What the vertex shader gives a small draw's vertices, worked out here, as a hash
+    std::optional<u64> SmallDrawOutputs(bool is_indexed);
+    /// The temporaries the geometry program can read before it writes them, a bit for each
+    u32 GsTemporariesReadFirst();
     /// For a draw of a few vertices without a geometry shader: the stretch of texture
     /// coordinates of set `which` its vertices span. False where not known.
     bool SmallDrawTextureSpan(bool is_indexed, u32 which, Common::Vec2<f32>& low,
@@ -768,7 +794,7 @@ public:
         TooManyTextureBytes,
         TextureData,
         Immediate,
-        Jumped,
+        Jumped, // (no longer an end: a list is followed into those it jumps to)
         NoDraws,
         AssemblerAtEnd,
         CaptureFailed,
@@ -776,8 +802,17 @@ public:
         BackedOff,
         GsUniformInput,
         GsBusyAtEnd,
+        /// Its image was not kept: too few draws to be worth it, too many lists kept that came
+        /// lately, or no memory left of what is set aside
+        FewDraws,
+        NoRoom,
+        OverBudget,
         ListRepeatEndCount,
     };
+    /// The rules that tell what a list's area held before its first draw (PriorRules): the
+    /// first draw makes it over, or a memory fill did and nothing wrote there since, or a list
+    /// whose draws are known by their keys did and nothing wrote there since
+    enum PriorRule : u32 { PriorFirstDraw, PriorFill, PriorListResult, PriorRuleCount };
     struct ListRepeatFigures {
         u32 repeated;
         u32 draws_left_out;
@@ -787,10 +822,27 @@ public:
         std::array<u32, ListRepeatEndCount> ends;
         u32 verified;
         u32 verified_different;
+        /// The same for lists whose first draw has the bottom screen's viewport (240x320)
+        std::array<u32, ListRepeatEndCount> bottom_ends{};
+        u32 bottom_repeated{};
+        u32 bottom_draws_left_out{};
+        /// Recorded runs whose colour, and whose depth, each rule told the prior content of
+        std::array<u32, PriorRuleCount> prior_colour{};
+        std::array<u32, PriorRuleCount> prior_depth{};
+        /// Lists found by where they draw, not by their address (ListRole)
+        u32 found_by_role{};
+        /// Images kept of colour alone, the draws writing no depth or stencil
+        u32 kept_colour_only{};
     };
     ListRepeatFigures TakeListRepeatFigures();
     /// Forgets what is known of the lists (a save state was loaded, the renderer changed)
     void ForgetListRepeats();
+    /// A memory fill was carried out (not left out): what it made over is known to hold its
+    /// value until the emulated GPU writes there again (PriorRules)
+    void NoteMemoryFill(PAddr start, PAddr end, u32 value, u32 mode);
+    /// A display transfer or texture copy came: lists drawn after it are counted anew in the
+    /// order of each place they draw to (ListRole)
+    void NoteTransfer();
 
 private:
     Memory::MemorySystem& memory;
