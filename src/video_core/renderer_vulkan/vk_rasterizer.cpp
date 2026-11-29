@@ -1104,8 +1104,19 @@ bool RasterizerVulkan::AccelerateDrawBatchInternal(bool is_indexed) {
         .is_indexed = is_indexed,
     };
     draw.index = index_binding;
+    KeepPassOpen();
     HoldOrRecord(draw);
     return true;
+}
+
+void RasterizerVulkan::KeepPassOpen() {
+    if (renderpass_cache.OpenFramebuffer() != 0 || !draw_framebuffer) {
+        return;
+    }
+    // (With what is there: whatever the draw was going to overwrite at the pass's beginning,
+    // the draws before it in the pass that has ended have drawn there since)
+    renderpass_cache.BeginRendering(draw_framebuffer, draw_area, false, false);
+    renderpass_cache.SetClearDeferral(false);
 }
 
 void RasterizerVulkan::HoldOrRecord(HeldDraw& draw) {
@@ -1804,6 +1815,8 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
     }
 
     const auto draw_rect = fb_helper.DrawRect();
+    draw_framebuffer = framebuffer;
+    draw_area = draw_rect;
     if (draw_rect.GetArea() == 0) {
         renderpass_cache.SetClearDeferral(false);
         return true;
@@ -2090,6 +2103,7 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
         draw.stream_offset = static_cast<u32>(offset);
         draw.stream_count = vertex_count;
         if (draw.pipeline) {
+            KeepPassOpen();
             HoldOrRecord(draw);
         }
     }

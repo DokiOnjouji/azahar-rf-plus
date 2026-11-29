@@ -147,9 +147,13 @@ private:
      * (replaces what is there in all four channels, no alpha test, no stencil), tests depth
      * with "less or equal" and writes it, has its depth from the rasterizer (not from its
      * fragment shader) and its vertices shaded on the GPU, by the same vertex shader both
-     * times, whose position is declared invariant. With "less or equal" the later of two
-     * draws of the very same depth wins, before and after; with "less" the earlier one does,
-     * which "equal" cannot give: those are drawn as they are. The other draws of the run
+     * times. (Its position is NOT declared invariant, except on Apple: the two pipelines differ
+     * in their fragment shader only, and Turnip on the Adreno 650 gives both the same depths,
+     * as the recordings show. A driver that compiles the vertex shader differently for the two
+     * would leave holes at "equal"; before this is ever on for other drivers the position has
+     * to be declared invariant, which means all vertex shaders anew.) With "less or equal" the
+     * later of two draws of the very same depth wins, before and after; with "less" the earlier
+     * one does, which "equal" cannot give: those are drawn as they are. The other draws of the run
      * (blended, alpha-tested, without depth) stay where they are in the order. What they
      * find differs only where a solid draw after them is nearer than they are, and there
      * that draw covers what they did, before and after. That holds as long as the solid draw
@@ -196,6 +200,13 @@ private:
     std::unique_ptr<DepthFirst> depth_first;
     /// Records the draws held back, if any: before anything else is recorded
     void FlushHeldDraws();
+    /// The framebuffer and rectangle of the draw being prepared, and its pass opened again if
+    /// something ended it meanwhile: an upload that has to wait for the GPU submits, and a
+    /// submission ends the pass. The draw would be recorded outside a pass, or held into the
+    /// next one.
+    const Framebuffer* draw_framebuffer{};
+    Common::Rectangle<u32> draw_area{};
+    void KeepPassOpen();
     /// Before a render pass ends: what was held of it is recorded
     void PassEnds();
     /// The draw just put together: held back if a run is under way or begins with it, recorded

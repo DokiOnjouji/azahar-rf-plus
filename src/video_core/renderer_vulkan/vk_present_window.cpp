@@ -397,6 +397,11 @@ Frame* PresentWindow::GetRenderFrame() {
             }
             // (All of them under way: the render thread is that far behind. Waited for.)
             free_cv.wait(lock, [this] { return !late_in_use[next_late_frame] || closing; });
+            if (late_in_use[next_late_frame]) {
+                // (The window is going away, and this place is still the render thread's: no
+                // frame is drawn any more)
+                return nullptr;
+            }
             const u32 slot = next_late_frame;
             next_late_frame = (next_late_frame + 1) % LATE_FRAMES;
             late_in_use[slot] = true;
