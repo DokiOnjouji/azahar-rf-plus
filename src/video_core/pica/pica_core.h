@@ -490,6 +490,11 @@ private:
     /// to a byte. Only looks at draws of two triangles at the most, whose vertices are shaded
     /// here to find out.
     std::optional<std::array<u8, 4>> VertexColourOfDraw(bool is_indexed);
+    /// The depth every vertex of the draw about to be carried out ends up with through the
+    /// depth map (z/w times the scale plus the offset, no w-buffer), where that is the same for
+    /// all of them and exactly 0 or 1. Only looks at draws of two triangles at the most, whose
+    /// vertices are shaded here to find out.
+    std::optional<float> VertexDepthOfDraw(bool is_indexed);
     /// See VideoCore::DrawFacts::OutputHash
     bool SmallDrawOutputHash(bool is_indexed, u64& hash);
 

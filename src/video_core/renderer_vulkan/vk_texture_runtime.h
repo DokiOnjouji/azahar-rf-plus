@@ -226,8 +226,22 @@ public:
     /// given up when the destination is overwritten whole or taken out of use first. A copy
     /// or blit that reads a destination that waits reads the source of the waiting blit.
     bool HasPendingBlits() const noexcept {
-        return !pending_blits.empty();
+        return !pending_blits.empty() || !pending_copies.empty();
     }
+    /// A copy into a part of a depth and stencil surface that waits the same way. What a
+    /// command list left in the depth of its target is put back when the list comes again
+    /// unchanged (RasterizerVulkan::RestoreListResult), and where two screens are drawn into
+    /// one target the next list begins by clearing that depth: nothing has read what was put
+    /// back (Monster Hunter 4 Ultimate, at seven times the resolution 32 MB moved a frame for
+    /// that). The copy is carried out when the destination's image is used or written in
+    /// part, or the source's is about to change, and given up when the part is cleared over
+    /// (ClearTexture, NoteAreaOverwritten), the destination overwritten whole or taken out of
+    /// use. A draw uses its depth target without asking the surface for its image: it says so
+    /// with CarryOutBlitsInto (RasterizerVulkan::Draw). Anything else is copied at once.
+    void CopyWhenUsed(Surface& source, Surface& dest, const VideoCore::TextureCopy& copy);
+    /// Every pixel of this rectangle of the surface (in pixels of its image) is about to be
+    /// overwritten, in pieces: a copy that waits to be put within it is given up
+    void NoteAreaOverwritten(Surface& surface, const Common::Rectangle<u32>& rect);
     /// The image of the surface with this number is about to be used: what waits to be put
     /// there is put there
     void CarryOutBlitsInto(u64 serial);
@@ -297,6 +311,24 @@ private:
         VideoCore::TextureBlit blit;
     };
     std::vector<PendingBlit> pending_blits;
+    /// The copies that wait, see CopyWhenUsed: held like the blits, by the surfaces' numbers
+    /// and the images they were in
+    struct PendingCopy {
+        u64 dst_serial;
+        u64 src_serial;
+        vk::Image src_image;
+        vk::Image dst_image;
+        vk::ImageAspectFlags aspect;
+        vk::PipelineStageFlags stages;
+        vk::AccessFlags src_access;
+        vk::AccessFlags dst_access;
+        VideoCore::TextureCopy copy;
+    };
+    std::vector<PendingCopy> pending_copies;
+    void RecordPendingCopy(const PendingCopy& pending);
+    /// Gives up the copies that wait to be put into the surface with this number within the
+    /// rectangle
+    void DropCopiesWithin(u64 serial, const Common::Rectangle<u32>& rect);
     /// Surfaces a blit read from late, and the tick it was recorded in
     std::vector<std::pair<u64, u64>> late_uses;
     u64 last_surface_serial{};

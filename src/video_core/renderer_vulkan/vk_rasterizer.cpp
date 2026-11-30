@@ -259,10 +259,12 @@ constexpr u32 DRAW_SITE_BITS = 12;
 /// scale; the shader rounds to 8 bits at every stage as this does. Nothing after them: no fog,
 /// alpha test, blending other than a plain copy, logic operation other than copy, partial write
 /// mask, depth or stencil test, depth write, or scissor that excludes its inside. `why` gets
-/// the first reason a draw is not taken (see Common::Hitches::NoteFullAreaDraw).
+/// the first reason a draw is not taken (see Common::Hitches::NoteFullAreaDraw). With
+/// `depth_stencil_cleared` (DrawAsDepthClear) the draw's depth and stencil are cleared with it:
+/// a depth write and a stencil test that every fragment passes are then no reason.
 [[nodiscard]] std::optional<std::array<u8, 4>> ConstantDrawColour(
     const Pica::RegsInternal& regs, const std::optional<std::array<u8, 4>>& vertex_colour,
-    u32* why = nullptr) {
+    u32* why = nullptr, bool depth_stencil_cleared = false) {
     using Colour = std::array<u8, 4>;
     using Rgb = std::array<u8, 3>;
     using Stage = Pica::TexturingRegs::TevStageConfig;
@@ -281,14 +283,16 @@ constexpr u32 DRAW_SITE_BITS = 12;
         merger.alpha_test.func != Pica::FramebufferRegs::CompareFunc::Always) {
         return no(2);
     }
-    if (merger.stencil_test.enable) {
+    if (merger.stencil_test.enable &&
+        !(depth_stencil_cleared &&
+          merger.stencil_test.func == Pica::FramebufferRegs::CompareFunc::Always)) {
         return no(3);
     }
     if (merger.depth_test_enable &&
         merger.depth_test_func != Pica::FramebufferRegs::CompareFunc::Always) {
         return no(4);
     }
-    if (merger.depth_write_enable) {
+    if (merger.depth_write_enable && !depth_stencil_cleared) {
         return no(5);
     }
     if (!merger.red_enable || !merger.green_enable || !merger.blue_enable ||
@@ -1547,6 +1551,10 @@ void RasterizerVulkan::RetireListImage(std::unique_ptr<Surface>& image) {
                       [free_tick](const auto& entry) { return free_tick > entry.second; });
     }
     if (image) {
+        if (runtime.HasPendingBlits()) {
+            // (what waits to be read from it, TextureRuntime::CopyWhenUsed, is read first)
+            runtime.CarryOutBlitsFrom(image->SerialIfAny());
+        }
         retired_list_images.emplace_back(std::move(image), runtime.GetResourceTick());
     }
 }
@@ -1763,9 +1771,26 @@ bool RasterizerVulkan::RestoreListResult(u32 slot, const Common::Rectangle<s32>&
         };
         return runtime.CopyTextures(image, res_cache.GetSurface(id), copy);
     };
-    if (!put_back(framebuffer->color_id, framebuffer->color_level, *kept.color) ||
-        (depth && !put_back(framebuffer->depth_id, framebuffer->depth_level, *kept.depth))) {
+    if (!put_back(framebuffer->color_id, framebuffer->color_level, *kept.color)) {
         return false;
+    }
+    if (depth) {
+        // The depth and stencil wait until something reads them: where the next list begins
+        // by clearing them, nothing does (TextureRuntime::CopyWhenUsed)
+        if (framebuffer->depth_level == 0) {
+            runtime.CopyWhenUsed(*kept.depth, res_cache.GetSurface(framebuffer->depth_id),
+                                 VideoCore::TextureCopy{
+                                     .src_level = 0,
+                                     .dst_level = 0,
+                                     .src_layer = 0,
+                                     .dst_layer = 0,
+                                     .src_offset = {0, 0},
+                                     .dst_offset = {rect.left, rect.bottom},
+                                     .extent = {rect.GetWidth(), rect.GetHeight()},
+                                 });
+        } else if (!put_back(framebuffer->depth_id, framebuffer->depth_level, *kept.depth)) {
+            return false;
+        }
     }
     // The area counts as drawn to, as it would after the draws
     fb_helper.SetDrawRect(rect);
@@ -1853,6 +1878,65 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
         return true;
     }
 
+    // A draw that begins a render pass by filling all it covers with one depth and stencil, and
+    // one colour or none: the quad a game clears its scene's target with before the scene
+    // (Monster Hunter 4 Ultimate). Done as the clears the pass begins with (DrawAsDepthClear):
+    // a GPU that renders in tiles then has the depth from the start, to cull hidden geometry
+    // with, and does not draw the quad.
+    if (next_draw_overwrites_depth && draw_vertex_depth && write_depth_fb && needs_depth_fb &&
+        !shadow_rendering && framebuffer->Samples() == 1 && framebuffer->color_level == 0 &&
+        framebuffer->depth_level == 0 && framebuffer->depth_id &&
+        framebuffer->Format(SurfaceType::Depth) != VideoCore::PixelFormat::Invalid &&
+        renderpass_cache.OpenFramebuffer() !=
+            reinterpret_cast<uintptr_t>(static_cast<VkFramebuffer>(framebuffer->Handle())) &&
+        (Common::TraceMarkers::Experiments5() & Common::TraceMarkers::LegacyDepthQuadClears) == 0) {
+        using CompareFunc = Pica::FramebufferRegs::CompareFunc;
+        const auto& merger = regs.framebuffer.output_merger;
+        const auto& stencil = merger.stencil_test;
+        // Every fragment of the draw is written: no test or scissor leaves any out
+        const bool writes_all =
+            merger.fragment_operation_mode ==
+                Pica::FramebufferRegs::FragmentOperationMode::Default &&
+            (!merger.alpha_test.enable || merger.alpha_test.func == CompareFunc::Always) &&
+            (!merger.depth_test_enable || merger.depth_test_func == CompareFunc::Always) &&
+            regs.rasterizer.scissor_test.mode != Pica::RasterizerRegs::ScissorMode::Exclude;
+        // The stencil it leaves: the reference, where every fragment replaces all of its bits
+        std::optional<u8> stencil_value;
+        if (!has_stencil) {
+            stencil_value = u8{0};
+        } else if (stencil.enable && stencil.func == CompareFunc::Always &&
+                   stencil.action_depth_pass == Pica::FramebufferRegs::StencilAction::Replace &&
+                   stencil.write_mask == 0xFF) {
+            stencil_value = static_cast<u8>(stencil.reference_value.Value());
+        }
+        // The colour it leaves: one colour, or none written
+        std::optional<std::array<u8, 4>> colour;
+        bool colour_known = !needs_color_fb;
+        if (needs_color_fb && next_draw_overwrites_color &&
+            framebuffer->Format(SurfaceType::Color) != VideoCore::PixelFormat::Invalid) {
+            colour = ConstantDrawColour(regs, draw_vertex_colour, nullptr, true);
+            colour_known = colour.has_value();
+        }
+        if (writes_all && stencil_value && colour_known) {
+            Common::Rectangle<s32> area{static_cast<s32>(draw_rect.left),
+                                        static_cast<s32>(draw_rect.top),
+                                        static_cast<s32>(draw_rect.right),
+                                        static_cast<s32>(draw_rect.bottom)};
+            if (regs.rasterizer.scissor_test.mode == Pica::RasterizerRegs::ScissorMode::Include) {
+                const auto scissor = fb_helper.Scissor();
+                area.left = std::max(area.left, scissor.left);
+                area.bottom = std::max(area.bottom, scissor.bottom);
+                area.right = std::min(area.right, scissor.right);
+                area.top = std::min(area.top, scissor.top);
+            }
+            if (area.right > area.left && area.top > area.bottom &&
+                DrawAsDepthClear(framebuffer, area, *draw_vertex_depth, *stencil_value, colour)) {
+                renderpass_cache.SetClearDeferral(false);
+                return true;
+            }
+        }
+    }
+
     // A draw that fills all it covers with one colour that the registers tell is a clear: a
     // quad most games clear a target with. The clear writes the same bytes without the draw's
     // shader, pipeline and textures (ConstantDrawColour says when that holds).
@@ -1881,6 +1965,13 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
                 return true;
             }
         }
+    }
+
+    // A draw tests and writes its depth target without asking the surface for its image: what
+    // waits to be put there (a list's depth put back, TextureRuntime::CopyWhenUsed) goes there
+    // first
+    if (framebuffer->depth_id && runtime.HasPendingBlits()) [[unlikely]] {
+        runtime.CarryOutBlitsInto(res_cache.GetSurface(framebuffer->depth_id).SerialIfAny());
     }
 
     pipeline_info.state.attachments.color = framebuffer->Format(SurfaceType::Color);
@@ -2173,6 +2264,105 @@ void RasterizerVulkan::DrawAsClear(const Framebuffer* framebuffer,
                      rect.rect.extent.width, rect.rect.extent.height, colour[0], colour[1],
                      colour[2], colour[3]);
     Common::Hitches::NoteDrawAsClear(u64{rect.rect.extent.width} * rect.rect.extent.height);
+}
+
+bool RasterizerVulkan::DrawAsDepthClear(const Framebuffer* framebuffer,
+                                        const Common::Rectangle<s32>& area, float depth,
+                                        u8 stencil,
+                                        const std::optional<std::array<u8, 4>>& colour) {
+    if (colour && !framebuffer->color_id) {
+        return false;
+    }
+    // (Draws of the pass that are held back come before it)
+    FlushHeldDraws();
+    if (render_area_granularity.width == 0) {
+        render_area_granularity =
+            instance.GetDevice().getRenderAreaGranularity(framebuffer->RenderPass());
+        render_area_granularity.width = std::max(render_area_granularity.width, 1u);
+        render_area_granularity.height = std::max(render_area_granularity.height, 1u);
+    }
+    // The pass's own area: `area` in whole granules, where a tiled GPU stores what it rendered
+    // the fast way. An edge on the framebuffer's needs none (what is past it is padding).
+    const s32 unit_x = static_cast<s32>(render_area_granularity.width);
+    const s32 unit_y = static_cast<s32>(render_area_granularity.height);
+    const vk::Extent2D extent = framebuffer->Extent();
+    const auto down = [](s32 v, s32 unit) { return v / unit * unit; };
+    const auto up = [](s32 v, s32 unit) { return (v + unit - 1) / unit * unit; };
+    Common::Rectangle<s32> core{
+        up(area.left, unit_x),
+        area.top == static_cast<s32>(extent.height) ? area.top : down(area.top, unit_y),
+        area.right == static_cast<s32>(extent.width) ? area.right : down(area.right, unit_x),
+        up(area.bottom, unit_y)};
+    if (core.right <= core.left || core.top <= core.bottom) {
+        core = area;
+    }
+    // What `area` has beyond it, in up to four strips
+    std::array<Common::Rectangle<s32>, 4> strips{};
+    u32 num_strips = 0;
+    if (core.left > area.left) {
+        strips[num_strips++] = {area.left, area.top, core.left, area.bottom};
+    }
+    if (area.right > core.right) {
+        strips[num_strips++] = {core.right, area.top, area.right, area.bottom};
+    }
+    if (core.bottom > area.bottom) {
+        strips[num_strips++] = {core.left, core.bottom, core.right, area.bottom};
+    }
+    if (area.top > core.top) {
+        strips[num_strips++] = {core.left, area.top, core.right, core.top};
+    }
+
+    Surface& depth_surface = res_cache.GetSurface(framebuffer->depth_id);
+    Surface* const colour_surface = colour ? &res_cache.GetSurface(framebuffer->color_id) : nullptr;
+    // All of `area` is cleared below, in pieces: a copy that waits to be put within it (a
+    // list's depth put back, TextureRuntime::CopyWhenUsed) is given up before the first piece
+    // would carry it out
+    runtime.NoteAreaOverwritten(depth_surface, Common::Rectangle<u32>{
+                                                   static_cast<u32>(area.left),
+                                                   static_cast<u32>(area.top),
+                                                   static_cast<u32>(area.right),
+                                                   static_cast<u32>(area.bottom)});
+    const auto clear = [&](const Common::Rectangle<s32>& rect) {
+        const Common::Rectangle<u32> texture_rect{
+            static_cast<u32>(rect.left), static_cast<u32>(rect.top), static_cast<u32>(rect.right),
+            static_cast<u32>(rect.bottom)};
+        VideoCore::TextureClear depth_clear{.texture_level = 0, .texture_rect = texture_rect};
+        depth_clear.value.depth = depth;
+        depth_clear.value.stencil = stencil;
+        runtime.ClearTexture(depth_surface, depth_clear);
+        if (colour_surface) {
+            VideoCore::TextureClear colour_clear{.texture_level = 0, .texture_rect = texture_rect};
+            colour_clear.value.color =
+                Common::Vec4f{(*colour)[0] / 255.f, (*colour)[1] / 255.f, (*colour)[2] / 255.f,
+                              (*colour)[3] / 255.f};
+            runtime.ClearTexture(*colour_surface, colour_clear);
+        }
+    };
+    // The strips at once, on their own; then the pass's area, held back for the pass to begin
+    // with (RenderManager::BeginRendering). Where it cannot, the clears are carried out before
+    // it and it loads what they left: the draws after see the same either way.
+    if (num_strips > 0) {
+        renderpass_cache.SetClearDeferral(false);
+        for (u32 i = 0; i < num_strips; i++) {
+            clear(strips[i]);
+        }
+        renderpass_cache.SetClearDeferral(true);
+    }
+    clear(core);
+    const Common::Rectangle<u32> pass_rect{static_cast<u32>(core.left), static_cast<u32>(core.top),
+                                           static_cast<u32>(core.right),
+                                           static_cast<u32>(core.bottom)};
+    renderpass_cache.BeginRendering(framebuffer, pass_rect, false, false);
+    CITRA_FRAME_DUMP("  vk draw done as the clears its pass begins with: depth {} stencil {:02X} "
+                     "colour {} over {}x{} at {},{}, {} strips beyond it cleared first",
+                     depth, stencil,
+                     colour ? fmt::format("{:02X}{:02X}{:02X}{:02X}", (*colour)[0], (*colour)[1],
+                                          (*colour)[2], (*colour)[3])
+                            : std::string{"kept"},
+                     core.right - core.left, core.top - core.bottom, core.left, core.bottom,
+                     num_strips);
+    Common::Hitches::NoteDrawAsClear(u64(area.right - area.left) * u64(area.top - area.bottom));
+    return true;
 }
 
 void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,

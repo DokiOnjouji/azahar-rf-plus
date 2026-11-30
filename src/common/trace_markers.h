@@ -510,6 +510,14 @@ enum Experiment5 : std::uint32_t {
     /// block of its store, not wherever the recompiler next looks: blocks are not linked. With
     /// the legacy translator (experiment4 128). Read when a game's recompiler is made.
     PreciseMemoryHalts = 1024,
+    /// A draw that only clears depth and stencil (and colour) in all of its area, the quad a
+    /// game begins a scene with, is drawn, as it was, not done as the clears its render pass
+    /// begins with: see Vulkan::RasterizerVulkan::DrawAsDepthClear.
+    LegacyDepthQuadClears = 2048,
+    /// Vulkan: the depth and stencil a command list left, put back when the list comes again
+    /// unchanged, are copied into the target at once, as they were, not when something is about
+    /// to read them: see Vulkan::TextureRuntime::CopyWhenUsed.
+    EagerDepthPutBack = 4096,
 };
 
 /// A hold-up of the emulation asked for through `debug.azahar.stall`, as

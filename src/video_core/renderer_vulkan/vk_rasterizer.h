@@ -70,6 +70,9 @@ public:
     void NoteDrawVertexColour(const std::optional<std::array<u8, 4>>& colour) override {
         draw_vertex_colour = colour;
     }
+    void NoteDrawVertexDepth(const std::optional<float>& depth) override {
+        draw_vertex_depth = depth;
+    }
     bool KeepsListResults() const override;
     bool CaptureListResult(u32 slot, const Common::Rectangle<s32>& area, bool depth) override;
     bool RestoreListResult(u32 slot, const Common::Rectangle<s32>& area, bool depth) override;
@@ -122,6 +125,15 @@ private:
     /// for `draw_rect` goes on or begins as for the draw, and clears that area
     void DrawAsClear(const Framebuffer* framebuffer, const Common::Rectangle<u32>& draw_rect,
                      const Common::Rectangle<s32>& area, const std::array<u8, 4>& colour);
+
+    /// In place of a draw that begins a render pass by filling `area` with one depth and
+    /// stencil, and one colour or none: the pass begins with those clears (load operation
+    /// CLEAR), so that a GPU that renders in tiles has the depth from the start and the quad is
+    /// not drawn. The pass's area is kept to whole units of the device's render area
+    /// granularity, as a tiled GPU stores fast only those; what `area` has beyond them is cleared
+    /// on its own first. False where the draw has to be drawn after all.
+    bool DrawAsDepthClear(const Framebuffer* framebuffer, const Common::Rectangle<s32>& area,
+                          float depth, u8 stencil, const std::optional<std::array<u8, 4>>& colour);
 
     /// Internal implementation for AccelerateDrawBatch
     bool AccelerateDrawBatchInternal(bool is_indexed);
@@ -401,6 +413,11 @@ private:
     bool next_draw_overwrites_color{};
     /// See NoteDrawVertexColour
     std::optional<std::array<u8, 4>> draw_vertex_colour;
+    /// See NoteDrawVertexDepth
+    std::optional<float> draw_vertex_depth;
+    /// The render area granularity of the device's render passes (DrawAsDepthClear), asked for
+    /// once
+    vk::Extent2D render_area_granularity{};
 
     /// What the draws of a command list left in an area of its target, kept to be put back
     /// when the list comes again unchanged (CaptureListResult): images of the area's size, not

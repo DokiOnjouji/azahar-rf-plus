@@ -596,9 +596,13 @@ bool TextureRuntime::ClearTexture(Surface& surface, const VideoCore::TextureClea
         LOG_ERROR(Render_Vulkan, "A clear of an image of ETC1 blocks was left out");
         return false;
     }
-    if (HasPendingBlits() && clear.texture_level == 0 && clear.texture_layer == 0 &&
-        clear.texture_rect == surface.GetScaledRect()) {
-        DropBlitInto(surface.SerialIfAny());
+    if (HasPendingBlits() && clear.texture_level == 0 && clear.texture_layer == 0) {
+        if (clear.texture_rect == surface.GetScaledRect()) {
+            DropBlitInto(surface.SerialIfAny());
+        } else {
+            // (a copy that waits to be put where the clear goes will not be seen either)
+            DropCopiesWithin(surface.SerialIfAny(), clear.texture_rect);
+        }
     }
     if (clear.texture_level == 0 && clear.texture_layer == 0) {
         surface.NoteWritten(clear.texture_rect);
@@ -796,6 +800,14 @@ std::function<void()> TextureRuntime::ClearWithRenderpass(Surface& surface,
     };
 }
 
+namespace {
+
+/// Records copies between two images that are in the general layout
+void RecordCopies(Scheduler& scheduler, const RecordParams& params,
+                  boost::container::small_vector<vk::ImageCopy, 2> copies);
+
+} // Anonymous namespace
+
 bool TextureRuntime::CopyTextures(Surface& source, Surface& dest,
                                   std::span<const VideoCore::TextureCopy> copies) {
     // Images of ETC1 blocks have their rows from the top (SurfaceBase::keeps_etc_blocks)
@@ -893,7 +905,15 @@ bool TextureRuntime::CopyTextures(Surface& source, Surface& dest,
         };
     });
 
-    scheduler.Record([params, copies = std::move(vk_copies)](vk::CommandBuffer cmdbuf) {
+    RecordCopies(scheduler, params, std::move(vk_copies));
+    return true;
+}
+
+namespace {
+
+void RecordCopies(Scheduler& scheduler, const RecordParams& params,
+                  boost::container::small_vector<vk::ImageCopy, 2> copies) {
+    scheduler.Record([params, copies = std::move(copies)](vk::CommandBuffer cmdbuf) {
         const bool self_copy = params.src_image == params.dst_image;
         const vk::ImageLayout new_src_layout =
             self_copy ? vk::ImageLayout::eGeneral : vk::ImageLayout::eTransferSrcOptimal;
@@ -954,9 +974,9 @@ bool TextureRuntime::CopyTextures(Surface& source, Surface& dest,
         cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, params.pipeline_flags,
                                vk::DependencyFlagBits::eByRegion, {}, {}, post_barriers);
     });
-
-    return true;
 }
+
+} // Anonymous namespace
 
 bool TextureRuntime::CanRelayoutTextures(const Surface& source,
                                          const Surface& dest) const noexcept {
@@ -1150,7 +1170,112 @@ void TextureRuntime::NoteLateUse(u64 serial) {
     late_uses.emplace_back(serial, tick);
 }
 
+void TextureRuntime::RecordPendingCopy(const PendingCopy& pending) {
+    const RecordParams params = {
+        .aspect = pending.aspect,
+        .pipeline_flags = pending.stages,
+        .src_access = pending.src_access,
+        .dst_access = pending.dst_access,
+        .src_image = pending.src_image,
+        .dst_image = pending.dst_image,
+    };
+    const VideoCore::TextureCopy& copy = pending.copy;
+    const vk::ImageSubresourceLayers layers = {
+        .aspectMask = pending.aspect,
+        .mipLevel = 0,
+        .baseArrayLayer = 0,
+        .layerCount = 1,
+    };
+    boost::container::small_vector<vk::ImageCopy, 2> copies;
+    copies.push_back(vk::ImageCopy{
+        .srcSubresource = layers,
+        .srcOffset = {static_cast<s32>(copy.src_offset.x), static_cast<s32>(copy.src_offset.y), 0},
+        .dstSubresource = layers,
+        .dstOffset = {static_cast<s32>(copy.dst_offset.x), static_cast<s32>(copy.dst_offset.y), 0},
+        .extent = {copy.extent.width, copy.extent.height, 1},
+    });
+    RecordCopies(scheduler, params, std::move(copies));
+    Common::Hitches::NotePixelsMoved(Common::Hitches::PixelMove::Copy,
+                                     u64{copy.extent.width} * copy.extent.height);
+}
+
+void TextureRuntime::CopyWhenUsed(Surface& source, Surface& dest,
+                                  const VideoCore::TextureCopy& copy) {
+    const bool waits =
+        &source != &dest && !source.keeps_etc_blocks && !dest.keeps_etc_blocks &&
+        source.sample_count == 1 && dest.sample_count == 1 && copy.src_level == 0 &&
+        copy.dst_level == 0 && copy.src_layer == 0 && copy.dst_layer == 0 &&
+        source.Aspect() == dest.Aspect() &&
+        !(dest.Aspect() & vk::ImageAspectFlagBits::eColor) &&
+        (Common::TraceMarkers::Experiments5() & Common::TraceMarkers::EagerDepthPutBack) == 0;
+    if (!waits) {
+        CopyTextures(source, dest, copy);
+        return;
+    }
+    const u64 serial = dest.Serial();
+    // What waited to be put where this one goes will not be seen; anything else that waits to
+    // be put into the surface or read from it goes first (NoteAllWritten), as for a copy made
+    // at once, which is also what marks the surface's second image as out of date
+    DropCopiesWithin(serial, Common::Rectangle<u32>{copy.dst_offset.x,
+                                                    copy.dst_offset.y + copy.extent.height,
+                                                    copy.dst_offset.x + copy.extent.width,
+                                                    copy.dst_offset.y});
+    dest.NoteAllWritten();
+    CITRA_FRAME_DUMP("  vk copy of {}x{} waits until what it makes is used", copy.extent.width,
+                     copy.extent.height);
+    pending_copies.push_back(PendingCopy{
+        .dst_serial = serial,
+        .src_serial = source.Serial(),
+        .src_image = source.Image(),
+        .dst_image = dest.RawImage(),
+        .aspect = source.Aspect(),
+        .stages = source.PipelineStageFlags() | dest.PipelineStageFlags(),
+        .src_access = source.AccessFlags(),
+        .dst_access = dest.AccessFlags(),
+        .copy = copy,
+    });
+}
+
+void TextureRuntime::DropCopiesWithin(u64 serial, const Common::Rectangle<u32>& rect) {
+    if (serial == 0 || pending_copies.empty()) {
+        return;
+    }
+    const u32 x0 = std::min(rect.left, rect.right);
+    const u32 x1 = std::max(rect.left, rect.right);
+    const u32 y0 = std::min(rect.bottom, rect.top);
+    const u32 y1 = std::max(rect.bottom, rect.top);
+    std::erase_if(pending_copies, [&](const PendingCopy& pending) {
+        const VideoCore::TextureCopy& copy = pending.copy;
+        if (pending.dst_serial != serial || copy.dst_offset.x < x0 || copy.dst_offset.y < y0 ||
+            copy.dst_offset.x + copy.extent.width > x1 ||
+            copy.dst_offset.y + copy.extent.height > y1) {
+            return false;
+        }
+        CITRA_FRAME_DUMP("  vk the copy that waited is given up: nothing read what it would "
+                         "have made");
+        Common::Hitches::NotePixelsMoved(Common::Hitches::PixelMove::Spared,
+                                         u64{copy.extent.width} * copy.extent.height);
+        return true;
+    });
+}
+
+void TextureRuntime::NoteAreaOverwritten(Surface& surface, const Common::Rectangle<u32>& rect) {
+    DropCopiesWithin(surface.SerialIfAny(), rect);
+}
+
 void TextureRuntime::CarryOutBlitsInto(u64 serial) {
+    for (std::size_t i = 0; i < pending_copies.size();) {
+        if (pending_copies[i].dst_serial != serial) {
+            i++;
+            continue;
+        }
+        // (taken off the list first, as below)
+        const PendingCopy pending = pending_copies[i];
+        pending_copies.erase(pending_copies.begin() + i);
+        CITRA_FRAME_DUMP("  vk the copy that waited is carried out: its destination is used");
+        renderpass_cache.EndRendering();
+        RecordPendingCopy(pending);
+    }
     for (std::size_t i = 0; i < pending_blits.size(); i++) {
         if (pending_blits[i].dst_serial != serial) {
             continue;
@@ -1166,6 +1291,17 @@ void TextureRuntime::CarryOutBlitsInto(u64 serial) {
 }
 
 void TextureRuntime::CarryOutBlitsFrom(u64 serial) {
+    for (std::size_t i = 0; i < pending_copies.size();) {
+        if (pending_copies[i].src_serial != serial) {
+            i++;
+            continue;
+        }
+        const PendingCopy pending = pending_copies[i];
+        pending_copies.erase(pending_copies.begin() + i);
+        CITRA_FRAME_DUMP("  vk the copy that waited is carried out: its source changes");
+        renderpass_cache.EndRendering();
+        RecordPendingCopy(pending);
+    }
     for (std::size_t i = 0; i < pending_blits.size();) {
         if (pending_blits[i].src_serial != serial) {
             i++;
@@ -1183,6 +1319,17 @@ void TextureRuntime::DropBlitInto(u64 serial) {
     if (serial == 0) {
         return;
     }
+    std::erase_if(pending_copies, [serial](const PendingCopy& pending) {
+        if (pending.dst_serial != serial) {
+            return false;
+        }
+        CITRA_FRAME_DUMP("  vk the copy that waited is given up: nothing read what it would "
+                         "have made");
+        Common::Hitches::NotePixelsMoved(Common::Hitches::PixelMove::Spared,
+                                         u64{pending.copy.extent.width} *
+                                             pending.copy.extent.height);
+        return true;
+    });
     for (std::size_t i = 0; i < pending_blits.size(); i++) {
         if (pending_blits[i].dst_serial == serial) {
             CITRA_FRAME_DUMP("  vk the blit that waited is given up: nothing read what it "
@@ -1208,9 +1355,13 @@ bool TextureRuntime::MayTakeOverNow(const Surface& surface) const {
     }
     const u64 serial = surface.SerialIfAny();
     return serial == 0 ||
-           std::ranges::none_of(pending_blits, [serial](const PendingBlit& pending) {
-               return pending.src_serial == serial;
-           });
+           (std::ranges::none_of(pending_blits,
+                                 [serial](const PendingBlit& pending) {
+                                     return pending.src_serial == serial;
+                                 }) &&
+            std::ranges::none_of(pending_copies, [serial](const PendingCopy& pending) {
+                return pending.src_serial == serial;
+            }));
 }
 
 bool TextureRuntime::StillNeeded(Surface& surface) {
@@ -1219,6 +1370,11 @@ bool TextureRuntime::StillNeeded(Surface& surface) {
         return false;
     }
     for (const PendingBlit& pending : pending_blits) {
+        if (pending.src_serial == serial) {
+            return true;
+        }
+    }
+    for (const PendingCopy& pending : pending_copies) {
         if (pending.src_serial == serial) {
             return true;
         }

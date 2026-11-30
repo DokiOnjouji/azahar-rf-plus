@@ -94,6 +94,12 @@ public:
     virtual void NoteDrawVertexColour(
         [[maybe_unused]] const std::optional<std::array<u8, 4>>& colour) {}
 
+    /// The depth every vertex of the draw that comes next ends up with through the depth map,
+    /// where it is the same for all of them and exactly 0 or 1 (which a clear writes as the draw
+    /// would in every depth format), else none. Told only with a draw that overwrites depth in
+    /// all of its area. Said again, with none, after it.
+    virtual void NoteDrawVertexDepth([[maybe_unused]] const std::optional<float>& depth) {}
+
     /// Whether the two below do anything: a command list sent again unchanged then need not
     /// be drawn again (Pica::PicaCore::ProcessCmdList)
     virtual bool KeepsListResults() const {

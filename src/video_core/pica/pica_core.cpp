@@ -3330,6 +3330,14 @@ void PicaCore::DrawArrays(bool is_indexed) {
     if (vertex_colour_told) {
         rasterizer->NoteDrawVertexColour(VertexColourOfDraw(is_indexed));
     }
+    // A draw over all of its area that leaves one depth there can be a clear of depth (the quad
+    // a game begins a scene with): the renderer is told the depth where every vertex has it
+    const bool vertex_depth_told =
+        accelerate_draw && overwrites && may_overwrite_depth &&
+        (Common::TraceMarkers::Experiments5() & Common::TraceMarkers::LegacyDepthQuadClears) == 0;
+    if (vertex_depth_told) {
+        rasterizer->NoteDrawVertexDepth(VertexDepthOfDraw(is_indexed));
+    }
 
     // Attempt to use hardware vertex shaders if possible.
     if (accelerate_draw && rasterizer->AccelerateDrawBatch(is_indexed)) {
@@ -3337,11 +3345,17 @@ void PicaCore::DrawArrays(bool is_indexed) {
         if (vertex_colour_told) {
             rasterizer->NoteDrawVertexColour(std::nullopt);
         }
+        if (vertex_depth_told) {
+            rasterizer->NoteDrawVertexDepth(std::nullopt);
+        }
         CITRA_TRACE_COUNT(HwDraws);
         return;
     }
     if (vertex_colour_told) {
         rasterizer->NoteDrawVertexColour(std::nullopt);
+    }
+    if (vertex_depth_told) {
+        rasterizer->NoteDrawVertexDepth(std::nullopt);
     }
 
     CITRA_FRAME_DUMP("  draw: vertex shading on the CPU");
@@ -5457,6 +5471,58 @@ std::optional<std::array<u8, 4>> PicaCore::VertexColourOfDraw(bool is_indexed) {
         }
     }
     return colour;
+}
+
+std::optional<float> PicaCore::VertexDepthOfDraw(bool is_indexed) {
+    const auto& pipeline = regs.internal.pipeline;
+    const auto& rasterizer = regs.internal.rasterizer;
+    const u32 count = pipeline.num_vertices;
+    if (pipeline.use_gs != PipelineRegs::UseGS::No || !primitive_assembler.IsEmpty() || count < 3 ||
+        count > 6 || rasterizer.depthmap_enable == RasterizerRegs::DepthBuffering::WBuffering) {
+        return std::nullopt;
+    }
+    const PAddr base_address = pipeline.vertex_attributes.GetPhysicalBaseAddress();
+    const auto& index_info = pipeline.index_array;
+    const u8* index_address_8 = memory.GpuRead(
+        base_address + index_info.offset, pipeline.num_vertices * (index_info.format != 0 ? 2 : 1));
+    if (is_indexed && index_address_8 == nullptr) {
+        return std::nullopt;
+    }
+    const u16* index_address_16 = reinterpret_cast<const u16*>(index_address_8);
+    const bool index_u16 = index_info.format != 0;
+
+    const VertexLoader loader(memory, pipeline);
+    ShaderUnit shader_unit;
+    ShaderEngine& engine = EngineForFewVertices();
+    // As the fragment shader and the viewport's depth range work it out (see
+    // Pica::Shader::FSConfig): z/w times the scale plus the offset
+    const f32 scale = f24::FromRaw(rasterizer.viewport_depth_range).ToFloat32();
+    const f32 offset = f24::FromRaw(rasterizer.viewport_depth_near_plane).ToFloat32();
+    std::optional<f32> depth;
+    for (u32 index = 0; index < count; ++index) {
+        const u32 vertex = is_indexed
+                               ? (index_u16 ? index_address_16[index] : index_address_8[index])
+                               : (index + pipeline.vertex_offset);
+        AttributeBuffer input;
+        loader.LoadVertex(base_address, index, vertex, input, input_default_attributes);
+        shader_unit.LoadInput(regs.internal.vs, input);
+        engine.Run(vs_setup, shader_unit);
+        AttributeBuffer output;
+        shader_unit.WriteOutput(regs.internal.vs, output);
+        const OutputVertex shaded{rasterizer, output};
+        const f32 w = shaded.pos.w.ToFloat32();
+        if (!(w > 0.f)) {
+            return std::nullopt;
+        }
+        // Only the two depths every format and every way of working it out hold exactly: a
+        // clear then writes the very bits the draw would
+        const f32 vertex_depth = shaded.pos.z.ToFloat32() / w * scale + offset;
+        if ((vertex_depth != 0.f && vertex_depth != 1.f) || (depth && *depth != vertex_depth)) {
+            return std::nullopt;
+        }
+        depth = vertex_depth;
+    }
+    return depth;
 }
 
 bool PicaCore::TextureRowsOfDraw(bool is_indexed, VideoCore::DrawTextureRows& rows) {
