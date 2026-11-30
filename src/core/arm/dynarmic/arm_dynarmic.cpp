@@ -14,6 +14,7 @@
 #include <dynarmic/interface/optimization_flags.h>
 #include <fmt/format.h>
 #include "common/assert.h"
+#include "common/diagnostics.h"
 #include "common/logging/log.h"
 #include "common/microprofile.h"
 #include "common/trace_markers.h"
@@ -230,6 +231,14 @@ public:
             ahead->NoteOnDemand(location, parent.system.Kernel().GetCurrentProcess().get());
         }
     }
+
+    void TakenAheadCompared(std::uint32_t pc, const char* difference) override {
+        if (*difference == '\0') {
+            LOG_INFO(Core_ARM11, "Translated ahead and taken at {:08X}: the same now", pc);
+        } else {
+            LOG_WARNING(Core_ARM11, "Translated ahead and taken at {:08X}: {}", pc, difference);
+        }
+    }
 #endif
 
     void AddTicks(std::uint64_t ticks) override {
@@ -336,6 +345,45 @@ void ARM_Dynarmic::Run() {
     }
 
     jit->Run();
+#ifdef CITRA_ENABLE_TRACE_MARKERS
+    // A write into the stretch watched for a test (Memory::MemorySystem::SetDebugWatch) stopped
+    // the recompiler: its registers are the program's again, near the store
+    VAddr address;
+    u32 value;
+    if (memory.TakeDebugWatchHit(address, value)) {
+        const auto& regs = jit->Regs();
+        // Return addresses on the stack: words in the code whose instruction before is a call
+        std::string calls;
+        const auto process = system.Kernel().GetCurrentProcess();
+        if (process && process->codeset) {
+            const VAddr code_start = process->codeset->CodeSegment().addr;
+            const VAddr code_end = code_start + process->codeset->CodeSegment().size;
+            for (u32 i = 0, found = 0; i < 160 && found < 14; i++) {
+                const VAddr at = regs[13] + 4 * i;
+                if (!memory.IsValidVirtualAddress(*process, at)) {
+                    break;
+                }
+                const u32 word = memory.Read32(at);
+                if (word < code_start + 4 || word >= code_end || (word & 3) != 0) {
+                    continue;
+                }
+                const u32 before = memory.Read32(word - 4);
+                const bool is_call = (before & 0x0F000000) == 0x0B000000 ||
+                                     (before & 0xFE000000) == 0xFA000000 ||
+                                     (before & 0x0FFFFFF0) == 0x012FFF30;
+                if (is_call) {
+                    calls += fmt::format(" {:08X}", word);
+                    found++;
+                }
+            }
+        }
+        LOG_INFO(Core_ARM11,
+                 "Watched write {:08X} = {:08X}: stopped at pc {:08X} lr {:08X} sp {:08X} r0 {:08X} "
+                 "r1 {:08X} r2 {:08X} r3 {:08X} r4 {:08X} r5 {:08X}; calls on the stack:{}",
+                 address, value, regs[15], regs[14], regs[13], regs[0], regs[1], regs[2], regs[3],
+                 regs[4], regs[5], calls);
+    }
+#endif
 }
 
 void ARM_Dynarmic::Step() {
@@ -595,6 +643,18 @@ std::unique_ptr<Dynarmic::A32::Jit> ARM_Dynarmic::MakeJit() {
     config.fold_read_only_loads = fold_read_only_loads;
     config.share_host_addresses =
         (Common::TraceMarkers::Experiments3() & Common::TraceMarkers::ShareHostAddresses) != 0;
+#ifdef CITRA_ENABLE_TRACE_MARKERS
+    // Profiling builds: a watched write stops the program at the end of the block of its store:
+    // every block goes back to the dispatcher, which looks for a stop (stored code has its blocks
+    // linked). With the legacy translator.
+    if ((Common::TraceMarkers::Experiments5() & Common::TraceMarkers::PreciseMemoryHalts) != 0) {
+        config.optimizations &= ~(Dynarmic::OptimizationFlag::BlockLinking |
+                                  Dynarmic::OptimizationFlag::ReturnStackBuffer |
+                                  Dynarmic::OptimizationFlag::FastDispatch);
+        config.look_up_blocks_in_place = false;
+        config.code_cache = nullptr;
+    }
+#endif
 
 #if CITRA_ARCH(arm64) && defined(__linux__)
     config.translate_directly =
@@ -605,6 +665,26 @@ std::unique_ptr<Dynarmic::A32::Jit> ARM_Dynarmic::MakeJit() {
         ahead && config.translate_directly) {
         config.translated_ahead = &ahead->Translated();
     }
+#ifdef CITRA_ENABLE_TRACE_MARKERS
+    // Profiling builds, for finding a fault in code translated ahead: `debug.azahar.ahead_take`
+    // = "FIRST-LAST" (hex) takes only pieces whose entry lies there, "alone" none along with
+    // the one asked for, "FIRST-LAST alone" both. Read when a game's recompiler is made.
+    if (const auto take = Common::Diagnostics::Property("debug.azahar.ahead_take");
+        take && !take->empty()) {
+        config.ahead_take_alone = take->find("alone") != std::string::npos;
+        config.ahead_verify = take->find("verify") != std::string::npos;
+        if (const std::size_t dash = take->find('-'); dash != std::string::npos) {
+            config.ahead_take_first =
+                static_cast<u32>(std::strtoul(take->substr(0, dash).c_str(), nullptr, 16));
+            config.ahead_take_last =
+                static_cast<u32>(std::strtoul(take->substr(dash + 1).c_str(), nullptr, 16));
+        }
+        LOG_INFO(Core_ARM11, "Code translated ahead taken from {:08X} to {:08X}{}{}",
+                 config.ahead_take_first, config.ahead_take_last,
+                 config.ahead_take_alone ? ", none along" : "",
+                 config.ahead_verify ? ", each translated again to compare" : "");
+    }
+#endif
 #endif
 
     // Multi-process state

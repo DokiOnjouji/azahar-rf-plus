@@ -117,6 +117,12 @@ public:
 
     void SwapBuffers() override;
     void ComposeFrame(u64 vblank) override;
+    std::chrono::nanoseconds DisplayRefreshPeriod() const override {
+        return main_present_window.RefreshPeriod();
+    }
+    void SetImagePeriod(double nanoseconds) override {
+        main_present_window.SetImagePeriod(nanoseconds);
+    }
     bool ComposesApart() const override {
         return true;
     }

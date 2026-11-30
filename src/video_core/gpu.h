@@ -242,6 +242,11 @@ private:
         /// The one whose copy is being held for the VBlank, or 0
         PAddr held{};
         u64 held_delay{};
+        /// VBlank periods in which a second image for the top screen was finished, the latest
+        /// in bit 0 (the current one in `ahead_now`): only a game that does so again and again
+        /// is paced, see GPU::PacesAhead
+        u32 ahead_history{};
+        bool ahead_now{};
         bool reported{};
         /// Bytes a row of the top screen's buffers, where the game is told "done" at
         /// hand-over: then all of this is the emulation thread's, see GPU::Submit
@@ -250,6 +255,12 @@ private:
     RenderPace render_pace;
 
 private:
+    /// A copy that finishes a second image for the top screen within this VBlank period has
+    /// come: whether its completion is held for the VBlank (RenderPace)
+    bool PacesAhead();
+    /// The VBlank: the period that ends goes into RenderPace::ahead_history
+    void EndPacePeriod();
+
     friend class FrameLiveness;
     friend class RightEyeDisabler;
     struct Impl;

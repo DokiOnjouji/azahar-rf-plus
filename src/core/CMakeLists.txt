@@ -64,6 +64,8 @@ add_library(citra_core STATIC EXCLUDE_FROM_ALL
     file_sys/archive_systemsavedata.h
     file_sys/artic_cache.cpp
     file_sys/artic_cache.h
+    file_sys/bundled_mods.cpp
+    file_sys/bundled_mods.h
     file_sys/certificate.cpp
     file_sys/certificate.h
     file_sys/cia_container.cpp
@@ -181,6 +183,8 @@ add_library(citra_core STATIC EXCLUDE_FROM_ALL
     hle/kernel/shared_page.h
     hle/kernel/svc.cpp
     hle/kernel/svc.h
+    hle/kernel/wait_trace.cpp
+    hle/kernel/wait_trace.h
     hle/kernel/svc_wrapper.h
     hle/kernel/thread.cpp
     hle/kernel/thread.h

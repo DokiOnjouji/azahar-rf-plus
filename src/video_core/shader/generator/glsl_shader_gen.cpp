@@ -133,13 +133,12 @@ static std::string GetVertexInterfaceDeclaration(bool is_output, bool use_clip_p
     if (is_output && separable_shader) {
         // gl_PerVertex redeclaration is required for separate shader object
         out += "out gl_PerVertex {\n";
-        // Apple Silicon GPU drivers optimize more aggressively, which can create
-        // too much variance and cause visual artifacting in games like Pokemon.
-#ifdef __APPLE__
+        // Invariant: the same vertices come to the very same position in every pipeline the
+        // shader is built into. Apple Silicon GPU drivers optimize more aggressively, which
+        // can create too much variance and cause visual artifacting in games like Pokemon; and
+        // the Vulkan renderer draws depth first with one pipeline and tests "equal" against it
+        // with another (RasterizerVulkan::DepthFirst), which holds only where the two agree.
         out += "    invariant vec4 gl_Position;\n";
-#else
-        out += "    vec4 gl_Position;\n";
-#endif
         if (use_clip_planes) {
             out += "    float gl_ClipDistance[2];\n";
         }

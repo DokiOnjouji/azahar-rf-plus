@@ -79,6 +79,14 @@ public:
     /// Waits for all queued frames to finish presenting.
     void WaitPresent();
 
+    /// The display's refresh period (zero where not known) and the presented images' spacing
+    std::chrono::nanoseconds RefreshPeriod() const {
+        return swapchain.GetRefreshPeriod();
+    }
+    void SetImagePeriod(double nanoseconds) {
+        pacer.SetImagePeriod(nanoseconds);
+    }
+
     /// Returns the last used render frame. Null where there is nothing to draw into, because the
     /// window's surface is gone and no new one has come yet.
     ///

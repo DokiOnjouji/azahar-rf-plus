@@ -24,8 +24,13 @@
 #include <utility>
 #include <sys/system_properties.h>
 #endif
+#include "common/hitch_tracker.h"
 #include "core/core.h"
 #include "core/core_timing.h"
+#include "core/hle/kernel/kernel.h"
+#include "core/hle/kernel/process.h"
+#include "core/hle/kernel/wait_trace.h"
+#include "core/memory.h"
 #include "input_common/main.h"
 #include "jni/emu_window/emu_window.h"
 #include "jni/id_cache.h"
@@ -256,6 +261,233 @@ void PollBlockDumpRequest() {
              request);
 }
 
+/// Starts a trace of what the game waits for (Kernel::WaitTrace) when
+/// `debug.azahar.wait_trace` changes to a number of VBlanks: wait-trace.txt and the game's
+/// code next to the frame dumps.
+void PollWaitTraceRequest() {
+    static int last_request = 0;
+    char value[PROP_VALUE_MAX]{};
+    const int request =
+        __system_property_get("debug.azahar.wait_trace", value) > 0 ? std::atoi(value) : 0;
+    if (request == last_request) {
+        return;
+    }
+    last_request = request;
+    auto& system = Core::System::GetInstance();
+    if (request <= 0 || !system.IsPoweredOn()) {
+        return;
+    }
+    std::string package;
+    if (std::FILE* file = std::fopen("/proc/self/cmdline", "r")) {
+        char data[256]{};
+        const std::size_t read = std::fread(data, 1, sizeof(data) - 1, file);
+        std::fclose(file);
+        package.assign(data, strnlen(data, read));
+    }
+    const std::string dir = fmt::format("/sdcard/Android/data/{}/files", package);
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    Kernel::WaitTrace::Start(system, static_cast<u32>(request), dir);
+}
+
+/// The words of `text` ("A:B,C:D" or "A,B", hex) as pairs; the second is 0 where there is none
+std::vector<std::pair<u32, u32>> ParseWords(std::string_view text) {
+    std::vector<std::pair<u32, u32>> words;
+    while (!text.empty()) {
+        const std::size_t comma = text.find(',');
+        const std::string item{text.substr(0, comma)};
+        text = comma == std::string_view::npos ? std::string_view{} : text.substr(comma + 1);
+        const std::size_t colon = item.find(':');
+        const u32 first =
+            static_cast<u32>(std::strtoul(item.substr(0, colon).c_str(), nullptr, 16));
+        const u32 second =
+            colon == std::string::npos
+                ? 0
+                : static_cast<u32>(std::strtoul(item.substr(colon + 1).c_str(), nullptr, 16));
+        words.emplace_back(first, second);
+    }
+    return words;
+}
+
+/// Writes words into the game's memory when `debug.azahar.poke` changes ("ADDR:VALUE,...",
+/// hex), for trying a patch on a running game: the recompiled code of each word is thrown away.
+/// A value already there when the app starts is left alone (one from an earlier round would be
+/// written into the next game as it starts)
+void PollPokeRequest() {
+    char value[PROP_VALUE_MAX]{};
+    const std::string request =
+        __system_property_get("debug.azahar.poke", value) > 0 ? std::string{value} : "";
+    static std::string last = request;
+    if (request == last) {
+        return;
+    }
+    last = request;
+    auto& system = Core::System::GetInstance();
+    const auto process = system.IsPoweredOn() ? system.Kernel().GetCurrentProcess() : nullptr;
+    if (request.empty() || !process) {
+        return;
+    }
+    auto& memory = system.Memory();
+    for (const auto& [address, word] : ParseWords(request)) {
+        if (!memory.IsValidVirtualAddress(*process, address)) {
+            LOG_WARNING(Frontend, "Poke {:08X}: not an address of the game", address);
+            continue;
+        }
+        const u32 before = memory.Read32(*process, address);
+        memory.Write32(*process, address, word);
+        for (u32 core = 0; core < system.GetNumCores(); core++) {
+            system.GetCore(core).InvalidateCacheRange(address, 4);
+        }
+        LOG_INFO(Frontend, "Poke {:08X}: {:08X} -> {:08X}", address, before, word);
+    }
+}
+
+/// Writes of the game into a stretch logged with where they came from: `debug.azahar.watch` =
+/// "ADDR:SIZE" (hex, the game's addresses), empty for none. See Memory::MemorySystem::SetDebugWatch.
+void PollWatchRequest() {
+    static std::string last;
+    static VAddr watched_start = 0;
+    static u32 watched_size = 0;
+    char value[PROP_VALUE_MAX]{};
+    const std::string request =
+        __system_property_get("debug.azahar.watch", value) > 0 ? std::string{value} : "";
+    if (request == last) {
+        return;
+    }
+    last = request;
+    auto& system = Core::System::GetInstance();
+    const auto process = system.IsPoweredOn() ? system.Kernel().GetCurrentProcess() : nullptr;
+    if (!process) {
+        return;
+    }
+    auto& memory = system.Memory();
+    if (watched_size != 0) {
+        memory.UnregisterWatchpoint(*process, watched_start, watched_size);
+        memory.SetDebugWatch(0, 0);
+        watched_size = 0;
+    }
+    const auto colon = request.find(':');
+    if (colon == std::string::npos) {
+        return;
+    }
+    watched_start = static_cast<VAddr>(std::strtoul(request.substr(0, colon).c_str(), nullptr, 16));
+    watched_size = static_cast<u32>(std::strtoul(request.substr(colon + 1).c_str(), nullptr, 16));
+    if (watched_size == 0) {
+        return;
+    }
+    memory.RegisterWatchpoint(*process, watched_start, watched_size);
+    memory.SetDebugWatch(watched_start, watched_size);
+    for (u32 core = 0; core < system.GetNumCores(); core++) {
+        system.GetCore(core).InvalidateCacheRange(watched_start, watched_size);
+    }
+    LOG_INFO(Frontend, "Writes into {:08X}+{:X} are watched", watched_start, watched_size);
+}
+
+/// The words at some addresses in the log for a number of frames: `debug.azahar.peek` =
+/// "COUNT:ADDR,ADDR,..." (hex)
+void PollPeekRequest() {
+    static std::string last;
+    static u32 left = 0;
+    static std::vector<u32> addresses;
+    char value[PROP_VALUE_MAX]{};
+    const std::string request =
+        __system_property_get("debug.azahar.peek", value) > 0 ? std::string{value} : "";
+    if (request != last) {
+        last = request;
+        addresses.clear();
+        left = 0;
+        const std::size_t colon = request.find(':');
+        if (colon != std::string::npos) {
+            left = static_cast<u32>(std::strtoul(request.substr(0, colon).c_str(), nullptr, 16));
+            for (const auto& [address, unused] : ParseWords(request.substr(colon + 1))) {
+                addresses.push_back(address);
+            }
+        }
+    }
+    auto& system = Core::System::GetInstance();
+    const auto process = system.IsPoweredOn() ? system.Kernel().GetCurrentProcess() : nullptr;
+    if (left == 0 || addresses.empty() || !process) {
+        return;
+    }
+    left--;
+    auto& memory = system.Memory();
+    std::string text;
+    for (const u32 address : addresses) {
+        text += memory.IsValidVirtualAddress(*process, address)
+                    ? fmt::format(" {:08X}={:08X}", address, memory.Read32(*process, address))
+                    : fmt::format(" {:08X}=?", address);
+    }
+    LOG_INFO(Frontend, "Peek frame {}:{}", Common::Hitches::CurrentGameFrame(), text);
+}
+
+/// Writes a stretch of the game's memory to a file when `debug.azahar.memdump` changes
+/// ("ADDR:SIZE" hex, and anything after a second colon as a label): mem-LABEL-ADDR.bin next to
+/// the frame dumps, for finding what changes from frame to frame
+void PollMemDumpRequest() {
+    static std::string last;
+    char value[PROP_VALUE_MAX]{};
+    const std::string request =
+        __system_property_get("debug.azahar.memdump", value) > 0 ? std::string{value} : "";
+    if (request == last) {
+        return;
+    }
+    last = request;
+    auto& system = Core::System::GetInstance();
+    const auto process = system.IsPoweredOn() ? system.Kernel().GetCurrentProcess() : nullptr;
+    if (request.empty() || !process) {
+        return;
+    }
+    if (request.starts_with("maps")) {
+        // ("maps": the game's memory areas in the log, for finding its heaps)
+        for (const auto& [base, area] : process->vm_manager.vma_map) {
+            if (area.type != Kernel::VMAType::Free) {
+                LOG_INFO(Frontend, "Memory area {:08X}+{:08X} state {} permissions {}", area.base,
+                         area.size, static_cast<u32>(area.meminfo_state),
+                         static_cast<u32>(area.permissions));
+            }
+        }
+        return;
+    }
+    const std::size_t first = request.find(':');
+    const std::size_t second = first == std::string::npos ? first : request.find(':', first + 1);
+    if (first == std::string::npos) {
+        return;
+    }
+    u32 address = static_cast<u32>(std::strtoul(request.substr(0, first).c_str(), nullptr, 16));
+    u32 size = static_cast<u32>(
+        std::strtoul(request.substr(first + 1, second - first - 1).c_str(), nullptr, 16));
+    if (request.starts_with("data:") && process->codeset) {
+        // ("data:0:LABEL": the game's data segment with its zeroed part, wherever it lies)
+        address = static_cast<u32>(process->codeset->DataSegment().addr);
+        size = process->codeset->DataSegment().size;
+    }
+    const std::string label = second == std::string::npos ? "" : request.substr(second + 1);
+    std::vector<u8> bytes(size);
+    auto& memory = system.Memory();
+    for (u32 offset = 0; offset < size; offset += 4) {
+        const u32 word = memory.IsValidVirtualAddress(*process, address + offset)
+                             ? memory.Read32(*process, address + offset)
+                             : 0;
+        std::memcpy(bytes.data() + offset, &word, std::min<u32>(4, size - offset));
+    }
+    std::string package;
+    if (std::FILE* file = std::fopen("/proc/self/cmdline", "r")) {
+        char data[256]{};
+        const std::size_t read = std::fread(data, 1, sizeof(data) - 1, file);
+        std::fclose(file);
+        package.assign(data, strnlen(data, read));
+    }
+    const std::string path =
+        fmt::format("/sdcard/Android/data/{}/files/mem-{}-{:08X}.bin", package, label, address);
+    if (std::FILE* const out = std::fopen(path.c_str(), "wb")) {
+        std::fwrite(bytes.data(), 1, bytes.size(), out);
+        std::fclose(out);
+    }
+    LOG_INFO(Frontend, "Memory {:08X}+{:X} written to {} at game frame {}, emulated tick {}",
+             address, size, path, Common::Hitches::CurrentGameFrame(),
+             system.CoreTiming().GetGlobalTicks());
+}
+
 /// Applies the settings anew when `debug.azahar.reapply` changes, as the app does on another
 /// thread when one of them is changed while a game runs, the layout of the screens for one.
 void PollReapplyRequest() {
@@ -317,6 +549,11 @@ void EmuWindow_Android::ReportFrameWork() {
     PollLoadStateRequest();
     PollSaveStateRequest();
     PollBlockDumpRequest();
+    PollWaitTraceRequest();
+    PollPokeRequest();
+    PollWatchRequest();
+    PollPeekRequest();
+    PollMemDumpRequest();
     PollReapplyRequest();
     PollLayoutRequest();
 #endif

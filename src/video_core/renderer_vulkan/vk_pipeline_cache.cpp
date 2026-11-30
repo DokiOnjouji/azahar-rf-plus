@@ -509,7 +509,7 @@ bool PipelineCache::BindPipeline(PipelineInfo& info, bool wait_built, u32 vertic
     return true;
 }
 
-GraphicsPipeline* PipelineCache::FindPipeline(PipelineInfo& info, bool wait_built) {
+GraphicsPipeline* PipelineCache::FindPipeline(PipelineInfo& info, bool wait_built, bool for_draw) {
     MICROPROFILE_SCOPE(Vulkan_Bind);
 
     for (u32 i = 0; i < MAX_SHADER_STAGES; i++) {
@@ -527,7 +527,7 @@ GraphicsPipeline* PipelineCache::FindPipeline(PipelineInfo& info, bool wait_buil
     GraphicsPipeline* const pipeline =
         same_as_before ? current_pipeline : curr_disk_cache->GetPipeline(info);
     SaveDriverPipelineDiskCacheWhenDue();
-    if (!pipeline->IsDone() && !pipeline->TryBuild(wait_built)) {
+    if (!pipeline->IsDone() && !pipeline->TryBuild(wait_built, for_draw)) {
         return nullptr;
     }
     return pipeline;

@@ -418,7 +418,12 @@ void RasterizerOpenGL::SetupVertexArray(u8* array_ptr, GLintptr buffer_offset,
         const u32 data_size = loader.byte_count * vertex_num;
 
         res_cache.FlushRegion(data_addr, data_size);
-        std::memcpy(array_ptr, memory.GetPhysicalPointer(data_addr), data_size);
+        // (Memory the game has not mapped reads as zeros, not through a null pointer)
+        if (const u8* const src = memory.GetPhysicalPointer(data_addr); src != nullptr) {
+            std::memcpy(array_ptr, src, data_size);
+        } else {
+            std::memset(array_ptr, 0, data_size);
+        }
 
         array_ptr += data_size;
         buffer_offset += data_size;

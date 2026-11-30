@@ -441,6 +441,20 @@ bool Instance::CreateDevice() {
 
     driver_id = driver.driverID;
     vendor_name = driver.driverName.data();
+    {
+        const std::string_view info{driver.driverInfo.data()};
+        constexpr std::string_view marker = " azahar-v";
+        const std::size_t at = info.find(marker);
+        own_driver_version = 0;
+        if (driver_id == vk::DriverIdKHR::eMesaTurnip && at != std::string_view::npos) {
+            for (const char digit : info.substr(at + marker.size())) {
+                if (digit < '0' || digit > '9' || own_driver_version > 9999) {
+                    break;
+                }
+                own_driver_version = own_driver_version * 10 + static_cast<u32>(digit - '0');
+            }
+        }
+    }
 
     features = feature_chain.get().features;
     if (available_extensions.empty()) {

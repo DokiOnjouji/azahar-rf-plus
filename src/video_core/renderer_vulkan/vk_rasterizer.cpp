@@ -156,6 +156,17 @@ struct RasterizerVulkan::DepthFirst {
         }
         if (!found) {
             *oldest = Target{};
+            // A pass is timed as a whole: the targets a framebuffer has take their turns
+            // together, or its passes would be with for one and without for another, and none
+            // of them counted
+            for (const Target& other : targets) {
+                if (&other != oldest && other.framebuffer == framebuffer && other.frame != 0) {
+                    *oldest = other;
+                    oldest->eligible = 0;
+                    oldest->eligible_before = 0;
+                    break;
+                }
+            }
             oldest->framebuffer = framebuffer;
             oldest->area = area;
             found = oldest;
@@ -553,6 +564,12 @@ RasterizerVulkan::RasterizerVulkan(Memory::MemorySystem& memory, Pica::PicaCore&
         }
     });
     depth_first = std::make_unique<DepthFirst>();
+    // (Why from that version on, and only with that driver: the note at DepthFirst)
+    depth_first_by_default = instance.OwnDriverVersion() >= 21;
+    LOG_INFO(Render_Vulkan, "Depth drawn first by default: {} (the app's own driver: {})",
+             depth_first_by_default ? "yes" : "no",
+             instance.OwnDriverVersion() != 0 ? fmt::format("v{}", instance.OwnDriverVersion())
+                                              : std::string{"not in use"});
     renderpass_cache.SetBeforePassEnds([this] { PassEnds(); });
 
     // Prepare the static buffer descriptor set.
@@ -804,6 +821,15 @@ void RasterizerVulkan::SetupVertexArray() {
         // Align stride up if required by Vulkan implementation.
         const u32 aligned_stride =
             Common::AlignUp(static_cast<u32>(loader.byte_count), stride_alignment);
+
+        if (src_ptr == nullptr) {
+            // Memory the game has not mapped (an array set up from stale state): zeros, not a
+            // read through a null pointer
+            std::memset(dst_ptr, 0, aligned_stride * vertex_num);
+            binding_offsets[layout.binding_count++] = static_cast<u32>(array_offset + buffer_offset);
+            buffer_offset += Common::AlignUp(aligned_stride * vertex_num, 4);
+            continue;
+        }
 
         // With the emulated memory a buffer of the host GPU, the data is used where the game
         // has it. Not if the device wants another stride than the game's, and not from an
@@ -1124,8 +1150,10 @@ void RasterizerVulkan::HoldOrRecord(HeldDraw& draw) {
     const u32 experiments = Common::TraceMarkers::Experiments4();
     const u32 variants = Common::TraceMarkers::Experiments5();
     const bool log_order = (variants & Common::TraceMarkers::DepthFirstOrderLog) != 0;
-    // Only where it is asked for: see the note on the driver's hang in the header
-    const bool asked_for = (experiments & Common::TraceMarkers::AlwaysDepthFirst) != 0 ||
+    // With the driver that does not hang with it, or where it is asked for: see the note on
+    // the driver's hang in the header
+    const bool asked_for = depth_first_by_default ||
+                           (experiments & Common::TraceMarkers::AlwaysDepthFirst) != 0 ||
                            (variants & Common::TraceMarkers::DepthFirstByTurns) != 0;
     if (state.ends_run || !asked_for || (experiments & Common::TraceMarkers::NoDepthFirst) != 0) {
         // (What was held is before it in the game's order)
@@ -1149,13 +1177,15 @@ void RasterizerVulkan::HoldOrRecord(HeldDraw& draw) {
         target.eligible++;
         const bool worth_it = always || target.eligible_before >= DepthFirst::MIN_ELIGIBLE;
         const bool wanted = worth_it && (always || target.on_now);
-        if (worth_it) {
-            // (For the times of passes with and without, see NotePassTime)
-            renderpass_cache.NoteDepthFirst(wanted ? 1 : 2);
-        }
+        bool made = false;
         if (wanted) {
             state.holding = true;
-            MakeDepthFirst(draw);
+            made = MakeDepthFirst(draw);
+        }
+        if (worth_it) {
+            // (For the times of passes with and without, see NotePassTime. A pass in which a
+            // draw's pipelines were not there yet is neither: both marks, and it is not counted)
+            renderpass_cache.NoteDepthFirst(made ? 1 : 2);
         }
     } else if (!state.holding && (variants & Common::TraceMarkers::DepthFirstFromFirstSuch) == 0) {
         // Held from the pass's first draw on, where depth will be drawn first: the draws for
@@ -1202,7 +1232,7 @@ void RasterizerVulkan::PassEnds() {
     state.order.clear();
 }
 
-void RasterizerVulkan::MakeDepthFirst(HeldDraw& draw) {
+bool RasterizerVulkan::MakeDepthFirst(HeldDraw& draw) {
     using Pica::Shader::Generator::ProgramType;
     // For its depth alone: no colour written, and the fragment shader that goes with that
     const u32 variants = Common::TraceMarkers::Experiments5();
@@ -1213,7 +1243,7 @@ void RasterizerVulkan::MakeDepthFirst(HeldDraw& draw) {
     }
     PipelineInfo first = draw.info;
     first.state.blending.color_write_mask = 0;
-    GraphicsPipeline* const first_pipeline = pipeline_cache.FindPipeline(first, false);
+    GraphicsPipeline* const first_pipeline = pipeline_cache.FindPipeline(first, false, false);
     pipeline_cache.RestoreShader(ProgramType::FS, shader);
     // In its place in the order: shaded where it is what the depth drawn first left. Its own
     // test, "less or equal" with the depth written again, lets through the same pixels (its
@@ -1224,16 +1254,17 @@ void RasterizerVulkan::MakeDepthFirst(HeldDraw& draw) {
     if ((variants & Common::TraceMarkers::DepthFirstKeepsTest) == 0) {
         then.state.depth_stencil.depth_compare_op.Assign(Pica::FramebufferRegs::CompareFunc::Equal);
         then.state.depth_stencil.depth_write_enable.Assign(0);
-        then_pipeline = pipeline_cache.FindPipeline(then, false);
+        then_pipeline = pipeline_cache.FindPipeline(then, false, false);
     }
     if (!first_pipeline || !then_pipeline) {
         // (Not built yet: drawn as it is this time, which is as right)
-        return;
+        return false;
     }
     draw.first_info = first;
     draw.first_pipeline = first_pipeline;
     draw.info = then;
     draw.pipeline = then_pipeline;
+    return true;
 }
 
 void RasterizerVulkan::RecordHeld(const HeldDraw& draw, bool first) {

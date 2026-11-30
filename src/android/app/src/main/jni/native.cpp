@@ -41,6 +41,7 @@
 #include "common/thread.h"
 #include "common/trace_markers.h"
 #include "core/core.h"
+#include "core/file_sys/bundled_mods.h"
 #include "core/frontend/applets/default_applets.h"
 #include "core/frontend/camera/factory.h"
 #include "core/hle/service/am/am.h"
@@ -1466,6 +1467,17 @@ void Java_org_citra_citra_1emu_NativeLibrary_deleteVulkanShaderCache(JNIEnv* env
 void JNICALL Java_org_citra_citra_1emu_NativeLibrary_addDefaultSetting(JNIEnv* env, jobject obj,
                                                                        jstring key, jstring value) {
     Config::AddDefaultSettingValue(GetJString(env, key), GetJString(env, value));
+}
+
+void JNICALL Java_org_citra_citra_1emu_NativeLibrary_setBundledModsRoot(JNIEnv* env,
+                                                                        [[maybe_unused]] jobject obj,
+                                                                        jstring root) {
+    FileSys::BundledMods::SetRoot(GetJString(env, root));
+}
+
+jstring JNICALL Java_org_citra_citra_1emu_NativeLibrary_takeBundledModNotice(
+    JNIEnv* env, [[maybe_unused]] jobject obj) {
+    return ToJString(env, FileSys::BundledMods::TakeNotice());
 }
 
 } // extern "C"

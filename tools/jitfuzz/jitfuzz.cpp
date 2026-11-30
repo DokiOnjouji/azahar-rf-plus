@@ -407,6 +407,8 @@ struct Machine {
 #if defined(__aarch64__)
   std::unique_ptr<A32::TranslatedAhead> ahead;
   std::unique_ptr<AheadMemory> ahead_memory;
+  /// With a corpus: its entries have been translated ahead, in the order of the file
+  bool corpus_ahead = false;
 #endif
   std::unique_ptr<A32::Jit> jit;
 };
@@ -1182,13 +1184,29 @@ Result RunOn(Machine &m, const std::vector<u32> &program, const Start &start,
     m.jit->InvalidateCacheRange(CODE_BASE, 0x8000);
   } else
 #endif
-  if (g_corpus.words.empty()) {
+  if (g_corpus.words.empty()
+#if defined(__aarch64__)
+      // (a game's code with a store: every program takes what is in it)
+      || m.corpus_ahead
+#endif
+  ) {
     m.jit->ClearCache();
   }
   m.jit->Reset();
 #if defined(__aarch64__)
   if (m.ahead && g_corpus.words.empty()) {
     TranslateAhead(m, program, start);
+  }
+  if (m.ahead && !g_corpus.words.empty() && !m.corpus_ahead) {
+    // A game's code: its entries translated ahead in the order of the file, as the list of a
+    // title is worked through, before any of it runs (pieces the store then knows end others)
+    m.corpus_ahead = true;
+    for (const u32 entry : g_corpus.entries) {
+      for (const u32 fpscr : {0x03000000u, 0u}) {
+        const A32::LocationDescriptor location{entry, A32::PSR{0x10}, A32::FPSCR{fpscr}};
+        m.ahead->Translate(location.UniqueHash(), *m.ahead_memory);
+      }
+    }
   }
 #endif
   m.jit->Regs() = start.regs;
@@ -1535,7 +1553,93 @@ int Calls(u32 switches) {
   return 0;
 }
 
+/// backedge SWITCHES: a loop whose conditional branch back follows a comparison, entered at that
+/// comparison and followed by a long run of code, given its time in small pieces (as the emulator
+/// does from one event to the next): it must come to its end as the recompiler without the direct
+/// translator does, with the same registers. With time paid ahead for the blocks after the loop at
+/// its branch back, a return with less time than that left at the comparison again without a step
+/// on, every time (found in Mario Kart 7's number formatting, 2026-11-29). Exit 1 on a failure.
+int BackEdge(u32 switches) {
+  std::vector<u32> program{
+      0xEA000001, // 0x00: b 0x0C (the comparison)
+      0xE2822003, // 0x04: add r2, r2, #3
+      0xE2400001, // 0x08: sub r0, r0, #1
+      0xE3500000, // 0x0C: cmp r0, #0
+      0x1AFFFFFB, // 0x10: bne 0x04
+      // The flags are set again before anything after the loop looks at them, so the comparison
+      // is made with the branch (and the program is left there, at the comparison)
+      0xE3530000, // 0x14: cmp r3, #0
+  };
+  for (int i = 0; i < 40; i++) {
+    program.push_back(0xE2833001); // add r3, r3, #1
+  }
+  program.push_back(0xE1A0F00B); // mov pc, r11
+  Machine test = MakeMachine(Mode::HostMmu, switches);
+  Machine reference = MakeMachine(Mode::HostMmu, switches & ~131072u);
+  u32 failures = 0, runs = 0;
+  for (u32 slice = 1; slice <= 40; slice++) {
+    for (u32 turns = 1; turns <= 20; turns += 3) {
+      std::array<u32, 16> end[2]{};
+      bool stopped[2]{};
+      u64 test_runs = 0;
+      for (int side = 0; side < 2; side++) {
+        Machine &m = side == 0 ? reference : test;
+        m.env->Begin(program);
+        m.jit->ClearCache();
+        m.jit->Reset();
+        m.env->slice = slice;
+        m.env->ticks_left = 200000;
+        m.jit->Regs() = {};
+        m.jit->Regs()[0] = turns;
+        m.jit->Regs()[11] = 0x100;
+        m.jit->Regs()[13] = DATA_BASE + 0x800;
+        m.jit->Regs()[15] = CODE_BASE;
+        m.jit->SetCpsr(0x10);
+        m.jit->SetFpscr(0x03000000);
+        u64 calls = 0;
+        std::string steps;
+        while (!m.env->stopped && m.env->ticks_left > 0) {
+          const u64 before = m.env->ticks_left;
+          m.jit->Run();
+          if (calls < 6) {
+            char step[96];
+            std::snprintf(step, sizeof(step), " %x/%llut/r0=%u,r2=%u,cpsr=%08x", m.jit->Regs()[15],
+                          static_cast<unsigned long long>(before - m.env->ticks_left), m.jit->Regs()[0],
+                          m.jit->Regs()[2], m.jit->Cpsr());
+            steps += step;
+          }
+          calls++;
+        }
+        if (side == 1 && !m.env->stopped && failures == 0) {
+          std::printf("first calls of Run (pc/ticks):%s\n", steps.c_str());
+        }
+        if (side == 1) {
+          test_runs = calls;
+        }
+        stopped[side] = m.env->stopped;
+        end[side] = m.jit->Regs();
+      }
+      runs++;
+      if (!stopped[0] || !stopped[1] || end[0] != end[1]) {
+        failures++;
+        if (failures <= 5) {
+          std::printf("slice %u, %u turns: reference %s (r2 %u, r3 %u), test %s (r2 %u, r3 %u, pc %08x, "
+                      "%llu calls of Run)\n",
+                      slice, turns, stopped[0] ? "ended" : "DID NOT END", end[0][2], end[0][3],
+                      stopped[1] ? "ended" : "DID NOT END", end[1][2], end[1][3], end[1][15],
+                      static_cast<unsigned long long>(test_runs));
+        }
+      }
+    }
+  }
+  std::printf("backedge, switches 0x%x: %u runs, %u failed\n", switches, runs, failures);
+  return failures == 0 ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
+  if (argc == 3 && std::strcmp(argv[1], "backedge") == 0) {
+    return BackEdge(static_cast<u32>(std::strtoul(argv[2], nullptr, 0)));
+  }
   if (argc == 3 && std::strcmp(argv[1], "calls") == 0) {
     return Calls(static_cast<u32>(std::strtoul(argv[2], nullptr, 0)));
   }
@@ -1604,6 +1708,12 @@ int main(int argc, char **argv) {
     // slice=N: the time is given in pieces of at most N
     if (std::strncmp(argv[i], "slice=", 6) == 0) {
       g_slice = std::strtoull(argv[i] + 6, nullptr, 0);
+    }
+  }
+  // time=N: each program is given N in all (after corpus=, which sets its own)
+  for (int i = 7; i < argc; i++) {
+    if (std::strncmp(argv[i], "time=", 5) == 0) {
+      TIME_GIVEN = std::strtoull(argv[i] + 5, nullptr, 0);
     }
   }
   g_seed_running = seed;
@@ -1680,6 +1790,12 @@ int main(int argc, char **argv) {
         if (one_sided <= 3) {
           std::printf("program %" PRIu64 " (seed %u): only %s came to an end\n",
                       n, seed, a.stopped ? "the reference" : "the test");
+          const Result &ended = a.stopped ? a : b, &running = a.stopped ? b : a;
+          std::printf("  the one that ended stopped at %08x (kind %u), cpsr %08x; the other "
+                      "is at %08x, cpsr %08x\n",
+                      ended.stopped_at, ended.stop_kind, ended.cpsr, running.regs[15],
+                      running.cpsr);
+          std::printf("%s", Difference(ended, running).c_str());
           Show(program, start);
         }
       }

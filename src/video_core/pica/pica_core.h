@@ -203,6 +203,10 @@ public:
         std::array<u32, VERTEX_REGS> vertex{};
         /// Draws followed so far, for whoever follows to take
         u32 draws_followed{};
+        /// The registers that say where draws write: the formats of depth and colour, where
+        /// the two buffers are, their size. Always followed.
+        enum : u32 { FbDepthFormat, FbColorFormat, FbDepthAddr, FbColorAddr, FbDims, FbCount };
+        std::array<u32, FbCount> framebuffer{};
     };
     /// Those registers as they are now. Only where no list is being decoded.
     [[nodiscard]] ListScanState ListScanStateNow() const;
@@ -221,9 +225,14 @@ public:
     /// With `follow_draws` the registers of ListScanState::vertex are followed as well, and
     /// every draw has the memory system told what vertex and index data it reads, for the
     /// copies of pages the game keeps writing (Memory::MemorySystem::WantCopyOf).
+    /// With `targets` the colour and depth buffers the lists draw into are added to it (as
+    /// the registers name them at the list's beginning and wherever they change): what the
+    /// lists write, which the game may not touch before they are decoded once it has been
+    /// told they are done.
     static bool TakeCalledLists(Memory::MemorySystem& memory, const u8* bytes, u32 size,
                                 u32 readable, ListScanState& state, bool follow_draws,
-                                std::vector<CalledListCopy>& lists, std::vector<u8>& taken);
+                                std::vector<CalledListCopy>& lists, std::vector<u8>& taken,
+                                std::vector<std::pair<PAddr, u32>>* targets = nullptr);
 
     /// Has the next ProcessCmdList read the lists it jumps to from these copies. Null: from
     /// the emulated memory.

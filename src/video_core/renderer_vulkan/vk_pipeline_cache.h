@@ -89,7 +89,9 @@ public:
     }
     /// The pipeline for the information with the shaders chosen now. Null if it is not built
     /// and was not to be waited for. Records nothing.
-    GraphicsPipeline* FindPipeline(PipelineInfo& info, bool wait_built);
+    /// `for_draw` false: the pipeline is asked for beside the draw's own (it is not a draw
+    /// left out if it is not there yet)
+    GraphicsPipeline* FindPipeline(PipelineInfo& info, bool wait_built, bool for_draw = true);
     /// Records the binding of a pipeline FindPipeline gave for that information
     void BindFound(GraphicsPipeline* pipeline, const PipelineInfo& info, const Bindings& bindings,
                    u32 vertices);

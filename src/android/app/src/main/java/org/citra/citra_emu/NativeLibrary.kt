@@ -316,6 +316,15 @@ object NativeLibrary {
 
     external fun addDefaultSetting(key: String, value: String)
 
+    /** Where the app's built-in mods are unpacked (BundledMods), for the core */
+    external fun setBundledModsRoot(root: String)
+
+    /**
+     * A notice from the last boot for the user (a chosen built-in mod left out, and why), once;
+     * empty if there is none
+     */
+    external fun takeBundledModNotice(): String
+
     private var coreErrorAlertResult = false
     private val coreErrorAlertLock = Object()
 

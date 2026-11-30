@@ -214,6 +214,8 @@ void Config::ReadValues() {
     ReadSetting("Renderer", Settings::values.use_skip_duplicate_frames);
     ReadSetting("Renderer", Settings::values.texture_filter);
     ReadSetting("Renderer", Settings::values.texture_sampling);
+    // (Per game only: the Mods screen writes it to the game's own file)
+    ReadSetting("Mods", Settings::values.fps_mod);
     ReadSetting("Renderer", Settings::values.turbo_limit);
     bool use_frame_limit =
         GetSettingFromKey<bool>("Renderer", Settings::Keys::use_frame_limit, true);

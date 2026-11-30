@@ -47,6 +47,13 @@ struct GPU::Impl {
     Core::TimingEventType* vblank_event;
     /// The emulated time of the next VBlank, for PaceCompletion; zero while none is known
     u64 next_vblank_ticks{};
+    /// VBlanks so far: with a display that refreshes several times as often, which of them are
+    /// presented (GPU::VBlankCallback)
+    u64 vblank_count{};
+    /// What VBlankCallback last went by: the emulated display's multiplier, and one of how many
+    /// of its images is presented
+    u32 refresh_multiplier{1};
+    u32 present_every{1};
     Service::GSP::InterruptHandler signal_interrupt;
 
     // The thread that decodes commands, see GPU::Submit. What is below the mutex is under it.
@@ -152,6 +159,9 @@ struct GPU::Impl {
     /// What the lists handed over leave in the registers a list's jumps go by (emulation
     /// thread), and what was taken along of lists jumped to since the last report
     Pica::PicaCore::ListScanState list_scan{};
+    /// The colour and depth buffers the list being handed over draws into (emulation thread;
+    /// kept to be filled again without new room each time)
+    std::vector<std::pair<PAddr, u32>> list_targets;
     /// Whether list_scan's registers of where draws read their vertices are as the lists
     /// handed over leave them: looked up with nothing left to decode, and followed in every
     /// list since

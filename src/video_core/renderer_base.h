@@ -83,6 +83,14 @@ public:
 
     /// Whether ComposeFrame and EndEmulatedFrame together can stand in for SwapBuffers, for an
     /// emulated GPU that composes on another thread than the one the emulation runs on
+    /// The host display's refresh period, zero where it is not known
+    virtual std::chrono::nanoseconds DisplayRefreshPeriod() const {
+        return {};
+    }
+    /// How far apart in time the images presented are meant to be, in nanoseconds: one emulated
+    /// VBlank of the 3DS's, less where the emulated display refreshes more often
+    virtual void SetImagePeriod([[maybe_unused]] double nanoseconds) {}
+
     virtual bool ComposesApart() const {
         return false;
     }

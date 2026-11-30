@@ -44,6 +44,7 @@
 #include "core/hle/kernel/timer.h"
 #include "core/hle/kernel/vm_manager.h"
 #include "core/hle/kernel/wait_object.h"
+#include "core/hle/kernel/wait_trace.h"
 #include "core/hle/result.h"
 #include "core/hle/service/plgldr/plgldr.h"
 
@@ -666,6 +667,12 @@ Result SVC::SendSyncRequest(Handle handle) {
     R_UNLESS(session, ResultInvalidHandle);
 
     LOG_TRACE(Kernel_SVC, "called handle=0x{:08X}({})", handle, session->GetName());
+    if (WaitTrace::Active()) {
+        const Thread* const caller = kernel.GetCurrentThreadManager().GetCurrentThread();
+        WaitTrace::Record(system, "IPC",
+                          fmt::format("{} cmd={:08X}", session->GetName(),
+                                      memory.Read32(caller->GetCommandBufferAddress())));
+    }
 
     system.PrepareReschedule();
 
@@ -807,6 +814,12 @@ Result SVC::WaitSynchronization1(Handle handle, s64 nano_seconds) {
 
     LOG_TRACE(Kernel_SVC, "called handle=0x{:08X}({}:{}), nanoseconds={}", handle,
               object->GetTypeName(), object->GetName(), nano_seconds);
+    if (WaitTrace::Active()) {
+        WaitTrace::Record(system, "W1",
+                          fmt::format("{}:{}@{:X} t={} {}", object->GetTypeName(),
+                                      object->GetName(), object->GetObjectId(), nano_seconds,
+                                      object->ShouldWait(thread) ? "waits" : "ready"));
+    }
 
     if (object->ShouldWait(thread)) {
         R_UNLESS(nano_seconds != 0, ResultTimeout);
@@ -854,6 +867,16 @@ Result SVC::WaitSynchronizationN(s32* out, VAddr handles_address, s32 handle_cou
         auto object = kernel.GetCurrentProcess()->handle_table.Get<WaitObject>(handle);
         R_UNLESS(object, ResultInvalidHandle);
         objects[i] = object;
+    }
+    if (WaitTrace::Active()) {
+        std::string names;
+        for (const ObjectPtr& object : objects) {
+            names += fmt::format("{}{}:{}@{:X}{}", names.empty() ? "" : ",", object->GetTypeName(),
+                                 object->GetName(), object->GetObjectId(),
+                                 object->ShouldWait(thread) ? "" : "(ready)");
+        }
+        WaitTrace::Record(system, "WN",
+                          fmt::format("{} all={} t={}", names, wait_all, nano_seconds));
     }
 
     if (wait_all) {
@@ -1136,6 +1159,14 @@ Result SVC::ArbitrateAddress(Handle handle, u32 address, u32 type, u32 value, s6
     std::shared_ptr<AddressArbiter> arbiter =
         kernel.GetCurrentProcess()->handle_table.Get<AddressArbiter>(handle);
     R_UNLESS(arbiter, ResultInvalidHandle);
+    if (WaitTrace::Active()) {
+        const bool readable = memory.IsValidVirtualAddress(*kernel.GetCurrentProcess(), address);
+        WaitTrace::Record(system, "ARB",
+                          fmt::format("type={} addr={:08X} value={} now={} t={}", type, address,
+                                      static_cast<s32>(value),
+                                      readable ? static_cast<s32>(memory.Read32(address)) : 0,
+                                      nanoseconds));
+    }
 
     auto res =
         arbiter->ArbitrateAddress(SharedFrom(kernel.GetCurrentThreadManager().GetCurrentThread()),
@@ -1466,6 +1497,11 @@ Result SVC::ReleaseSemaphore(s32* count, Handle handle, s32 release_count) {
     std::shared_ptr<Semaphore> semaphore =
         kernel.GetCurrentProcess()->handle_table.Get<Semaphore>(handle);
     R_UNLESS(semaphore, ResultInvalidHandle);
+    if (WaitTrace::Active()) {
+        WaitTrace::Record(system, "REL",
+                          fmt::format("{}@{:X} +{}", semaphore->GetName(), semaphore->GetObjectId(),
+                                      release_count));
+    }
 
     return semaphore->Release(count, release_count);
 }
@@ -1567,6 +1603,10 @@ Result SVC::SignalEvent(Handle handle) {
 
     std::shared_ptr<Event> evt = kernel.GetCurrentProcess()->handle_table.Get<Event>(handle);
     R_UNLESS(evt, ResultInvalidHandle);
+    if (WaitTrace::Active()) {
+        WaitTrace::Record(system, "SIG",
+                          fmt::format("{}@{:X}", evt->GetName(), evt->GetObjectId()));
+    }
 
     evt->Signal();
     return ResultSuccess;
@@ -1639,6 +1679,9 @@ Result SVC::CancelTimer(Handle handle) {
 /// Sleep the current thread
 void SVC::SleepThread(s64 nanoseconds) {
     LOG_TRACE(Kernel_SVC, "called nanoseconds={}", nanoseconds);
+    if (WaitTrace::Active()) {
+        WaitTrace::Record(system, "SLEEP", fmt::format("t={}", nanoseconds));
+    }
 
     ThreadManager& thread_manager = kernel.GetCurrentThreadManager();
 

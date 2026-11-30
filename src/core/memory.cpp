@@ -367,6 +367,22 @@ public:
 
     Core::System& system;
     std::shared_ptr<PageTable> current_page_table = nullptr;
+    /// MemorySystem::SetDebugWatch: the stretch, and the last write into it
+    VAddr debug_watch_start = 0;
+    VAddr debug_watch_end = 0;
+    bool debug_watch_hit = false;
+    VAddr debug_watch_address = 0;
+    u32 debug_watch_value = 0;
+
+    void NoteWatchedWrite(VAddr vaddr, u32 value) {
+        if (vaddr < debug_watch_start || vaddr >= debug_watch_end) {
+            return;
+        }
+        debug_watch_hit = true;
+        debug_watch_address = vaddr;
+        debug_watch_value = value;
+        system.GetRunningCore().PrepareReschedule();
+    }
     RasterizerCacheMarker cache_marker;
     /// The pages that are watched for writes, see MemorySystem::RasterizerMarkRegionWatched.
     /// Not kept in a save state: the rasterizer starts over when one is made or loaded.
@@ -1428,6 +1444,22 @@ void MemorySystem::RegisterWatchpoint(const Kernel::Process& process, VAddr addr
     }
 }
 
+void MemorySystem::SetDebugWatch(VAddr start, u32 size) {
+    impl->debug_watch_start = start;
+    impl->debug_watch_end = start + size;
+    impl->debug_watch_hit = false;
+}
+
+bool MemorySystem::TakeDebugWatchHit(VAddr& address, u32& value) {
+    if (!impl->debug_watch_hit) {
+        return false;
+    }
+    impl->debug_watch_hit = false;
+    address = impl->debug_watch_address;
+    value = impl->debug_watch_value;
+    return true;
+}
+
 void MemorySystem::UnregisterWatchpoint(const Kernel::Process& process, VAddr addr, u32 size) {
     auto& page_table = *process.vm_manager.page_table;
 
@@ -1720,6 +1752,9 @@ void MemorySystem::Write(const std::shared_ptr<PageTable>& page_table, const VAd
                    "Missing memory for watchpoint page");
 
         std::memcpy(it->second.memory.GetPtr() + (vaddr & CITRA_PAGE_MASK), &data, sizeof(T));
+#ifdef CITRA_ENABLE_TRACE_MARKERS
+        impl->NoteWatchedWrite(vaddr, static_cast<u32>(data));
+#endif
 
 #ifdef ENABLE_GDBSTUB
         if (GDBStub::CheckBreakpoint(vaddr, sizeof(T), GDBStub::BreakpointType::Write)) {
@@ -1737,6 +1772,9 @@ void MemorySystem::Write(const std::shared_ptr<PageTable>& page_table, const VAd
     case PageType::RasterizerCachedMemoryWatchpoint: {
         RasterizerFlushVirtualRegion(vaddr, sizeof(T), FlushMode::Invalidate);
         std::memcpy(impl->RasterizerCachePointer(vaddr), &data, sizeof(T));
+#ifdef CITRA_ENABLE_TRACE_MARKERS
+        impl->NoteWatchedWrite(vaddr, static_cast<u32>(data));
+#endif
 
 #ifdef ENABLE_GDBSTUB
         if (GDBStub::CheckBreakpoint(vaddr, sizeof(T), GDBStub::BreakpointType::Write)) {

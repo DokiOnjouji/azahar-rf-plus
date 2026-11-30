@@ -506,6 +506,10 @@ enum Experiment5 : std::uint32_t {
     /// (and that one, if it is a single draw, with none), as it was: see
     /// Vulkan::RenderManager::BeginRendering.
     LegacyPassBarrier = 512,
+    /// Checking aid: a watched write (`debug.azahar.watch`) stops the program at the end of the
+    /// block of its store, not wherever the recompiler next looks: blocks are not linked. With
+    /// the legacy translator (experiment4 128). Read when a game's recompiler is made.
+    PreciseMemoryHalts = 1024,
 };
 
 /// A hold-up of the emulation asked for through `debug.azahar.stall`, as
@@ -528,6 +532,13 @@ std::uint32_t Experiments3();
 std::uint32_t Experiments4();
 /// Currently active Experiment5 flags.
 std::uint32_t Experiments5();
+/// How many times as often the emulated display refreshes, 1 to 4: `debug.azahar.vblank_mult`
+/// (VideoCore::GPU::VBlankCallback)
+std::uint32_t RefreshMultiplier();
+/// Every image of a faster emulated display presented, paced at 60 Hz (the game then runs
+/// slower in step), to see the images a frame-rate patch draws in between:
+/// `debug.azahar.present_all`
+bool PresentEveryImage();
 /// The hold-up currently asked for.
 InjectedStall Stall();
 /// Emulated time the recompiled code has run for, all cores, since the start
@@ -548,6 +559,12 @@ constexpr std::uint32_t Experiments4() {
 }
 constexpr std::uint32_t Experiments5() {
     return 0;
+}
+constexpr std::uint32_t RefreshMultiplier() {
+    return 1;
+}
+constexpr bool PresentEveryImage() {
+    return false;
 }
 constexpr InjectedStall Stall() {
     return {};

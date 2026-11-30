@@ -956,6 +956,13 @@ public:
 
     void UnregisterWatchpoint(const Kernel::Process& process, VAddr addr, u32 size);
 
+    /// Profile builds: writes of the game into [start, start + size) (a watchpoint covers its
+    /// pages, see RegisterWatchpoint) are noted, and the core is asked to stop so that where the
+    /// write came from can be read off its registers (TakeDebugWatchHit). Size 0: none.
+    void SetDebugWatch(VAddr start, u32 size);
+    /// The last such write since the last call, if any: its address and value
+    bool TakeDebugWatchHit(VAddr& address, u32& value);
+
 private:
     template <typename T>
     void UnmappedAccess(const VAddr vaddr, const T value, bool read);

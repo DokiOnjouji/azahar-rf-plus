@@ -49,4 +49,22 @@ object RefreshRateUtil {
             window.attributes.preferredDisplayModeId = newModeId
         }
     }
+
+    // The display mode whose refresh rate is the nearest to `hz` (one at or above it if there is
+    // one), for the emulated display: 60 Hz as the 3DS's, 120 Hz for frame-rate patches
+    // (Emulated Refresh Rate). Also once the window is there.
+    fun enforceRefreshRate(activity: Activity, hz: Float) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return
+        }
+        val modes = activity.display?.supportedModes ?: return
+        val atOrAbove = modes.filter { it.refreshRate >= hz - 0.5f }
+        val mode = (if (atOrAbove.isNotEmpty()) atOrAbove else modes.toList())
+            .minByOrNull { kotlin.math.abs(it.refreshRate - hz) } ?: return
+        val attributes = activity.window.attributes
+        if (attributes.preferredDisplayModeId != mode.modeId) {
+            attributes.preferredDisplayModeId = mode.modeId
+            activity.window.attributes = attributes
+        }
+    }
 }

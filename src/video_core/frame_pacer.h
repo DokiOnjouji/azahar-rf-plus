@@ -53,6 +53,10 @@ public:
     /// The refresh period of the display, and whether it reports display times and takes them.
     void SetDisplay(std::chrono::nanoseconds refresh_period, bool can_schedule);
 
+    /// How far apart in time the images handed over are meant to be (an emulated VBlank of the
+    /// 3DS's by default; half that with the emulated display at 120 Hz on a 120 Hz screen)
+    void SetImagePeriod(double nanoseconds);
+
     /// What NoteDisplayed is given where the display does not say how early an image was ready
     static constexpr s64 NO_MARGIN = std::numeric_limits<s64>::min();
 
@@ -104,6 +108,9 @@ private:
     // Display
     bool can_schedule{};
     double period{};      ///< Refresh period in nanoseconds, measured once reports come in
+    /// How far apart the images handed over are meant to be, in nanoseconds (SetImagePeriod;
+    /// zero until set: an emulated VBlank of the 3DS's)
+    double image_period{};
     s64 nominal_period{}; ///< As the display announces it
     s64 last_display{};   ///< Time of the last reported refresh
     s64 period_anchor{};  ///< An earlier refresh the period is measured from

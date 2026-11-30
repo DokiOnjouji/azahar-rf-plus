@@ -95,6 +95,19 @@ int main() {
       config.literal_addresses = a != 0;
     } else if (std::sscanf(line, "H %x", &a) == 1) {
       config.host_returns = a != 0;
+    } else if (std::sscanf(line, "L %x", &a) == 1) {
+      config.lazy_flags = a != 0;
+    } else if (std::sscanf(line, "M %x", &a) == 1) {
+      config.merge_time = a != 0;
+    } else if (std::sscanf(line, "K %x", &a) == 1) {
+      config.cold_apart = a != 0;
+    } else if (std::sscanf(line, "T %x", &a) == 1) {
+      config.count_cycles = a != 0;
+    } else if (std::sscanf(line, "B %x", &a) == 1) {
+      config.link_blocks = a != 0;
+    } else if (std::sscanf(line, "k %x", &a) == 1) {
+      // known without being translated here (as a store of code translated ahead knows it)
+      known.insert(A32::LocationDescriptor{a, A32::PSR{0x10}, A32::FPSCR{fpscr}}.UniqueHash());
     } else if (std::sscanf(line, "e %x", &a) == 1) {
       const A32::LocationDescriptor location{a, A32::PSR{0x10},
                                              A32::FPSCR{fpscr}};

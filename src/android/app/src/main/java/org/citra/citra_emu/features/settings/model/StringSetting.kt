@@ -37,7 +37,10 @@ enum class StringSetting(
     PP_SHADER_NAME(SettingKeys.pp_shader_name(), CitraSettings.SECTION_RENDERER, "None (builtin)"),
     SHADER_PRESET(SettingKeys.shader_preset(), CitraSettings.SECTION_RENDERER, ""),
     WEB_API_URL(SettingKeys.web_api_url(), CitraSettings.SECTION_NETWORK, ""),
-    NETWORK_TOKEN(SettingKeys.network_token(), CitraSettings.SECTION_NETWORK, "");
+    NETWORK_TOKEN(SettingKeys.network_token(), CitraSettings.SECTION_NETWORK, ""),
+
+    // The built-in frame-rate mod chosen for a game on its Mods screen (per game only)
+    FPS_MOD(SettingKeys.fps_mod(), CitraSettings.SECTION_MODS, "");
 
     override fun valueFromString(string: String) = string
 
@@ -59,7 +62,9 @@ enum class StringSetting(
             CAMERA_OUTER_LEFT_NAME,
             CAMERA_OUTER_LEFT_CONFIG,
             CAMERA_OUTER_RIGHT_NAME,
-            CAMERA_OUTER_RIGHT_CONFIG
+            CAMERA_OUTER_RIGHT_CONFIG,
+            // (A mod is put in when the game starts)
+            FPS_MOD
         )
 
         fun from(key: String): StringSetting? = StringSetting.values().firstOrNull { it.key == key }

@@ -331,6 +331,13 @@
     <string name="simulate_3ds_gpu_timings">Simulate 3DS GPU Timings</string>
     <string name="simulate_3ds_gpu_timings_description">Delays GPU completion events based on measurements taken from real hardware, so that games have more realistic GPU time measurements. Helps stabilize dynamic FPS games. Disabling this feature may improve performance in some rare cases at the cost of stability.</string>
     <string name="advanced">Advanced</string>
+    <string name="mods">Mods</string>
+    <string name="mods_frame_rate">Frame rate</string>
+    <string name="mods_none">There are no built-in mods for this game.</string>
+    <string name="mods_off">Off</string>
+    <string name="mods_off_description">The game as it was made.</string>
+    <string name="mods_for_version">For %1$s.</string>
+    <string name="mods_needs_120hz">Needs a screen that refreshes at 120 Hz.</string>
     <string name="texture_sampling_name">Texture Sampling</string>
     <string name="texture_sampling_description">Overrides the sampling filter used by games. This can be useful in certain cases with poorly behaved games when upscaling. If unsure, set this to Game Controlled.</string>
     <string name="use_skip_duplicate_frames">Skip Presenting Duplicate Frames</string>

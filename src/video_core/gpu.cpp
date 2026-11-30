@@ -3,8 +3,10 @@
 // Refer to the LICENSE.txt file included.
 
 #include <algorithm>
+#include <bit>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <string>
 #include <unordered_map>
@@ -14,10 +16,13 @@
 #include "common/hacks/hack_manager.h"
 #include "common/hitch_tracker.h"
 #include "common/microprofile.h"
+#include "common/settings.h"
 #include "common/thread.h"
 #include "common/trace_markers.h"
 #include "core/core.h"
 #include "core/core_timing.h"
+#include "core/file_sys/bundled_mods.h"
+#include "core/hle/kernel/wait_trace.h"
 #include "core/hle/service/gsp/gsp_gpu.h"
 #include "core/hle/service/plgldr/plgldr.h"
 #include "core/loader/loader.h"
@@ -437,6 +442,12 @@ Result GPU::Submit(const Service::GSP::Command& command) {
         PAddr source_addr = 0;
         u32 source_size = 0;
         std::array<std::pair<PAddr, u32>, 2> written{};
+        // What a list draws into, as its registers name it: closed to the game as what a
+        // transfer writes is. (Only pages the decoder had written before were: the first draw
+        // into a buffer of the game's memory went unguarded, and a game that reused the memory
+        // the moment it was told the list was done had what it put there overwritten later by
+        // what the list drew. Mario Kart 7, its menu's first frame.)
+        impl->list_targets.clear();
         const bool is_transfer =
             command.id == CommandId::DisplayTransfer || command.id == CommandId::TextureCopy;
         if (command.id != CommandId::SubmitCmdList &&
@@ -499,7 +510,7 @@ Result GPU::Submit(const Service::GSP::Command& command) {
                     if (!Pica::PicaCore::TakeCalledLists(impl->memory, item.list_copy.data(),
                                                          list_size, readable, impl->list_scan,
                                                          draws_followed, item.called_lists,
-                                                         item.called_bytes)) {
+                                                         item.called_bytes, &impl->list_targets)) {
                         // Too many to take along: the game goes on when they are decoded
                         may_tell_early = false;
                         impl->called_not_all++;
@@ -532,10 +543,14 @@ Result GPU::Submit(const Service::GSP::Command& command) {
         } else if (command.id != CommandId::MemoryFill) {
             pace_target = PaceTargetOf(command);
         }
+        const std::span<const std::pair<PAddr, u32>> named_writes =
+            command.id == CommandId::SubmitCmdList
+                ? std::span<const std::pair<PAddr, u32>>{impl->list_targets}
+                : std::span<const std::pair<PAddr, u32>>{written};
         impl->memory.ArmGpuReferences(command.id == CommandId::SubmitCmdList, is_transfer,
                                       impl->queued_seq, impl->done_seq.load(), source_addr,
-                                      source_size, written, draws_followed, item.snapshot_pages,
-                                      item.snapshot_bytes);
+                                      source_size, named_writes, draws_followed,
+                                      item.snapshot_pages, item.snapshot_bytes);
     }
     std::vector<Impl::RaisedInterrupt> tell;
     {
@@ -567,7 +582,7 @@ Result GPU::Submit(const Service::GSP::Command& command) {
         const bool paced =
             (Common::TraceMarkers::Experiments2() & Common::TraceMarkers::LegacyRenderPace) == 0;
         if (paced && !tell.empty() && render_pace.filled != 0 &&
-            render_pace.filled != pace_target && render_pace.held == 0) {
+            render_pace.filled != pace_target && render_pace.held == 0 && PacesAhead()) {
             if (!render_pace.reported) {
                 render_pace.reported = true;
                 LOG_INFO(HW_GPU, "The game renders faster than the display shows: its images for "
@@ -1748,7 +1763,7 @@ void GPU::MemoryTransfer() {
     const bool paced =
         (Common::TraceMarkers::Experiments2() & Common::TraceMarkers::LegacyRenderPace) == 0;
     if (paced && target != 0 && render_pace.filled != 0 && render_pace.filled != target &&
-        render_pace.held == 0) {
+        render_pace.held == 0 && PacesAhead()) {
         CITRA_FRAME_DUMP("  the game is ahead of the display: this copy completes at the VBlank");
         if (!render_pace.reported) {
             render_pace.reported = true;
@@ -1775,9 +1790,60 @@ void GPU::FinishHeldTransfer() {
     render_pace.filled = std::exchange(render_pace.held, 0);
 }
 
+bool GPU::PacesAhead() {
+    // A game that does not wait for the display finishes a second image within a VBlank period
+    // again and again (Luigi's Mansion: Dark Moon, about one period in three). One that waits
+    // for it may do so in a burst of light frames, where a scene starts: a console's GPU would
+    // have been as quick with those, and the game, told late, is not where it means to be (A
+    // Link Between Worlds, at a 120 Hz display, stood at a black screen for good after the
+    // opening dream). So only the first kind is held to the VBlank.
+    static constexpr int PERIODS_AHEAD = 4;
+    render_pace.ahead_now = true;
+    return std::popcount(render_pace.ahead_history) >= PERIODS_AHEAD;
+}
+
+void GPU::EndPacePeriod() {
+    render_pace.ahead_history = (render_pace.ahead_history << 1) | (render_pace.ahead_now ? 1 : 0);
+    render_pace.ahead_now = false;
+}
+
 void GPU::VBlankCallback(std::uintptr_t user_data, s64 cycles_late) {
+    Kernel::WaitTrace::NoteVBlank(impl->system);
+    // The emulated display may refresh several times as often as the 3DS's (for the built-in
+    // frame-rate mod in use; the profile property raises it for tests): the game sees all of
+    // those VBlanks, and as many images are presented as the host display refreshes: every one
+    // on a 120 Hz screen, every other one on a 60 Hz screen
+    const u32 multiplier = std::max<u32>(FileSys::BundledMods::RefreshMultiplier(),
+                                         Common::TraceMarkers::RefreshMultiplier());
+    const s64 period = static_cast<s64>(FRAME_TICKS / multiplier);
+    u32 present_every = multiplier;
+    if (multiplier > 1) {
+        const auto host = impl->renderer->DisplayRefreshPeriod();
+        if (host.count() > 0) {
+            const double emulated_hz = SCREEN_REFRESH_RATE * multiplier;
+            const double host_hz = 1e9 / static_cast<double>(host.count());
+            present_every = std::clamp<u32>(static_cast<u32>(std::lround(emulated_hz / host_hz)), 1,
+                                            multiplier);
+        }
+    }
+    // (profile builds: every image presented at 60 Hz, the game at a fraction of its speed)
+    const bool every_image = multiplier > 1 && Common::TraceMarkers::PresentEveryImage();
+    if (every_image) {
+        present_every = 1;
+    }
+    if (multiplier != impl->refresh_multiplier || present_every != impl->present_every) {
+        impl->refresh_multiplier = multiplier;
+        impl->present_every = present_every;
+        impl->renderer->SetImagePeriod(every_image
+                                           ? 1e9 / SCREEN_REFRESH_RATE
+                                           : 1e9 / SCREEN_REFRESH_RATE * present_every / multiplier);
+        LOG_INFO(HW_GPU, "Emulated display at {:.0f} Hz, every {} of its images presented{}",
+                 SCREEN_REFRESH_RATE * multiplier, present_every == 1 ? "one" : "second",
+                 every_image ? ", at 60 Hz" : "");
+    }
+    const bool presents = ++impl->vblank_count % present_every == 0;
     impl->next_vblank_ticks =
-        static_cast<u64>(impl->timing.GetGlobalTicks() + FRAME_TICKS - cycles_late);
+        static_cast<u64>(impl->timing.GetGlobalTicks() + period - cycles_late);
     if (impl->early_completion && UsesDecoder() && impl->renderer->ComposesApart()) {
         // The decoder works behind the game: at a VBlank it may still be on what was handed
         // over since the VBlank before, and on no more than that. Its composing of the image
@@ -1790,11 +1856,16 @@ void GPU::VBlankCallback(std::uintptr_t user_data, s64 cycles_late) {
         impl->deliver_interrupt(Service::GSP::InterruptId::PDC1, 0);
 
         // The image whose completion was held for this VBlank is the first of the new period
+        EndPacePeriod();
         if (render_pace.held != 0) {
             impl->deliver_interrupt(Service::GSP::InterruptId::PPF, render_pace.held_delay);
             render_pace.filled = std::exchange(render_pace.held, 0);
         } else {
             render_pace.filled = 0;
+        }
+        if (!presents) {
+            impl->timing.ScheduleEvent(period - cycles_late, impl->vblank_event);
+            return;
         }
 
         Impl::QueuedCommand item{};
@@ -1806,7 +1877,7 @@ void GPU::VBlankCallback(std::uintptr_t user_data, s64 cycles_late) {
         impl->Queue(std::move(item));
         impl->renderer->EndEmulatedFrame();
 
-        impl->timing.ScheduleEvent(FRAME_TICKS - cycles_late, impl->vblank_event);
+        impl->timing.ScheduleEvent(period - cycles_late, impl->vblank_event);
         return;
     }
     WaitIdle(WaitReason::VBlank);
@@ -1817,6 +1888,7 @@ void GPU::VBlankCallback(std::uintptr_t user_data, s64 cycles_late) {
     impl->signal_interrupt(Service::GSP::InterruptId::PDC1, 0);
 
     // The image whose completion was held for this VBlank is the first of the new period
+    EndPacePeriod();
     if (render_pace.held != 0) {
         FinishHeldTransfer();
     } else {
@@ -1824,15 +1896,15 @@ void GPU::VBlankCallback(std::uintptr_t user_data, s64 cycles_late) {
     }
 
     // Present renderered frame.
-    frame_liveness->NoteDisplay();
-    {
+    if (presents) {
+        frame_liveness->NoteDisplay();
         CITRA_TRACE_SCOPE("VBlank::SwapBuffers");
         CITRA_HITCH_SCOPE(Compose);
         impl->renderer->SwapBuffers();
     }
 
     // Reschedule recurrent event
-    impl->timing.ScheduleEvent(FRAME_TICKS - cycles_late, impl->vblank_event);
+    impl->timing.ScheduleEvent(period - cycles_late, impl->vblank_event);
 }
 
 void GPU::RecreateRenderer(Frontend::EmuWindow& emu_window, Frontend::EmuWindow* secondary_window) {

@@ -2258,6 +2258,16 @@ void PicaCore::HandleSpecialRegBatch(u32 id, const u32* values, u32 count) {
     case PICA_REG_INDEX(vs.uniform_setup.set_value[5]):
     case PICA_REG_INDEX(vs.uniform_setup.set_value[6]):
     case PICA_REG_INDEX(vs.uniform_setup.set_value[7]): {
+#ifdef CITRA_ENABLE_TRACE_MARKERS
+        // Profiling builds, in a frame dump: which constants the commands at which address set
+        // (for finding the game's code that writes them)
+        if (VideoCore::FrameStateDump::IsActive()) [[unlikely]] {
+            VideoCore::FrameStateDump::Line(fmt::format(
+                "  uniforms from c{} ({} words) set by the command at {:08X}",
+                regs.internal.vs.uniform_setup.index.Value(), count,
+                cmd_list.addr + cmd_list.current_index * 4));
+        }
+#endif
         const auto range = vs_setup.WriteUniformFloatRegRange(regs.internal.vs, values, count);
         if (range && !regs.internal.pipeline.gs_unit_exclusive_configuration &&
             regs.internal.pipeline.use_gs == PipelineRegs::UseGS::No) {
@@ -2587,6 +2597,14 @@ void PicaCore::HandleSpecialReg(u32 id, u32 value, bool& stop_requested) {
     case PICA_REG_INDEX(vs.uniform_setup.set_value[5]):
     case PICA_REG_INDEX(vs.uniform_setup.set_value[6]):
     case PICA_REG_INDEX(vs.uniform_setup.set_value[7]): {
+#ifdef CITRA_ENABLE_TRACE_MARKERS
+        if (VideoCore::FrameStateDump::IsActive()) [[unlikely]] {
+            VideoCore::FrameStateDump::Line(fmt::format(
+                "  uniforms from c{} (1 word) set by the command at {:08X}",
+                regs.internal.vs.uniform_setup.index.Value(),
+                cmd_list.addr + cmd_list.current_index * 4));
+        }
+#endif
         const auto index = vs_setup.WriteUniformFloatReg(regs.internal.vs, value);
         if (!regs.internal.pipeline.gs_unit_exclusive_configuration &&
             regs.internal.pipeline.use_gs == PipelineRegs::UseGS::No && index) {
@@ -6178,6 +6196,15 @@ constexpr s8 SCAN_JUMP = static_cast<s8>(PicaCore::ListScanState::Count);
 /// first of the pipeline's (ListScanState::vertex), with the register that is
 constexpr s8 SCAN_VERTEX = SCAN_JUMP + 2;
 constexpr u32 SCAN_VERTEX_FIRST = PICA_REG_INDEX(pipeline);
+/// And the first of the registers that say where draws write (ListScanState::framebuffer)
+constexpr s8 SCAN_FB = static_cast<s8>(SCAN_VERTEX + PicaCore::ListScanState::VERTEX_REGS);
+constexpr std::array<u32, PicaCore::ListScanState::FbCount> SCAN_FB_REGS{
+    PICA_REG_INDEX(framebuffer.framebuffer.depth_format),
+    PICA_REG_INDEX(framebuffer.framebuffer.color_format),
+    PICA_REG_INDEX(framebuffer.framebuffer.depth_buffer_address),
+    PICA_REG_INDEX(framebuffer.framebuffer.color_buffer_address),
+    PICA_REG_INDEX(framebuffer.framebuffer.color_buffer_address) + 1,
+};
 static_assert(PICA_REG_INDEX(pipeline.trigger_draw_indexed) <
               SCAN_VERTEX_FIRST + PicaCore::ListScanState::VERTEX_REGS);
 static_assert(PICA_REG_INDEX(pipeline.command_buffer.size[0]) >=
@@ -6204,8 +6231,17 @@ constexpr std::array<s8, RegsInternal::NUM_REGS> SCAN_SLOTS = [] {
     for (u32 i = 0; i < State::VERTEX_REGS; i++) {
         slots[SCAN_VERTEX_FIRST + i] = static_cast<s8>(SCAN_VERTEX + i);
     }
+    for (u32 i = 0; i < State::FbCount; i++) {
+        slots[SCAN_FB_REGS[i]] = static_cast<s8>(SCAN_FB + i);
+    }
     return slots;
 }();
+
+/// Whether any of the registers `low` to `high` is one that says where draws write
+constexpr bool RunHasFbSlot(u32 low, u32 high) {
+    return low <= SCAN_FB_REGS[PicaCore::ListScanState::FbDims] &&
+           high >= SCAN_FB_REGS[PicaCore::ListScanState::FbDepthFormat];
+}
 
 /// Whether any of the registers `low` to `high` is one TakeCalledLists has to do with
 constexpr bool RunHasScanSlot(u32 low, u32 high) {
@@ -6298,12 +6334,54 @@ PicaCore::ListScanState PicaCore::ListScanStateNow() const {
     for (u32 i = 0; i < ListScanState::VERTEX_REGS; i++) {
         state.vertex[i] = reg[SCAN_VERTEX_FIRST + i];
     }
+    for (u32 i = 0; i < ListScanState::FbCount; i++) {
+        state.framebuffer[i] = reg[SCAN_FB_REGS[i]];
+    }
     return state;
 }
 
 bool PicaCore::TakeCalledLists(Memory::MemorySystem& memory, const u8* bytes, u32 size,
                                u32 readable, ListScanState& state, bool follow_draws,
-                               std::vector<CalledListCopy>& lists, std::vector<u8>& taken) {
+                               std::vector<CalledListCopy>& lists, std::vector<u8>& taken,
+                               std::vector<std::pair<PAddr, u32>>* targets) {
+    // The buffers draws write into as the registers name them now (with sizes that cannot be
+    // a buffer's taken as no buffer: the registers may be on the way from one to another)
+    const auto note_targets = [&] {
+        if (targets == nullptr) {
+            return;
+        }
+        using State = ListScanState;
+        const u32 dims = state.framebuffer[State::FbDims];
+        const u32 width = dims & 0x7FF;
+        const u32 height = ((dims >> 12) & 0x3FF) + 1;
+        if (width == 0 || width > 1024 || height > 1024) {
+            return;
+        }
+        constexpr std::array<u32, 8> COLOUR_BYTES{4, 3, 2, 2, 2, 4, 4, 4};
+        constexpr std::array<u32, 4> DEPTH_BYTES{2, 2, 3, 4};
+        const auto add = [&](u32 location, u32 bytes_per_pixel) {
+            const PAddr addr = (location & 0x0FFFFFFF) * 8;
+            const u32 span = width * height * bytes_per_pixel;
+            if (addr == 0) {
+                return;
+            }
+            for (const auto& [known, known_size] : *targets) {
+                if (known == addr && known_size >= span) {
+                    return;
+                }
+            }
+            // (More than a frame draws into: the rest are not told)
+            if (targets->size() < 32) {
+                targets->emplace_back(addr, span);
+            }
+        };
+        add(state.framebuffer[State::FbColorAddr],
+            COLOUR_BYTES[(state.framebuffer[State::FbColorFormat] >> 16) & 7]);
+        add(state.framebuffer[State::FbDepthAddr],
+            DEPTH_BYTES[state.framebuffer[State::FbDepthFormat] & 3]);
+    };
+    note_targets();
+
     // More than any game's frame has (Kirby: Planet Robobot jumps some 3000 times a frame).
     // A list that jumps to itself would go on for ever.
     constexpr std::size_t MOST_LISTS = 32768;
@@ -6328,6 +6406,17 @@ bool PicaCore::TakeCalledLists(Memory::MemorySystem& memory, const u8* bytes, u3
 
     const auto handle = [&](u32 id, u32 value, u32 mask) {
         const s8 slot = SCAN_SLOTS[id];
+        if (slot >= SCAN_FB) {
+            // Where draws write
+            const u32 write_mask = ExpandBitsToBytes[mask];
+            u32& word = state.framebuffer[static_cast<u32>(slot - SCAN_FB)];
+            const u32 before = word;
+            word = (word & ~write_mask) | (value & write_mask);
+            if (word != before) {
+                note_targets();
+            }
+            return;
+        }
         if (slot >= SCAN_VERTEX) {
             // Where a draw's vertices and indices are, and the draw itself
             const u32 write_mask = ExpandBitsToBytes[mask];
@@ -6399,7 +6488,8 @@ bool PicaCore::TakeCalledLists(Memory::MemorySystem& memory, const u8* bytes, u3
         const u32 id = header.cmd_id;
         const u32 count = header.extra_data_length;
         const s8 own_slot = id < RegsInternal::NUM_REGS ? SCAN_SLOTS[id] : s8{-1};
-        const bool followed = own_slot >= 0 && (own_slot < SCAN_VERTEX || follow_draws);
+        const bool followed =
+            own_slot >= 0 && (own_slot < SCAN_VERTEX || own_slot >= SCAN_FB || follow_draws);
         if (followed) [[unlikely]] {
             handle(id, value, header.parameter_mask);
             if (stop) {
@@ -6440,7 +6530,7 @@ bool PicaCore::TakeCalledLists(Memory::MemorySystem& memory, const u8* bytes, u3
         }
         // The registers after it, one after the other. Those followed are picked out first:
         // a jump among them moves the walk, and the rest are still the old list's.
-        if (!RunHasScanSlot(id + 1, id + have) &&
+        if (!RunHasScanSlot(id + 1, id + have) && !RunHasFbSlot(id + 1, id + have) &&
             !(follow_draws && RunHasVertexSlot(id + 1, id + have))) [[likely]] {
             continue;
         }
@@ -6449,7 +6539,8 @@ bool PicaCore::TakeCalledLists(Memory::MemorySystem& memory, const u8* bytes, u3
         u32 found_count = 0;
         for (u32 i = 0; i < have && id + 1 + i < RegsInternal::NUM_REGS; i++) {
             const s8 slot = SCAN_SLOTS[id + 1 + i];
-            if (slot >= 0 && (slot < SCAN_VERTEX || follow_draws) && found_count < found.size()) {
+            if (slot >= 0 && (slot < SCAN_VERTEX || slot >= SCAN_FB || follow_draws) &&
+                found_count < found.size()) {
                 found[found_count++] = {id + 1 + i, head[first + i]};
             }
         }

@@ -178,7 +178,7 @@
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="16dp"
-                app:constraint_referenced_ids="application_settings,cheats,insert_cartridge_button,compress_decompress,delete_cache"
+                app:constraint_referenced_ids="application_settings,mods,cheats,insert_cartridge_button,compress_decompress,delete_cache"
                 app:flow_horizontalAlign="start"
                 app:flow_horizontalBias="0"
                 app:flow_horizontalGap="8dp"
@@ -197,6 +197,14 @@
                 android:layout_marginStart="8dp"
                 android:contentDescription="@string/application_settings"
                 android:text="@string/application_settings" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/mods"
+                style="@style/Widget.Material3.Button.TonalButton.Icon"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:contentDescription="@string/mods"
+                android:text="@string/mods" />
 
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/cheats"

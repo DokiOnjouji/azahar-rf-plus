@@ -53,6 +53,7 @@ import org.citra.citra_emu.adapters.GameAdapter.GameViewHolder
 import org.citra.citra_emu.databinding.CardGameBinding
 import org.citra.citra_emu.databinding.DialogShortcutBinding
 import org.citra.citra_emu.features.cheats.ui.CheatsFragmentDirections
+import org.citra.citra_emu.fragments.ModsFragmentDirections
 import org.citra.citra_emu.features.settings.ui.SettingsActivity
 import org.citra.citra_emu.features.settings.utils.SettingsFile
 import org.citra.citra_emu.fragments.IndeterminateProgressDialogFragment
@@ -627,6 +628,15 @@ class GameAdapter(
                 }
                 .show()
 
+            bottomSheetDialog.dismiss()
+        }
+
+        bottomSheetView.findViewById<MaterialButton>(R.id.mods).setOnClickListener {
+            val action = ModsFragmentDirections.actionGlobalModsFragment(
+                holder.game.titleId,
+                holder.game.title
+            )
+            view.findNavController().navigate(action)
             bottomSheetDialog.dismiss()
         }
 

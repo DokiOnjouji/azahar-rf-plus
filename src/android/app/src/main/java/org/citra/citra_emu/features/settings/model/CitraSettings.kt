@@ -164,6 +164,7 @@ class CitraSettings {
         const val SECTION_PERFORMANCE_OVERLAY = "Performance Overlay"
         const val SECTION_STORAGE = "Storage"
         const val SECTION_MISC = "Miscellaneous"
+        const val SECTION_MODS = "Mods"
 
         // TODO: Move these in with the other setting keys in GenerateSettingKeys.cmake
         const val PREF_FIRST_APP_LAUNCH = "FirstApplicationLaunch"

@@ -15,7 +15,9 @@
 #include "common/string_util.h"
 #include "common/swap.h"
 #include "core/core.h"
+#include "core/file_sys/bundled_mods.h"
 #include "core/file_sys/ncch_container.h"
+#include "core/file_sys/patch.h"
 #include "core/file_sys/title_metadata.h"
 #include "core/hle/kernel/kernel.h"
 #include "core/hle/kernel/process.h"
@@ -152,9 +154,16 @@ ResultStatus AppLoader_NCCH::LoadExec(std::shared_ptr<Kernel::Process>& process)
         codeset->RODataSegment().size =
             overlay_ncch->exheader_header.codeset_info.ro.num_max_pages * Memory::CITRA_PAGE_SIZE;
 
+        // The app's built-in mod chosen for this game, if it fits this game's version: its .bss
+        // for the patch's own state, its code patch, its display rate
+        const FileSys::BundledMods::Use mod =
+            FileSys::BundledMods::Begin(program_id, overlay_ncch->exheader_header);
+        const u32 bss_size =
+            std::max(overlay_ncch->exheader_header.codeset_info.bss_size, mod.bss_size);
+
         // TODO(yuriks): Not sure if the bss size is added to the page-aligned .data size or just
         //               to the regular size. Playing it safe for now.
-        u32 bss_page_size = (overlay_ncch->exheader_header.codeset_info.bss_size + 0xFFF) & ~0xFFF;
+        u32 bss_page_size = (bss_size + 0xFFF) & ~0xFFF;
         code.resize(code.size() + bss_page_size, 0);
 
         codeset->DataSegment().offset =
@@ -165,8 +174,11 @@ ResultStatus AppLoader_NCCH::LoadExec(std::shared_ptr<Kernel::Process>& process)
                 Memory::CITRA_PAGE_SIZE +
             bss_page_size;
 
-        // Apply patches now that the entire codeset (including .bss) has been allocated
-        const ResultStatus patch_result = overlay_ncch->ApplyCodePatch(code);
+        // Apply patches now that the entire codeset (including .bss) has been allocated: the
+        // built-in mod's in place of the user's patch files (both would patch the same code)
+        const ResultStatus patch_result = !mod.ips.empty()
+                                              ? FileSys::Patch::ApplyIpsPatch(mod.ips, code)
+                                              : overlay_ncch->ApplyCodePatch(code);
         if (patch_result != ResultStatus::Success && patch_result != ResultStatus::ErrorNotUsed)
             return patch_result;
 

@@ -42,6 +42,7 @@ import org.citra.citra_emu.features.settings.model.BooleanSetting
 import org.citra.citra_emu.features.settings.model.CitraSettings
 import org.citra.citra_emu.features.settings.model.GraphicsAPI
 import org.citra.citra_emu.features.settings.model.IntSetting
+import org.citra.citra_emu.features.settings.model.StringSetting
 import org.citra.citra_emu.features.settings.model.TextureFilter
 import org.citra.citra_emu.features.settings.utils.SettingsFile
 import org.citra.citra_emu.fragments.EmulationFragment
@@ -49,6 +50,7 @@ import org.citra.citra_emu.fragments.MessageDialogFragment
 import org.citra.citra_emu.model.Game
 import org.citra.citra_emu.ui.main.MainActivity
 import org.citra.citra_emu.utils.BuildUtil
+import org.citra.citra_emu.utils.BundledMods
 import org.citra.citra_emu.utils.CitraDirectoryUtils
 import org.citra.citra_emu.utils.DirectoryInitialization
 import org.citra.citra_emu.utils.EmulationLifecycleUtil
@@ -266,6 +268,16 @@ class EmulationActivity : AppCompatActivity() {
             NativeLibrary.reloadSettings()
             showAnime4kDialog()
         }
+
+        // The display at the emulated one's rate: 60 Hz as set in onCreate, 120 Hz where the
+        // game's built-in frame-rate mod has the emulated display refresh twice as often: left
+        // at 60 Hz, a 120 Hz screen showed only every other image
+        val mod = BundledMods.find(
+            this,
+            gameId,
+            CitraSettings.activeSettings.get(StringSetting.FPS_MOD)
+        )
+        RefreshRateUtil.enforceRefreshRate(this, hz = 60f * (mod?.refresh ?: 1))
     }
 
     // On some devices, the system bars will not disappear on first boot or after some

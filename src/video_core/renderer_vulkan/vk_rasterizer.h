@@ -181,16 +181,19 @@ private:
      * A scene whose solid draws hardly hide each other (Luigi's Mansion: Dark Moon: a dozen
      * such draws over a seventh of the screen) is left as it is by the turns.
      *
-     * OFF unless asked for (DepthFirstByTurns in debug.azahar.experiment5, or AlwaysDepthFirst
-     * to do it for every run without measuring): with Mesa's Turnip on an Adreno 650 the GPU
-     * hangs within seconds when both of Monster Hunter 4's scene passes are drawn with it (the
-     * game draws its scene twice; TwinPassRule usually leaves the second out, and then nothing
-     * hangs). Four runs of four, none without depth first. It is the driver's known hang of
-     * the vertex stage (kernel: "GPU hang detected", CP, PC, VFD, VPC, SP and HLSQ busy),
-     * which is rare otherwise; drawing depth first makes long runs of draws that share one
-     * program, and the hang comes at a change of program after such draws. Until that hang is
-     * understood this stays out: a few percent of GPU time do not weigh up a lost device.
-     * NoDepthFirst overrides both. Variants and measuring aids: Common::TraceMarkers::Experiment5.
+     * ON only with the app's own Turnip from v21 on (Instance::OwnDriverVersion), where the
+     * turns decide target by target; elsewhere only if asked for (DepthFirstByTurns in
+     * debug.azahar.experiment5, or AlwaysDepthFirst to do it for every run without measuring).
+     * With Mesa's Turnip on an Adreno 650 the GPU hung within seconds when both of Monster
+     * Hunter 4's scene passes were drawn with it (the game draws its scene twice; TwinPassRule
+     * usually leaves the second out): the driver's hang of the vertex stage (kernel: "GPU hang
+     * detected", CP, PC, VFD, VPC, SP and HLSQ busy), rare otherwise. Drawing depth first makes
+     * long runs of draws that share one program and differ in their descriptors, and the GPU
+     * stops on two such draws in a row. Driver v21 gives every draw that keeps its program the
+     * vertex shader's state group again, which cures it (tu6_draw_common in the driver's tree;
+     * 480 s clean against a hang within 4 s, 2026-11-28). Any other Turnip still hangs, and
+     * no other driver has been tried: hence the version. NoDepthFirst turns it off everywhere.
+     * Variants and measuring aids: Common::TraceMarkers::Experiment5.
      *
      * Draws held back are recorded when their pass ends, and a submission ends it: that is why
      * Scheduler::SubmitExecution marks the state as unset only after its callbacks have run.
@@ -213,7 +216,10 @@ private:
     /// otherwise (after what was held, if it ends a run)
     void HoldOrRecord(HeldDraw& draw);
     /// Has the draw's depth drawn first, if the two pipelines that takes are built
-    void MakeDepthFirst(HeldDraw& draw);
+    bool MakeDepthFirst(HeldDraw& draw);
+    /// Depth is drawn first without being asked for: the app's own driver, from the version on
+    /// that does not hang with it
+    bool depth_first_by_default{};
     /// Records a draw: for its depth alone, or as it is in the game's order
     void RecordHeld(const HeldDraw& draw, bool first);
 

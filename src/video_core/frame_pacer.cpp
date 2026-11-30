@@ -244,10 +244,18 @@ void FramePacer::NoteDisplayed(u32 present_id, u64 display_time_ns, s64 margin_n
     }
 }
 
+void FramePacer::SetImagePeriod(double nanoseconds) {
+    std::scoped_lock lock{mutex};
+    image_period = nanoseconds > 0 ? nanoseconds : VBLANK_PERIOD;
+}
+
 u64 FramePacer::Schedule(u32 present_id, u64 vblank, Clock::time_point now) {
     const u32 experiments = Common::TraceMarkers::Experiments();
 
     std::scoped_lock lock{mutex};
+    if (image_period <= 0) {
+        image_period = VBLANK_PERIOD;
+    }
     if (!can_schedule || period <= 0 || last_display == 0 || now - last_report > STALE_AFTER) {
         ResetLocked();
         return 0;
@@ -256,11 +264,11 @@ u64 FramePacer::Schedule(u32 present_id, u64 vblank, Clock::time_point now) {
     handed_over_at[present_id % handed_over_at.size()] = HandedOver{present_id, handed_over};
 
     // One emulated VBlank per refresh, or per whole number of refreshes on a faster display
-    const double refreshes_per_vblank = std::max(1.0, std::round(VBLANK_PERIOD / period));
+    const double refreshes_per_vblank = std::max(1.0, std::round(image_period / period));
     const double locked_step = refreshes_per_vblank * period;
-    locked = std::abs(VBLANK_PERIOD / locked_step - 1.0) < MAX_RATE_DIFFERENCE &&
+    locked = std::abs(image_period / locked_step - 1.0) < MAX_RATE_DIFFERENCE &&
              !(experiments & Common::TraceMarkers::NoDisplayRateLock);
-    const double step = locked ? locked_step : VBLANK_PERIOD;
+    const double step = locked ? locked_step : image_period;
 
     // Images are not handed over evenly. The one that comes latest of the recent ones is to
     // have the minimum lead and a margin. The margin shrinks slowly while that holds.
@@ -346,7 +354,7 @@ u64 FramePacer::Schedule(u32 present_id, u64 vblank, Clock::time_point now) {
         const double limit = std::abs(error) > period ? MAX_CATCH_UP : MAX_CORRECTION;
         const double correction =
             overloaded ? 0.0 : std::clamp(-error * CORRECTION_GAIN, -limit, limit);
-        speed_scale.store(VBLANK_PERIOD / locked_step * (1.0 + correction),
+        speed_scale.store(image_period / locked_step * (1.0 + correction),
                           std::memory_order_relaxed);
     } else {
         speed_scale.store(1.0, std::memory_order_relaxed);

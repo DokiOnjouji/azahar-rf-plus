@@ -215,11 +215,15 @@ void Draw(const Pica::RegsInternal& regs, bool hardware_shader, bool is_indexed,
                        static_cast<u32>(lighting.config0.bump_mode.Value()),
                        lighting.config0.enable_shadow.Value(), Raw(lighting.config0),
                        lighting.config1.raw);
+    if (num_lights != 0) {
+        out += fmt::format(" ga={:06X}", Raw(lighting.global_ambient));
+    }
     for (u32 i = 0; i < num_lights; i++) {
         const auto& light = lighting.light[i];
-        out += fmt::format(" L{}[s0={:06X} s1={:06X} d={:06X} a={:06X} c={:X}]", i,
-                           Raw(light.specular_0), Raw(light.specular_1), Raw(light.diffuse),
-                           Raw(light.ambient), Raw(light.config) & 0xF);
+        out += fmt::format(" L{}[s0={:06X} s1={:06X} d={:06X} a={:06X} c={:X} p={:04X},{:04X},{:04X}]",
+                           i, Raw(light.specular_0), Raw(light.specular_1), Raw(light.diffuse),
+                           Raw(light.ambient), Raw(light.config) & 0xF, light.x.Value(),
+                           light.y.Value(), light.z.Value());
     }
 
     const auto textures = tex.GetTextures();

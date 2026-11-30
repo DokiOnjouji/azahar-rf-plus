@@ -234,6 +234,13 @@ public:
         return driver_id;
     }
 
+    /// Which of the app's own Turnip drivers is in use, 0 if it is another driver: the number
+    /// the driver gives in its info string (" azahar-vN"). From 21 on it has the cure for the
+    /// Adreno 650's hang at runs of draws that share a program.
+    u32 OwnDriverVersion() const {
+        return own_driver_version;
+    }
+
     /// Returns the current driver version provided in Vulkan-formatted version numbers.
     u32 GetDriverVersion() const {
         return properties.driverVersion;
@@ -354,6 +361,7 @@ protected:
     vk::PhysicalDeviceProperties properties;
     vk::PhysicalDeviceFeatures features;
     vk::DriverIdKHR driver_id;
+    u32 own_driver_version{};
     DebugCallback debug_callback;
     std::string vendor_name;
     VmaAllocator allocator{};

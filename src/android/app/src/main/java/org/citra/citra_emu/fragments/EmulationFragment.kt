@@ -520,6 +520,11 @@ class EmulationFragment :
                             binding.drawerLayout.setDrawerLockMode(
                                 EmulationMenuSettings.drawerLockMode
                             )
+                            // A built-in mod chosen for this game but left out at boot
+                            val notice = NativeLibrary.takeBundledModNotice()
+                            if (notice.isNotEmpty()) {
+                                Toast.makeText(requireContext(), notice, Toast.LENGTH_LONG).show()
+                            }
                         }
                     }
                 }

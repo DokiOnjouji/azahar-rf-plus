@@ -599,6 +599,11 @@ struct Values {
     SwitchableSetting<TextureFilter> texture_filter{TextureFilter::NoFilter, Keys::texture_filter};
     SwitchableSetting<TextureSampling> texture_sampling{TextureSampling::GameControlled,
                                                         Keys::texture_sampling};
+    /// How many times as often as the 3DS's the emulated display refreshes: 1 (60 Hz) or 2
+    /// (120 Hz, for frame-rate patches that run a game at twice its rate)
+    /// The app's built-in frame-rate mod chosen for a game (its folder name, empty: none), set per
+    /// game on the Mods screen; see FileSys::BundledMods
+    Setting<std::string> fps_mod{"", Keys::fps_mod};
     SwitchableSetting<u16, true> delay_game_render_thread_us{0, 0, 65000,
                                                              Keys::delay_game_render_thread_us};
     SwitchableSetting<bool> simulate_3ds_gpu_timings{false, Keys::simulate_3ds_gpu_timings};

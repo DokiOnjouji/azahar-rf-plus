@@ -90,6 +90,24 @@
         app:destination="@id/cheatsFragment" />
 
     <fragment
+        android:id="@+id/modsFragment"
+        android:name="org.citra.citra_emu.fragments.ModsFragment"
+        android:label="ModsFragment" >
+        <argument
+            android:name="titleId"
+            app:argType="long"
+            android:defaultValue="-1L" />
+        <argument
+            android:name="gameTitle"
+            app:argType="string"
+            android:defaultValue="" />
+    </fragment>
+
+    <action
+        android:id="@+id/action_global_modsFragment"
+        app:destination="@id/modsFragment" />
+
+    <fragment
         android:id="@+id/driverManagerFragment"
         android:name="org.citra.citra_emu.fragments.DriverManagerFragment"
         android:label="DriverManagerFragment" />
