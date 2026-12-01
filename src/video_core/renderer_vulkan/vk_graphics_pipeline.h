@@ -11,6 +11,7 @@
 #include <unordered_map>
 #include "common/hash.h"
 #include "common/thread_worker.h"
+#include "common/unique_function.h"
 #include "video_core/pica/regs_pipeline.h"
 #include "video_core/pica/regs_rasterizer.h"
 #include "video_core/rasterizer_cache/pixel_format.h"
@@ -308,6 +309,34 @@ struct PipelineInfo : Common::HashableStruct<StaticPipelineInfo> {
     [[nodiscard]] u16 GetFinalColorWriteMask(const Instance& instance);
 };
 
+/// While a game runs, the shader and pipeline builds that nothing waits for give way to every
+/// other thread (idle scheduling) and keep to the slowest cores where the system lets the app
+/// use them: a burst of them, which a new scene with cold caches brings, was seen to take the
+/// cores the emulation thread wanted (Kid Icarus: Uprising on an Adreno 722 device, 4 frames of
+/// 25 to 38 ms in 90 s, the emulation thread ready without a core for up to 10 ms; the workers
+/// are made on the emulation thread and had its cores). They come later for it, and a draw
+/// that cannot be left out still has its build done at once, ahead of others. While caches
+/// load nothing is held back. Off with `debug.azahar.experiment5` 32768.
+void SetBackgroundBuildsThrottled(bool throttled);
+
+/// Called by a build or compile worker at the start of each job: puts the thread where
+/// SetBackgroundBuildsThrottled says when `background` (nothing waits for the job), on all cores
+/// otherwise. `normal_nice` is the thread's priority when not held back.
+void PlaceBuildWorker(bool background, int normal_nice = 0);
+
+/// The calling thread as build workers are known by (0 where threads are not placed): what a
+/// shader, a pipeline part and a pipeline note of the thread that is building them
+int BuilderId();
+
+/// Lets the worker of that id, if it is held back, run as on all cores until its next job:
+/// called where a draw, or a build a draw waits for, comes to wait for a pipeline, a shader or a
+/// pipeline part that the worker has in hand, which would otherwise come as late as everything
+/// held back (waits of 36 and 38 ms were seen where a draw's pipeline waited for held-back
+/// shader compiles). Only that worker: letting all of them go at every such wait, 50 times in a
+/// minute and a half of a new scene, had them take the emulation thread's cores again. Does
+/// nothing on a held-back worker that is not itself on a waiting draw's errand.
+void LetBuilderGo(int builder);
+
 struct Shader : public Common::AsyncHandle {
     explicit Shader(const Instance& instance);
     explicit Shader(const Instance& instance, vk::ShaderStageFlagBits stage, std::string code);
@@ -317,9 +346,21 @@ struct Shader : public Common::AsyncHandle {
         return module;
     }
 
+    /// Runs `compile` unless a thread has taken it before; returns whether it was run here. A
+    /// shader is queued for a worker, and a build that needs it before a worker has begun on it
+    /// compiles it itself (a draw that has to be shown waits for that build, and the workers'
+    /// list is long just then and they are held back).
+    bool CompileIfUnclaimed();
+
     vk::ShaderModule module;
     vk::Device device;
     std::string program;
+    /// What compiles the shader and marks it done, where whoever needs it first may do that;
+    /// set before the shader is given to a worker or a pipeline
+    Common::UniqueFunction<void> compile;
+    std::atomic_flag compile_claimed;
+    /// The thread compiling it (BuilderId), 0 while none is
+    std::atomic<int> builder{0};
 };
 
 /// A part of a pipeline that the driver builds and keeps on its own where it can
@@ -330,6 +371,8 @@ struct PipelinePart {
     /// Held by the thread that builds the part; whoever else needs it waits here
     std::mutex build_mutex;
     std::atomic_bool is_built{false};
+    /// The thread that builds it (BuilderId), for LetBuilderGo
+    std::atomic<int> builder{0};
     vk::UniquePipeline pipeline;
 };
 
@@ -408,6 +451,8 @@ private:
     bool is_pending{};
     /// Set by whoever builds the pipeline after it was queued: a worker, or a thread waiting
     std::atomic_flag build_claimed;
+    /// The thread that builds it (BuilderId), for LetBuilderGo
+    std::atomic<int> builder{0};
 
     /// For the log of what it took to get the pipeline, in profiling builds: when the first
     /// draw asked for it, when its build was queued, and the draws left out in between

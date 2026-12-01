@@ -99,9 +99,17 @@ public:
     Pica::Shader::Generator::ExtraVSConfig CalcExtraConfig(
         const Pica::Shader::Generator::PicaVSConfig& config);
 
-    /// Binds a PICA decompiled vertex shader
-    bool UseProgrammableVertexShader(const Pica::RegsInternal& regs, Pica::ShaderSetup& setup,
-                                     const VertexLayout& layout, bool wide_top_screen);
+    /// What a draw can do about its PICA vertex program: draw with the shader made from it, be
+    /// left out while a worker writes that shader's source, or have its vertices shaded on
+    /// the CPU (no shader can be made from the program)
+    enum class VertexShaderUse { Usable, Pending, Unusable };
+
+    /// Binds a PICA decompiled vertex shader. With `in_background` a shader that is new has
+    /// its source written by a worker, and Pending is returned until that is done.
+    VertexShaderUse UseProgrammableVertexShader(const Pica::RegsInternal& regs,
+                                                Pica::ShaderSetup& setup,
+                                                const VertexLayout& layout, bool wide_top_screen,
+                                                bool in_background);
 
     /// Binds a passthrough vertex shader
     void UseTrivialVertexShader(bool wide_top_screen);
@@ -202,6 +210,23 @@ private:
     /// Returns true when the disk data can be used by the current driver
     bool IsCacheValid(std::span<const u8> cache_data) const;
 
+    /// Sets driver_identity and driver_key from what the driver says of itself and the content
+    /// of its library
+    void IdentifyDriver();
+
+    /// The file of the title's driver pipeline cache for the driver in use
+    std::string GetDriverCachePath(u64 program_id) const;
+
+    /// The file of the title's driver pipeline cache from before the files were kept per driver
+    std::string GetLegacyDriverCachePath(u64 program_id) const;
+
+    /// Writes the driver's data headed by the driver's identity, through a file next to it that
+    /// is moved into place. Returns true on success.
+    bool WriteDriverCacheFile(const std::string& path, std::span<const u8> driver_data) const;
+
+    /// Leaves the title the files of the drivers that wrote theirs last, MAX_DRIVER_CACHES of them
+    void PruneDriverCaches(u64 program_id) const;
+
     /// Create pipeline cache directories. Returns true on success.
     bool EnsureDirectories() const;
 
@@ -227,6 +252,14 @@ private:
     /// The size of the driver's cache as the file holds it: what was loaded from it or last
     /// written to it (under the mutex). A cache of that size is not written again.
     std::size_t driver_cache_stored_size{};
+    /// The driver the driver's pipeline cache files are for, in full: what the driver says of
+    /// itself (ids, version, pipeline cache UUID, name, build info) and the size and content hash
+    /// of the library that builds the pipelines. It heads each file and must match in full for
+    /// the file to be taken, so that two drivers that give the same version (or the same UUID)
+    /// never get each other's data. Its hash names the files, one per driver and title, so that
+    /// a change of driver no longer deletes the other driver's cache.
+    std::string driver_identity;
+    u64 driver_key{};
     /// Pipelines requested since the driver's cache was last stored, and when the first came
     u32 unsaved_pipelines{};
     std::chrono::steady_clock::time_point first_unsaved_pipeline{};

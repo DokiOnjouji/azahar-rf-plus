@@ -85,7 +85,8 @@ void ShaderDiskCache::Init(const std::atomic_bool& stop_loading,
 
 std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseProgrammableVertexShader(
     const Pica::RegsInternal& regs, Pica::ShaderSetup& setup, const VertexLayout& layout,
-    bool wide_top_screen) {
+    bool wide_top_screen, bool in_background, bool& pending) {
+    pending = false;
 
     PicaVSConfig config{regs, setup};
     config.state.wide_top_screen = wide_top_screen;
@@ -107,6 +108,132 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseProgrammableVer
     const u32 variant = Common::TraceMarkers::Experiments() & Common::TraceMarkers::DumpShaders;
     if (variant != 0) {
         config_hash = Common::HashCombine(config_hash, u64{variant});
+    }
+
+    if (in_background &&
+        (Common::TraceMarkers::Experiments5() & Common::TraceMarkers::VertexSourcesWhileDrawing) ==
+            0) {
+        if (const auto known = programmable_vertex_map.find(config_hash);
+            known != programmable_vertex_map.end()) {
+            Shader* const shader{known->second};
+            if (!shader) {
+                LOG_ERROR(Render_Vulkan, "Failed to retrieve programmable vertex shader");
+                return {};
+            }
+            return std::make_pair(config_hash, shader);
+        }
+        if (failed_vertex_configs.contains(config_hash)) {
+            return {};
+        }
+        const auto [iter_generation, started] = vertex_generations.try_emplace(config_hash);
+        if (!started) {
+            // The worker's result, taken when it is there
+            const std::shared_ptr<VertexGeneration> generation = iter_generation->second;
+            switch (generation->state.load(std::memory_order_acquire)) {
+            case VertexGeneration::Running:
+                pending = true;
+                return {};
+            case VertexGeneration::Failed:
+                vertex_generations.erase(iter_generation);
+                failed_vertex_configs.insert(config_hash);
+                return {};
+            default:
+                break;
+            }
+            Shader* const shader{generation->shader};
+            vertex_generations.erase(iter_generation);
+            programmable_vertex_map.insert_or_assign(config_hash, shader);
+            return std::make_pair(config_hash, shader);
+        }
+
+        LOG_NEW_OBJECT(Render_Vulkan, "New VS config {:016X}", config_hash);
+        // The source is made from the program's code and operand descriptors and from the
+        // configuration, nothing else of the setup: the worker gets a copy of those, as the game
+        // goes on writing the setup
+        auto generation = std::make_shared<VertexGeneration>();
+        iter_generation->second = generation;
+        auto program_copy = std::make_shared<Pica::ShaderSetup>();
+        program_copy->UpdateProgramCode(setup.GetProgramCode(), setup.GetBiggestProgramSize());
+        program_copy->UpdateSwizzleData(setup.GetSwizzleData(), setup.GetBiggestSwizzleSize());
+        const ExtraVSConfig extra_config = parent.CalcExtraConfig(config);
+        const vk::Device device = parent.instance.GetDevice();
+        parent.shader_workers.QueueWork([this, generation = std::move(generation),
+                                         program_copy = std::move(program_copy), config,
+                                         extra_config, config_hash, variant, device,
+                                         queued = ShaderTiming::Clock::now()] {
+            PlaceBuildWorker(true);
+            CITRA_HITCH_SCOPE(ShaderCompile);
+            Common::HashableString program;
+            {
+                CITRA_TRACE_SCOPE("Vulkan::GenerateVS");
+                [[maybe_unused]] const auto generate_start = ShaderTiming::Clock::now();
+                program = Common::HashableString(
+                    GLSL::GenerateVertexShader(*program_copy, config, extra_config));
+                LOG_SHADER_TIMING("VS generated: {:.2f} ms by a worker on core {}, {} characters, "
+                                  "queued {:.1f} ms before",
+                                  ShaderTiming::MsSince(generate_start),
+                                  ShaderTiming::CurrentCore(), std::string_view{program}.size(),
+                                  ShaderTiming::MsBetween(queued, generate_start));
+            }
+            if (program.empty()) {
+                LOG_ERROR(Render_Vulkan, "Failed to retrieve programmable vertex shader");
+                generation->state.store(VertexGeneration::Failed, std::memory_order_release);
+                return;
+            }
+            u64 spirv_id = program.Hash();
+            if (variant != 0) {
+                spirv_id = Common::HashCombine(spirv_id, u64{variant});
+            }
+            Shader* shader{};
+            bool new_program{};
+            {
+                // Another configuration may have given the same source, on another worker
+                std::scoped_lock lock{vertex_program_mutex};
+                const auto [iter_prog, inserted] =
+                    programmable_vertex_cache.try_emplace(spirv_id, parent.instance);
+                shader = &iter_prog->second;
+                new_program = inserted;
+                if (variant == 0) {
+                    AppendVSConfigProgram(vs_cache, config, *program_copy, config_hash, spirv_id);
+                }
+            }
+            // From here the drawing thread may take the shader, and this lets go of the record
+            generation->shader = shader;
+            generation->state.store(VertexGeneration::Done, std::memory_order_release);
+            if (!new_program) {
+                return;
+            }
+
+            LOG_NEW_OBJECT(Render_Vulkan, "New VS SPIRV {:016X}", spirv_id);
+            // (For a build that comes to wait for the shader: LetBuilderGo)
+            shader->builder.store(BuilderId(), std::memory_order_relaxed);
+            CITRA_TRACE_SCOPE("Vulkan::CompileVS");
+            CITRA_TRACE_COUNT(ShaderCompiles);
+            [[maybe_unused]] const auto compile_start = ShaderTiming::Clock::now();
+            auto spirv = CompileGLSL(program, vk::ShaderStageFlagBits::eVertex);
+            [[maybe_unused]] const auto module_start = ShaderTiming::Clock::now();
+#ifdef CITRA_ENABLE_TRACE_MARKERS
+            if (variant & Common::TraceMarkers::DumpShaders) {
+                const std::string_view source{program};
+                VideoCore::FrameStateDump::SaveFile(fmt::format("vs-{:016X}.glsl", spirv_id),
+                                                    source.data(), source.size());
+                VideoCore::FrameStateDump::SaveFile(fmt::format("vs-{:016X}.spv", spirv_id),
+                                                    spirv.data(), spirv.size() * sizeof(u32));
+            }
+#endif
+            if (variant == 0) {
+                AppendVSSPIRV(vs_cache, spirv, spirv_id);
+            }
+            shader->module = CompileSPV(spirv, device);
+            LOG_SHADER_TIMING("VS compiled: glslang {:.1f} ms, module {:.2f} ms, on core {}, "
+                              "queued {:.1f} ms before",
+                              ShaderTiming::MsBetween(compile_start, module_start),
+                              ShaderTiming::MsSince(module_start), ShaderTiming::CurrentCore(),
+                              ShaderTiming::MsBetween(queued, compile_start));
+            shader->MarkDone();
+        });
+        pending = true;
+        return {};
     }
 
     const auto [iter_config, new_config] = programmable_vertex_map.try_emplace(config_hash);
@@ -135,6 +262,9 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseProgrammableVer
             spirv_id = Common::HashCombine(spirv_id, u64{variant});
         }
 
+        // (Workers that write sources may be at these too, if the way of doing it was changed
+        // while a game runs)
+        std::unique_lock program_lock{vertex_program_mutex};
         auto [iter_prog, new_program] =
             programmable_vertex_cache.try_emplace(spirv_id, parent.instance);
         auto& shader = iter_prog->second;
@@ -146,6 +276,8 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseProgrammableVer
             const vk::Device device = parent.instance.GetDevice();
             parent.shader_workers.QueueWork([device, &shader, this, spirv_id, variant,
                                              queued = ShaderTiming::Clock::now()] {
+                PlaceBuildWorker(true);
+                shader.builder.store(BuilderId(), std::memory_order_relaxed);
                 CITRA_TRACE_SCOPE("Vulkan::CompileVS");
                 CITRA_HITCH_SCOPE(ShaderCompile);
                 CITRA_TRACE_COUNT(ShaderCompiles);
@@ -320,9 +452,10 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFragmentShader(
     if (new_shader) {
         LOG_NEW_OBJECT(Render_Vulkan, "New FS config {:016X}", fs_config_hash);
 
-        parent.shader_workers.QueueWork([fs_config, user, this, &shader, fs_config_hash, variant,
-                                         legacy_rounding, full_combiners, legacy_lights,
-                                         queued = ShaderTiming::Clock::now()]() {
+        // Compiled by a worker, or by the build of a pipeline that needs it before a worker has
+        // come to it (Shader::CompileIfUnclaimed)
+        shader.compile = [fs_config, user, this, &shader, fs_config_hash, variant, legacy_rounding,
+                          full_combiners, legacy_lights, queued = ShaderTiming::Clock::now()]() {
             CITRA_TRACE_SCOPE("Vulkan::CompileFS");
             CITRA_HITCH_SCOPE(ShaderCompile);
             CITRA_TRACE_COUNT(ShaderCompiles);
@@ -370,6 +503,10 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFragmentShader(
                                     .fs_config = fs_config};
                 AppendFSConfig(fs_cache, entry, fs_config_hash);
             }
+        };
+        parent.shader_workers.QueueWork([&shader] {
+            PlaceBuildWorker(true);
+            shader.CompileIfUnclaimed();
         });
     }
 
@@ -405,6 +542,8 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFixedGeometrySh
             LOG_NEW_OBJECT(Render_Vulkan, "New GS config {:016X}", gs_config_hash);
 
             parent.shader_workers.QueueWork([gs_config, this, &shader, gs_config_hash]() {
+                PlaceBuildWorker(true);
+                shader.builder.store(BuilderId(), std::memory_order_relaxed);
                 CITRA_TRACE_SCOPE("Vulkan::CompileGS");
                 CITRA_HITCH_SCOPE(ShaderCompile);
                 CITRA_TRACE_COUNT(ShaderCompiles);

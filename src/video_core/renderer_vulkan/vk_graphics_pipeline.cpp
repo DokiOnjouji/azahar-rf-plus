@@ -2,9 +2,17 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#include <atomic>
 #include <boost/container/static_vector.hpp>
 #ifdef __ANDROID__
+#include <algorithm>
+#include <array>
 #include <cerrno>
+#include <fstream>
+#include <mutex>
+#include <optional>
+#include <vector>
+#include <sched.h>
 #include <sys/resource.h>
 #include <unistd.h>
 #endif
@@ -111,7 +119,256 @@ void RunAheadOfOtherBuilds() {
 #endif
 }
 
+std::atomic_bool background_builds_throttled{false};
+
+#ifdef __ANDROID__
+struct BuildCores {
+    cpu_set_t all;
+    cpu_set_t slowest;
+    bool has_slowest;
+};
+
+/// All cores, and those of the slowest cluster where the cores are not all alike
+BuildCores FindBuildCores() {
+    std::vector<long> max_freqs;
+    for (int cpu = 0; cpu < CPU_SETSIZE; cpu++) {
+        std::ifstream file{
+            fmt::format("/sys/devices/system/cpu/cpu{}/cpufreq/cpuinfo_max_freq", cpu)};
+        long max_freq{};
+        if (!(file >> max_freq)) {
+            break;
+        }
+        max_freqs.push_back(max_freq);
+    }
+    BuildCores cores{};
+    CPU_ZERO(&cores.all);
+    CPU_ZERO(&cores.slowest);
+    if (max_freqs.empty()) {
+        return cores;
+    }
+    const long slowest = *std::ranges::min_element(max_freqs);
+    for (std::size_t cpu = 0; cpu < max_freqs.size(); cpu++) {
+        CPU_SET(cpu, &cores.all);
+        if (max_freqs[cpu] == slowest) {
+            CPU_SET(cpu, &cores.slowest);
+        }
+    }
+    cores.has_slowest = CPU_COUNT(&cores.slowest) < CPU_COUNT(&cores.all);
+    return cores;
+}
+
+const BuildCores& Cores() {
+    static const BuildCores cores = FindBuildCores();
+    return cores;
+}
+
+/// Where a build worker is: as it was made (the workers are made on the emulation thread and so
+/// came to its cores, the fast ones, where every build then competed with it), on all cores, or
+/// held back
+enum class Placement { Unplaced, AsMade, AllCores, HeldBack };
+thread_local Placement placement = Placement::Unplaced;
+
+/// The build workers, each in a place of its own from its first job to its end, so that one a
+/// draw comes to wait for can be let go by the thread that waits (LetBuilderGo). `held` and the
+/// scheduling that goes with it change under the mutex, by the worker itself or by who lets it
+/// go; `let_go` tells the worker at its next job that it is not held back any more.
+struct WorkerPlace {
+    std::atomic<pid_t> tid{0};
+    std::atomic<bool> let_go{false};
+    bool held{false};
+};
+std::array<WorkerPlace, 64> worker_places;
+std::mutex worker_places_mutex;
+
+struct OwnWorkerPlace {
+    WorkerPlace* place{};
+    ~OwnWorkerPlace() {
+        if (place) {
+            std::scoped_lock lock{worker_places_mutex};
+            place->held = false;
+            place->tid.store(0, std::memory_order_relaxed);
+        }
+    }
+};
+thread_local OwnWorkerPlace own_worker_place;
+
+/// The calling worker's place, taken at its first call; null if all are taken (the worker is
+/// then never held back)
+WorkerPlace* OwnPlace() {
+    if (!own_worker_place.place) {
+        std::scoped_lock lock{worker_places_mutex};
+        for (WorkerPlace& candidate : worker_places) {
+            if (candidate.tid.load(std::memory_order_relaxed) == 0) {
+                candidate.held = false;
+                candidate.let_go.store(false, std::memory_order_relaxed);
+                candidate.tid.store(gettid(), std::memory_order_relaxed);
+                own_worker_place.place = &candidate;
+                break;
+            }
+        }
+    }
+    return own_worker_place.place;
+}
+#endif
+
 } // Anonymous namespace
+
+int BuilderId() {
+#ifdef __ANDROID__
+    return static_cast<int>(gettid());
+#else
+    return 0;
+#endif
+}
+
+bool Shader::CompileIfUnclaimed() {
+    if (compile_claimed.test_and_set()) {
+        return false;
+    }
+    // (Only the first caller comes here, so nothing else reads or resets `compile`)
+    if (!compile) {
+        return false;
+    }
+    builder.store(BuilderId(), std::memory_order_relaxed);
+    compile();
+    compile = {};
+    builder.store(0, std::memory_order_relaxed);
+    return true;
+}
+
+void SetBackgroundBuildsThrottled(bool throttled) {
+    if (background_builds_throttled.exchange(throttled, std::memory_order_relaxed) == throttled) {
+        return;
+    }
+#ifdef __ANDROID__
+    LOG_INFO(Render_Vulkan, "Shader and pipeline builds nothing waits for: {}",
+             throttled ? "held back (idle scheduling, the slowest cores where allowed)"
+                       : "on all cores");
+#endif
+}
+
+void PlaceBuildWorker(bool background, [[maybe_unused]] int normal_nice) {
+#ifdef __ANDROID__
+    // The niceness of the threads that are given way to
+    constexpr int BELOW_OTHERS = 10;
+    WorkerPlace* const place = OwnPlace();
+    const Placement wanted =
+        (Common::TraceMarkers::Experiments5() & Common::TraceMarkers::LegacyBuildPlacement)
+            ? Placement::AsMade
+        : background && place && background_builds_throttled.load(std::memory_order_relaxed)
+            ? Placement::HeldBack
+            : Placement::AllCores;
+    static thread_local cpu_set_t made_cores;
+    static thread_local int made_nice = 0;
+    if (placement == Placement::HeldBack && place &&
+        place->let_go.exchange(false, std::memory_order_relaxed)) {
+        // Let go while a draw waited for what it had in hand (LetBuilderGo): it has run as a
+        // worker on all cores since
+        placement = Placement::AllCores;
+    }
+    if (placement == wanted) {
+        return;
+    }
+    const pid_t tid = gettid();
+    if (placement == Placement::Unplaced) {
+        CPU_ZERO(&made_cores);
+        if (sched_getaffinity(0, sizeof(made_cores), &made_cores) != 0) {
+            CPU_ZERO(&made_cores);
+        }
+        errno = 0;
+        const int nice = getpriority(PRIO_PROCESS, static_cast<id_t>(tid));
+        made_nice = errno == 0 ? nice : normal_nice;
+    }
+    const bool first = placement == Placement::Unplaced;
+    placement = wanted;
+    if (first && wanted == Placement::AsMade) {
+        return;
+    }
+
+    // Under the lock, so that a thread that comes to wait for this worker finds it either held
+    // back, scheduling and all, or not
+    std::scoped_lock lock{worker_places_mutex};
+    if (place) {
+        place->held = wanted == Placement::HeldBack;
+        place->let_go.store(false, std::memory_order_relaxed);
+    }
+
+    // The slowest cores only where the system lets the app's threads on them: some devices keep
+    // the app in front to the fast cores (the Adreno 722 device: cores 3 to 7 of 8, cpuset
+    // top-app), and there the whole app shares those. Once refused, not tried again.
+    const BuildCores& cores = Cores();
+    static std::atomic_bool slowest_refused{false};
+    bool on_slowest = false;
+    if (wanted == Placement::HeldBack && cores.has_slowest &&
+        !slowest_refused.load(std::memory_order_relaxed)) {
+        on_slowest = sched_setaffinity(0, sizeof(cores.slowest), &cores.slowest) == 0;
+        if (!on_slowest && !slowest_refused.exchange(true, std::memory_order_relaxed)) {
+            LOG_INFO(Render_Vulkan,
+                     "The slowest cores are not the app's to use here ({}): builds held back "
+                     "on the cores it has",
+                     errno);
+        }
+    }
+    if (!on_slowest) {
+        // All cores as far as the system lets the app have them (it leaves out the others), or
+        // the cores the thread was made with
+        const cpu_set_t& set = wanted == Placement::AsMade ? made_cores : cores.all;
+        if (CPU_COUNT(&set) != 0 && sched_setaffinity(0, sizeof(set), &set) != 0) {
+            LOG_WARNING(Render_Vulkan, "Could not place a build worker: {}", errno);
+        }
+    }
+    // Held back, a worker runs only on a core no ordinary thread wants (SCHED_IDLE): one that
+    // wakes up, the emulation thread above all, takes the core from it at once. A lower nice
+    // value alone still shares the core for a while.
+    const sched_param param{};
+    if (sched_setscheduler(0, wanted == Placement::HeldBack ? SCHED_IDLE : SCHED_OTHER, &param) !=
+        0) {
+        LOG_WARNING(Render_Vulkan, "Could not set a build worker's scheduling: {}", errno);
+    }
+    const int nice = wanted == Placement::AsMade     ? made_nice
+                     : wanted == Placement::HeldBack ? std::max(normal_nice, BELOW_OTHERS)
+                                                     : normal_nice;
+    if (setpriority(PRIO_PROCESS, static_cast<id_t>(tid), nice) != 0) {
+        LOG_WARNING(Render_Vulkan, "Could not set a build worker's priority: {}", errno);
+    }
+#endif
+}
+
+void LetBuilderGo([[maybe_unused]] int builder) {
+#ifdef __ANDROID__
+    if (builder == 0) {
+        return;
+    }
+    // A held-back worker that waits for another is background work itself, unless it was let
+    // go for a waiting draw and is on that draw's errand now
+    if (placement == Placement::HeldBack &&
+        !(own_worker_place.place &&
+          own_worker_place.place->let_go.load(std::memory_order_relaxed))) {
+        return;
+    }
+    std::scoped_lock lock{worker_places_mutex};
+    for (WorkerPlace& place : worker_places) {
+        if (place.tid.load(std::memory_order_relaxed) != builder) {
+            continue;
+        }
+        if (!place.held) {
+            return;
+        }
+        place.held = false;
+        place.let_go.store(true, std::memory_order_relaxed);
+        const pid_t tid = static_cast<pid_t>(builder);
+        const sched_param param{};
+        sched_setscheduler(tid, SCHED_OTHER, &param);
+        setpriority(PRIO_PROCESS, static_cast<id_t>(tid), 0);
+        const BuildCores& cores = Cores();
+        if (CPU_COUNT(&cores.all) != 0) {
+            sched_setaffinity(tid, sizeof(cores.all), &cores.all);
+        }
+        LOG_SHADER_TIMING("A held-back build worker let go: a draw waits for what it has in hand");
+        return;
+    }
+#endif
+}
 
 bool GraphicsPipeline::TryBuild(bool wait_built, bool for_draw) {
     if (for_draw) {
@@ -166,9 +423,11 @@ bool GraphicsPipeline::TryBuild(bool wait_built, bool for_draw) {
     // starts at once (measured: 5 and 16 ms before a worker was free, with fragment stages
     // of 14 and 16 ms to build after that)
     const bool waited_for = wait_built && urgent_worker != worker;
-    (wait_built ? urgent_worker : worker)->QueueWork([this, waited_for] {
+    (wait_built ? urgent_worker : worker)->QueueWork([this, waited_for, wait_built] {
         if (waited_for) {
             RunAheadOfOtherBuilds();
+        } else {
+            PlaceBuildWorker(!wait_built);
         }
         if (!build_claimed.test_and_set()) {
             Build();
@@ -186,6 +445,8 @@ bool GraphicsPipeline::BuildNowOrWait() {
         Build(false, true);
         return true;
     }
+    // A worker has the build: if it is one held back, it is let go for this
+    LetBuilderGo(builder.load(std::memory_order_relaxed));
     WaitDone();
     return false;
 }
@@ -201,6 +462,10 @@ bool GraphicsPipeline::Build(bool fail_on_compile_required, bool for_waiting_dra
     }
     [[maybe_unused]] const auto build_start = ShaderTiming::Clock::now();
     [[maybe_unused]] double shader_wait_ms = 0.0;
+    if (!fail_on_compile_required && !optimize) {
+        // (For a draw that comes to wait for this build: BuildNowOrWait)
+        builder.store(BuilderId(), std::memory_order_relaxed);
+    }
 
     const u32 stride_alignment = instance.GetMinVertexStrideAlignment();
     std::array<vk::VertexInputBindingDescription, MAX_VERTEX_BINDINGS> bindings;
@@ -385,7 +650,13 @@ bool GraphicsPipeline::Build(bool fail_on_compile_required, bool for_waiting_dra
         if (!shader->IsDone()) {
             CITRA_TRACE_SCOPE("Vulkan::WaitShader");
             const auto wait_start = ShaderTiming::Clock::now();
-            shader->WaitDone();
+            // A shader that no worker has begun on is compiled here, not waited for behind
+            // what the workers have before it; one a held-back worker is at has that worker
+            // let go, where this build is one that a draw waits for
+            if (!shader->CompileIfUnclaimed()) {
+                LetBuilderGo(shader->builder.load(std::memory_order_relaxed));
+                shader->WaitDone();
+            }
             shader_wait_ms += ShaderTiming::MsSince(wait_start);
         }
         shader_stages[shader_count++] = vk::PipelineShaderStageCreateInfo{
@@ -476,11 +747,17 @@ bool GraphicsPipeline::Build(bool fail_on_compile_required, bool for_waiting_dra
             const auto part_start = ShaderTiming::Clock::now();
             std::unique_lock lock{part.build_mutex, std::defer_lock};
             if (!fail_on_compile_required) {
-                lock.lock();
+                if (!lock.try_lock()) {
+                    // Another thread builds the part: held back, perhaps
+                    LetBuilderGo(part.builder.load(std::memory_order_relaxed));
+                    lock.lock();
+                }
             } else if (!lock.try_lock()) {
                 return nullptr;
             }
             if (!part.is_built.load(std::memory_order_acquire)) {
+                // (For a build that comes to wait for the part)
+                part.builder.store(BuilderId(), std::memory_order_relaxed);
                 const vk::PipelineDynamicStateCreateInfo part_dynamic = {
                     .dynamicStateCount = static_cast<u32>(states.size()),
                     .pDynamicStates = states.data(),
@@ -662,7 +939,11 @@ bool GraphicsPipeline::Build(bool fail_on_compile_required, bool for_waiting_dra
     MarkDone();
     if (from_parts && parts->optimizer &&
         !(Common::TraceMarkers::Experiments2() & Common::TraceMarkers::KeepPipelinesFromParts)) {
-        parts->optimizer->QueueWork([this] { Build(false, false, true); });
+        parts->optimizer->QueueWork([this] {
+            // The optimizer gives way to everything else at all times (PipelineCache)
+            PlaceBuildWorker(true, 10);
+            Build(false, false, true);
+        });
     }
     return true;
 }

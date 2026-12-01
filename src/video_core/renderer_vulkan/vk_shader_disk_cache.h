@@ -4,8 +4,11 @@
 
 #pragma once
 
+#include <atomic>
+#include <memory>
 #include <mutex>
 #include <optional>
+#include <unordered_map>
 #include <unordered_set>
 #include <tsl/robin_map.h>
 
@@ -31,9 +34,15 @@ public:
     void Init(const std::atomic_bool& stop_loading,
               const VideoCore::DiskResourceLoadCallback& callback);
 
+    /// With `in_background` the source of a shader that is new is written by a worker, from a
+    /// copy of the program: nothing is returned and `pending` is set until it is there (about a
+    /// millisecond of work each, and a new scene brings several in one frame: 8 in a frame of
+    /// Kid Icarus: Uprising were 3 to 4 ms the drawing thread stood still for). Without it the
+    /// source is written here before this returns, as it has to be when draws wait for their
+    /// shaders.
     std::optional<std::pair<u64, Shader* const>> UseProgrammableVertexShader(
         const Pica::RegsInternal& regs, Pica::ShaderSetup& setup, const VertexLayout& layout,
-        bool wide_top_screen);
+        bool wide_top_screen, bool in_background, bool& pending);
     std::optional<std::pair<u64, Shader* const>> UseFragmentShader(
         const Pica::RegsInternal& regs, const Pica::Shader::UserConfig& user,
         bool depth_from_viewport, bool host_scissor, bool color_unused, u32 rows_from_top,
@@ -367,9 +376,26 @@ private:
     PipelineCache& parent;
     u64 title_id;
 
+    /// The vertex shaders by the hash of their source (several configurations give the same
+    /// source and share one) and the programs stored in the cache file: both also used by the
+    /// workers that write sources, under vertex_program_mutex
     std::unordered_map<u64, Shader> programmable_vertex_cache;
     std::unordered_map<u64, Shader*> programmable_vertex_map;
     std::unordered_set<u64> known_vertex_programs;
+    std::mutex vertex_program_mutex;
+
+    /// A vertex shader whose source a worker is writing. The worker sets the shader and then
+    /// the state, and does not touch this afterwards.
+    struct VertexGeneration {
+        enum State : u32 { Running, Done, Failed };
+        std::atomic<u32> state{Running};
+        Shader* shader{};
+    };
+    /// By configuration, until the drawing thread has taken the result; and the configurations
+    /// no source could be written for, which are not tried again (their draws have their
+    /// vertices shaded on the CPU)
+    std::unordered_map<u64, std::shared_ptr<VertexGeneration>> vertex_generations;
+    std::unordered_set<u64> failed_vertex_configs;
 
     std::unordered_map<u64, Shader> fragment_shaders;
 

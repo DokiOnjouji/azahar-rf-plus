@@ -441,6 +441,7 @@ bool Instance::CreateDevice() {
 
     driver_id = driver.driverID;
     vendor_name = driver.driverName.data();
+    driver_info = driver.driverInfo.data();
     {
         const std::string_view info{driver.driverInfo.data()};
         constexpr std::string_view marker = " azahar-v";
@@ -796,6 +797,7 @@ void Instance::CollectToolingInfo() {
 
     driver_id = driver.driverID;
     vendor_name = driver.driverName.data();
+    driver_info = driver.driverInfo.data();
 
     const std::string model_name{GetModelName()};
     const std::string driver_version = GetDriverVersionName();

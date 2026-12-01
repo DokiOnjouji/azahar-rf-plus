@@ -370,6 +370,9 @@ private:
     u32 uniform_size_aligned_vs;
     u32 uniform_size_aligned_fs;
     bool async_shaders{false};
+    /// The draw being put together has a vertex shader whose source a worker is still writing
+    /// (SetupVertexShader): it has no pipeline to draw with yet
+    bool vs_pending{false};
 
     /// Guest render target and attachments of the previous draw, used to keep attachments bound
     /// across consecutive draws that toggle colour or depth use (see Draw).

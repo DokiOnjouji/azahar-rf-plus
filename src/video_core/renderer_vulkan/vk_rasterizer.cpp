@@ -977,17 +977,25 @@ void RasterizerVulkan::LookUpDrawSite() {
 
 bool RasterizerVulkan::SetupVertexShader() {
     MICROPROFILE_SCOPE(Vulkan_VS);
+    vs_pending = false;
     if (site_matches && site->has_vs) {
         pipeline_cache.RestoreShader(ProgramType::VS, site->vs);
         return true;
     }
-    const bool usable = pipeline_cache.UseProgrammableVertexShader(
-        regs, pica.vs_setup, pipeline_info.state.vertex_layout, pica.DrawsWide());
+    // With shaders compiled in the background the source of a new vertex shader is written
+    // there too. Until it is, the draw goes on to be put together (its fragment shader is asked
+    // for meanwhile) and is then treated as one whose pipeline is not built: see
+    // AccelerateDrawBatchInternal.
+    using Use = PipelineCache::VertexShaderUse;
+    const Use use = pipeline_cache.UseProgrammableVertexShader(
+        regs, pica.vs_setup, pipeline_info.state.vertex_layout, pica.DrawsWide(), async_shaders);
+    vs_pending = use == Use::Pending;
+    const bool usable = use == Use::Usable;
     if (usable && site) {
         site->vs = pipeline_cache.ChosenFor(ProgramType::VS);
         site->has_vs = true;
     }
-    return usable;
+    return usable || vs_pending;
 }
 
 bool RasterizerVulkan::SetupGeometryShader() {
@@ -1098,6 +1106,17 @@ bool RasterizerVulkan::AccelerateDrawBatchInternal(bool is_indexed) {
     // since among them are the passes over the whole screen; now only those wait that would
     // be missed.
     const u32 vertices = regs.pipeline.num_vertices;
+    if (vs_pending) {
+        // A worker is still writing the source of the draw's vertex shader, so there is no
+        // pipeline to ask for yet: left out for now like a draw whose pipeline is not built,
+        // or, if it would be missed, shown with its vertices shaded on the CPU (the caller does
+        // that when this fails)
+        if (vertices > 6 || !SmallDrawMustShow(is_indexed)) {
+            return true;
+        }
+        LOG_SHADER_TIMING("Small draw shown with its vertices shaded on the CPU");
+        return false;
+    }
     GraphicsPipeline* pipeline = pipeline_cache.FindPipeline(pipeline_info, !async_shaders);
     if (!pipeline) {
         if (vertices > 6 || !SmallDrawMustShow(is_indexed)) {

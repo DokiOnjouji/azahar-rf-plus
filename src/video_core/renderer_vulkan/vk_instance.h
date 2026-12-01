@@ -256,6 +256,12 @@ public:
         return vendor_name;
     }
 
+    /// What the driver says of its own build (Mesa: its version and commit; Qualcomm: its build
+    /// numbers), which tells apart builds that give the same version number
+    std::string_view GetDriverInfo() const {
+        return driver_info;
+    }
+
     /// Returns the list of available extensions.
     std::span<const std::string> GetAvailableExtensions() const {
         return available_extensions;
@@ -364,6 +370,7 @@ protected:
     u32 own_driver_version{};
     DebugCallback debug_callback;
     std::string vendor_name;
+    std::string driver_info;
     VmaAllocator allocator{};
     vk::Queue present_queue;
     vk::Queue graphics_queue;

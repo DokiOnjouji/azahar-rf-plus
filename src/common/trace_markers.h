@@ -526,6 +526,14 @@ enum Experiment5 : std::uint32_t {
     /// the same 64 bytes is the rasterizer's business again
     /// (Memory::MemorySystem::Impl::EdgeSlot)
     LegacyWholeCells = 16384,
+    /// Android: the shader and pipeline builds that nothing waits for run on any core at
+    /// ordinary priority while a game runs, as before, not on the slowest cores below everything
+    /// else (Vulkan::SetBackgroundBuildsThrottled). Read at the start of each build.
+    LegacyBuildPlacement = 32768,
+    /// Vulkan: the source of a vertex shader new to the session is written on the thread that
+    /// draws, as before, not by a worker with the draw left out meanwhile
+    /// (Vulkan::ShaderDiskCache::UseProgrammableVertexShader)
+    VertexSourcesWhileDrawing = 65536,
 };
 
 /// A hold-up of the emulation asked for through `debug.azahar.stall`, as
