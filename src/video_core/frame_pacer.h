@@ -68,6 +68,12 @@ public:
     /// that took from its hand-over is part of the lead an image needs.
     void NoteQueued(u32 present_id, Clock::time_point now);
 
+    /// The frame being rendered has to wait for the display to have an image free for it, from
+    /// now until EndImageWait. That happens when images are queued ahead of their times, which
+    /// is the pacer's own doing: such a wait is not part of what an image takes to be queued.
+    void BeginImageWait(Clock::time_point now);
+    void EndImageWait(Clock::time_point now);
+
     /// The image `present_id` of VBlank number `vblank` is being handed over. Returns the time it
     /// should be displayed at (steady clock, nanoseconds), or 0 for as soon as possible.
     u64 Schedule(u32 present_id, u64 vblank, Clock::time_point now);
@@ -89,18 +95,25 @@ private:
         u32 present_id;
         s64 target;
         s64 lead;
-        /// How long it took from hand-over to being queued, once that is known
+        /// How long it took from hand-over to being queued, once that is known (all of it,
+        /// with what it waited for a display image)
         s64 work;
     };
     struct HandedOver {
         u32 present_id;
         s64 time;
+        /// What frames had waited for a display image in all when it was handed over
+        s64 waited_before;
+        /// What of its way to the queue was such a wait, once it is queued
+        s64 waited;
     };
 
     s64 BoundaryAtOrAfter(s64 time) const;
     s64 NearestBoundary(s64 time) const;
     s64 LowestRecentLead() const;
-    s64 LowestRecentDelay() const;
+    s64 LowestRecentNeed() const;
+    s64 ShortestRecentWait() const;
+    s64 ImageWaitUpTo(s64 time) const;
     void ResetLocked();
 
     mutable std::mutex mutex;
@@ -148,13 +161,25 @@ private:
     std::array<Scheduled, 16> scheduled{};
     std::size_t next_scheduled{};
 
-    /// When the last images were handed over, and how long after that the display showed
-    /// them: what an image that has no slot to keep is given its time by
+    /// When the last images were handed over, and how long after that the display could have
+    /// shown them: what an image that has no slot to keep is given its time by. That is when
+    /// the display did show each, less how early it says the image was ready and less what the
+    /// frame waited for a display image. (Not when it was shown: an image is shown no sooner
+    /// than the time it was given, and times taken from that would only ever get later.)
     std::array<HandedOver, 16> handed_over_at{};
-    std::array<s64, 8> recent_delays{};
-    u32 delay_samples{};
+    std::array<s64, 8> recent_needs{};
+    /// And how long before the display took them the same images were ready
+    std::array<s64, 8> recent_waits{};
+    u32 need_samples{};
     /// The time the last image was given
     s64 last_time_given{};
+    /// The image the display reported last, and when it showed it
+    u32 last_shown_id{};
+    s64 last_shown_time{};
+    /// How long frames have waited for a display image in all, and since when one is waiting
+    /// (zero: none is)
+    s64 image_wait_total{};
+    s64 image_wait_since{};
 
     std::atomic<double> speed_scale{1.0};
 };

@@ -178,6 +178,9 @@ private:
     void DestroyImageFrames();
     /// On the render thread: waits for an image and has the frame stand for it
     void BindLate(Frame* frame);
+    /// With queue_mutex held: tells the pacer whether a frame waits for the display to have an
+    /// image free, after either side of that changed
+    void UpdateImageWait();
     /// Whether something changed that the swapchain was made for
     bool IsOutdated();
 
@@ -264,6 +267,10 @@ private:
     // going away
     std::array<bool, LATE_FRAMES> late_in_use{};
     u32 late_unbound{};
+    // Under queue_mutex: that one of them waits for its image on the render thread, and that the
+    // display had no image free when last asked with the GPU free for one (see UpdateImageWait)
+    bool late_waits{};
+    bool display_has_none{};
     u32 image_generation{};
     /// What a frame drawn for one of the images is like, for a stand-in: kept apart from the
     /// images themselves, which the present thread makes anew without queue_mutex

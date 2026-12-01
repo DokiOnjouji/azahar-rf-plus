@@ -480,8 +480,14 @@ void PresentWindow::BindLate(Frame* frame) {
         if (free_queue.empty()) {
             waits_for_image = true;
             frame_cv.notify_all();
+            late_waits = true;
+            UpdateImageWait();
         }
         free_cv.wait(lock, [this] { return !free_queue.empty() || surface_lost || closing; });
+        if (late_waits) {
+            late_waits = false;
+            UpdateImageWait();
+        }
         waits_for_image = false;
         late_unbound--;
         // (Images made anew since may be of another size than what is drawn for this one)
@@ -508,6 +514,22 @@ void PresentWindow::BindLate(Frame* frame) {
                                                 std::chrono::steady_clock::now() - start)
                                                 .count()),
                            std::memory_order_relaxed);
+}
+
+void PresentWindow::UpdateImageWait() {
+    if (!is_main_window) {
+        return;
+    }
+    // A frame that waits for its image while the GPU is free for one waits for the display, which
+    // has none free when the images it has are queued ahead of their times. The pacer is told:
+    // that wait is not what a frame takes to be rendered, and asking for more lead on its
+    // account would queue the images further ahead still.
+    const auto now = std::chrono::steady_clock::now();
+    if (late_waits && display_has_none) {
+        pacer.BeginImageWait(now);
+    } else {
+        pacer.EndImageWait(now);
+    }
 }
 
 void PresentWindow::UpdateDisplay() {
@@ -734,14 +756,24 @@ bool PresentWindow::IsOutdated() {
 
 bool PresentWindow::AcquireAhead(std::chrono::nanoseconds patience, std::stop_token token) {
     MasterSemaphore* const gpu = scheduler.GetMasterSemaphore();
+    // (What waits for an image meanwhile waits for the GPU first, and for the display from when
+    // the GPU is free for one until the display gives one: see UpdateImageWait)
+    const auto set_display_has_none = [this](bool none) {
+        std::scoped_lock lock{queue_mutex};
+        display_has_none = none;
+        UpdateImageWait();
+    };
     if (!gpu->IsFree(acquire_ticks[next_acquire_slot])) {
+        set_display_has_none(false);
         if (patience.count() == 0) {
             return false;
         }
         gpu->Wait(acquire_ticks[next_acquire_slot]);
     }
     const vk::Semaphore semaphore = acquire_semaphores[next_acquire_slot];
+    set_display_has_none(true);
     const std::optional<u32> image = swapchain.Acquire(semaphore, patience);
+    set_display_has_none(!image && !swapchain.NeedsRecreation());
     if (!image) {
         if (swapchain.NeedsRecreation()) {
             RemakeImages(true, token);
@@ -911,8 +943,15 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
     }
 #endif
 
+    // (Waits for the display to have an image free, see BindLate)
+    if (is_main_window) {
+        pacer.BeginImageWait(std::chrono::steady_clock::now());
+    }
     while (!swapchain.AcquireNextImage()) {
         recreate_swapchain();
+    }
+    if (is_main_window) {
+        pacer.EndImageWait(std::chrono::steady_clock::now());
     }
 
     const vk::Image swapchain_image = swapchain.Image();
