@@ -431,6 +431,42 @@ private:
 
     std::vector<DownscaledTarget> downscaled_targets;
 
+    /// For how many VBlanks what is remembered of a buffer's other uses counts
+    static constexpr u64 BUFFER_MEMORY_VBLANKS = 8;
+
+    /// A buffer that is drawn to, and the most rows it was used with of late: as a target or as
+    /// a texture, at the same address and with rows of the same width
+    struct BufferShape {
+        PAddr addr;
+        u32 width;
+        PixelFormat pixel_format;
+        u32 tall_height;
+        u64 tall_seen;
+    };
+    std::vector<BufferShape> buffer_shapes;
+    /// Remembers the shape a buffer is used with: a target's makes it known, a texture's
+    /// counts only for a buffer that is known
+    void NoteBufferShape(const SurfaceParams& params, bool is_target);
+    /// The rows of the taller shape the buffer of these parameters was used with of late, 0 if
+    /// it was not
+    u32 TallerShape(const SurfaceParams& params) const;
+
+    /// A colour target drawn at half the scale because the depth it was tested against is
+    struct HalfScaleFollower {
+        PAddr addr;
+        u32 width;
+        u32 height;
+        PixelFormat pixel_format;
+        bool half_x;
+        bool half_y;
+        u64 seen;
+    };
+    std::vector<HalfScaleFollower> half_scale_followers;
+    /// Gives a colour target the scale of the depth its draw goes by, where that depth is to
+    /// be had at half the scale only, and for a while after
+    void FollowHalfScaleDepth(SurfaceParams& color_params, SurfaceParams& depth_params,
+                              const Common::Rectangle<u32>& viewport, bool reads_depth);
+
     /// A colour buffer that a shadow map was rendered into
     struct ShadowMapTarget {
         PAddr addr;

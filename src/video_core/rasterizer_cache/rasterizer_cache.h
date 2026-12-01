@@ -785,6 +785,9 @@ SurfaceId RasterizerCache<T>::GetTextureSurface(const Pica::Texture::TextureInfo
     if (info.physical_address != regs.framebuffer.framebuffer.GetColorBufferPhysicalAddress()) {
         NoteFullSizeUse(params);
     }
+    // (A buffer that is drawn to and sampled with more rows is one surface, see
+    // GetFramebufferSurfaces)
+    NoteBufferShape(params, false);
 
     const u32 min_width = info.width >> max_level;
     const u32 min_height = info.height >> max_level;
@@ -1015,6 +1018,45 @@ FramebufferHelper<T> RasterizerCache<T>::GetFramebufferSurfaces(bool using_color
     depth_params.UpdateParams();
 
     ApplyDownscaledTargetScale(color_params, depth_params, viewport_clamped);
+    if (using_color_fb && !shadow_rendering && !color_params.half_scale_x &&
+        !color_params.half_scale_y) {
+        FollowHalfScaleDepth(color_params, depth_params, viewport_clamped,
+                             using_depth_fb && !depth_overwritten);
+    }
+
+    // A game can use one buffer with more rows at one time than at another: its scene's colour
+    // buffer of 512x400 as a texture of 512x512, its depth buffer with a second colour target
+    // of 512x512 (Dragon Quest VIII, every frame). A surface for each shape is two images of
+    // the same memory, and what one holds reaches the other by a copy of all of it. So a
+    // target is made with the most rows its buffer was used with of late, and the draw goes
+    // into the part of it that is its own, as it does into any surface that holds more than
+    // the target. Colour and depth go together (they have to be of one size), which is why
+    // neither does where the two differ.
+    if (!shadow_rendering) {
+        if (using_color_fb) {
+            NoteBufferShape(color_params, true);
+        }
+        if (using_depth_fb) {
+            NoteBufferShape(depth_params, true);
+        }
+        const u32 tall_color = using_color_fb ? TallerShape(color_params) : 0;
+        const u32 tall_depth = using_depth_fb ? TallerShape(depth_params) : 0;
+        if ((tall_color != 0 || tall_depth != 0) &&
+            (!using_color_fb || !using_depth_fb || tall_color == tall_depth)) {
+            const auto make_tall = [this](const SurfaceParams& params, u32 rows) {
+                SurfaceParams tall = params;
+                tall.height = rows;
+                tall.UpdateParams();
+                GetSurface(tall, ScaleMatch::Exact, false);
+            };
+            if (tall_color != 0) {
+                make_tall(color_params, tall_color);
+            }
+            if (tall_depth != 0) {
+                make_tall(depth_params, tall_depth);
+            }
+        }
+    }
 
     auto color_vp_interval = color_params.GetSubRectInterval(viewport_clamped);
     auto depth_vp_interval = depth_params.GetSubRectInterval(viewport_clamped);
@@ -1242,6 +1284,149 @@ void RasterizerCache<T>::ApplyDownscaledTargetScale(SurfaceParams& color_params,
     }
     color_params.half_scale_x = depth_params.half_scale_x = half_x;
     color_params.half_scale_y = depth_params.half_scale_y = half_y;
+}
+
+template <class T>
+void RasterizerCache<T>::FollowHalfScaleDepth(SurfaceParams& color_params,
+                                              SurfaceParams& depth_params,
+                                              const Common::Rectangle<u32>& viewport,
+                                              bool reads_depth) {
+    // A draw into another colour buffer that goes by the depth a half-scale target left: what
+    // lights up where the scene does not hide it, to be put over the scene afterwards. At the
+    // full scale it needs that depth at the full scale, which is a copy of all of it that
+    // widens it, every frame, and what it draws lies on the scene's own coarser grid all the
+    // same. So it is drawn at the depth's scale, with the depth as it is. Only depth with rows
+    // as wide as this draw's counts (the same grid of pixels), and only depth that is there:
+    // a buffer the game cleared for an unrelated target holds nothing to go by.
+    //
+    // Other draws into that colour buffer, with no depth to read, keep the scale for a while,
+    // or the buffer would go from one image to another and back within a frame.
+    if (downscaled_targets.empty() && half_scale_followers.empty()) {
+        return;
+    }
+    const auto follower =
+        std::ranges::find_if(half_scale_followers, [&](const HalfScaleFollower& entry) {
+            return entry.addr == color_params.addr && entry.width == color_params.width &&
+                   entry.height == color_params.height &&
+                   entry.pixel_format == color_params.pixel_format;
+        });
+    bool half_x = false;
+    bool half_y = false;
+    bool at_full_scale = false;
+    if (reads_depth && color_params.res_scale == depth_params.res_scale) {
+        const SurfaceInterval reach = depth_params.GetSubRectInterval(viewport);
+        if (!boost::icl::is_empty(reach)) {
+            ForEachSurfaceInRegion(depth_params.addr, depth_params.size,
+                                   [&](SurfaceId, Surface& surface) {
+                                       if (surface.type == SurfaceType::Fill ||
+                                           surface.pixel_format != depth_params.pixel_format ||
+                                           surface.res_scale != depth_params.res_scale ||
+                                           surface.stride != depth_params.stride ||
+                                           !surface.IsRegionValid(reach)) {
+                                           return;
+                                       }
+                                       if (surface.half_scale_x || surface.half_scale_y) {
+                                           half_x = surface.half_scale_x;
+                                           half_y = surface.half_scale_y;
+                                       } else {
+                                           at_full_scale = true;
+                                       }
+                                   });
+        }
+    }
+    if (at_full_scale) {
+        // The depth is there at the full scale: nothing to follow
+        if (follower != half_scale_followers.end()) {
+            half_scale_followers.erase(follower);
+        }
+        return;
+    }
+    if (half_x || half_y) {
+        if (follower != half_scale_followers.end()) {
+            follower->half_x = half_x;
+            follower->half_y = half_y;
+            follower->seen = late_frame;
+        } else {
+            static constexpr std::size_t MAX_FOLLOWERS = 8;
+            if (half_scale_followers.size() == MAX_FOLLOWERS) {
+                half_scale_followers.erase(half_scale_followers.begin());
+            }
+            half_scale_followers.push_back(HalfScaleFollower{
+                .addr = color_params.addr,
+                .width = color_params.width,
+                .height = color_params.height,
+                .pixel_format = color_params.pixel_format,
+                .half_x = half_x,
+                .half_y = half_y,
+                .seen = late_frame,
+            });
+        }
+    } else if (follower != half_scale_followers.end()) {
+        if (late_frame - follower->seen > BUFFER_MEMORY_VBLANKS) {
+            half_scale_followers.erase(follower);
+            return;
+        }
+        half_x = follower->half_x;
+        half_y = follower->half_y;
+    } else {
+        return;
+    }
+    color_params.half_scale_x = depth_params.half_scale_x = half_x;
+    color_params.half_scale_y = depth_params.half_scale_y = half_y;
+}
+
+template <class T>
+void RasterizerCache<T>::NoteBufferShape(const SurfaceParams& params, bool is_target) {
+    if ((!is_target && buffer_shapes.empty()) || params.levels != 1 ||
+        params.width != params.stride || !params.is_tiled) {
+        return;
+    }
+    const auto shape = std::ranges::find_if(buffer_shapes, [&](const BufferShape& entry) {
+        return entry.addr == params.addr && entry.width == params.width &&
+               entry.pixel_format == params.pixel_format;
+    });
+    if (shape == buffer_shapes.end()) {
+        if (!is_target) {
+            return;
+        }
+        static constexpr std::size_t MAX_BUFFER_SHAPES = 16;
+        if (buffer_shapes.size() == MAX_BUFFER_SHAPES) {
+            buffer_shapes.erase(buffer_shapes.begin());
+        }
+        buffer_shapes.push_back(BufferShape{
+            .addr = params.addr,
+            .width = params.width,
+            .pixel_format = params.pixel_format,
+            .tall_height = params.height,
+            .tall_seen = late_frame,
+        });
+        return;
+    }
+    if (params.height >= shape->tall_height ||
+        late_frame - shape->tall_seen > BUFFER_MEMORY_VBLANKS) {
+        if (params.height != shape->tall_height) {
+            // Which surface a target is looked up as goes by this
+            last_target.valid = false;
+            shape->tall_height = params.height;
+        }
+        shape->tall_seen = late_frame;
+    }
+}
+
+template <class T>
+u32 RasterizerCache<T>::TallerShape(const SurfaceParams& params) const {
+    if (buffer_shapes.empty() || params.width != params.stride) {
+        return 0;
+    }
+    const auto shape = std::ranges::find_if(buffer_shapes, [&](const BufferShape& entry) {
+        return entry.addr == params.addr && entry.width == params.width &&
+               entry.pixel_format == params.pixel_format;
+    });
+    if (shape == buffer_shapes.end() || shape->tall_height <= params.height ||
+        late_frame - shape->tall_seen > BUFFER_MEMORY_VBLANKS) {
+        return 0;
+    }
+    return shape->tall_height;
 }
 
 template <class T>
