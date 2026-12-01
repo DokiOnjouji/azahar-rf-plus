@@ -6,6 +6,7 @@
 
 #if defined(__linux__) || defined(__ANDROID__)
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 #define CITRA_HAS_MEMORY_VIEWS 1
 #endif
@@ -20,13 +21,31 @@ constexpr long EMULATED_PAGE_SIZE = 4096;
 
 } // Anonymous namespace
 
-SharedBacking::SharedBacking(std::size_t size_) {
+SharedBacking::SharedBacking(std::size_t size_, bool with_descriptor) {
     // The emulated system's pages are mapped one by one, which a host with larger pages
     // cannot do
     if (sysconf(_SC_PAGESIZE) != EMULATED_PAGE_SIZE || size_ == 0 ||
         size_ % EMULATED_PAGE_SIZE != 0) {
         return;
     }
+#ifdef SYS_memfd_create
+    if (with_descriptor) {
+        const int fd = static_cast<int>(syscall(SYS_memfd_create, "azahar-memory", 1 /*CLOEXEC*/));
+        if (fd >= 0) {
+            void* const memory =
+                ftruncate(fd, static_cast<off_t>(size_)) == 0
+                    ? mmap(nullptr, size_, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)
+                    : MAP_FAILED;
+            if (memory != MAP_FAILED) {
+                base = static_cast<u8*>(memory);
+                size = size_;
+                descriptor = fd;
+                return;
+            }
+            close(fd);
+        }
+    }
+#endif
     // Shared, so that it can be mapped a second time, and of nothing that has a descriptor
     void* const memory =
         mmap(nullptr, size_, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
@@ -38,8 +57,16 @@ SharedBacking::SharedBacking(std::size_t size_) {
 }
 
 SharedBacking::~SharedBacking() {
+    CloseDescriptor();
     if (base != nullptr) {
         munmap(base, size);
+    }
+}
+
+void SharedBacking::CloseDescriptor() {
+    if (descriptor >= 0) {
+        close(descriptor);
+        descriptor = -1;
     }
 }
 
@@ -117,9 +144,11 @@ void AddressSpaceView::Unmap(std::size_t offset, std::size_t length) {
 
 #else // No memory views on this host
 
-SharedBacking::SharedBacking(std::size_t) {}
+SharedBacking::SharedBacking(std::size_t, bool) {}
 
 SharedBacking::~SharedBacking() = default;
+
+void SharedBacking::CloseDescriptor() {}
 
 AddressSpaceView::AddressSpaceView(const SharedBacking& backing_, std::size_t, std::size_t,
                                    std::size_t)

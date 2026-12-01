@@ -216,6 +216,16 @@ public:
         return *timer;
     }
 
+    /// For a core that another runs for (Core::ARM_Native's JIT): it counts on that one's timer,
+    /// which loading a save state replaces
+    void ShareTimer(const std::shared_ptr<Core::Timing::Timer>& other) {
+        timer = other;
+    }
+
+    const std::shared_ptr<Core::Timing::Timer>& GetTimerPointer() const {
+        return timer;
+    }
+
     u32 GetID() const {
         return id;
     }

@@ -2,9 +2,15 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#include <algorithm>
+#include <array>
+#include <chrono>
 #include <stdexcept>
+#include <string>
+#include <unordered_map>
 #include <utility>
 #include <boost/serialization/array.hpp>
+#include <fmt/format.h>
 #include "audio_core/dsp_interface.h"
 #include "audio_core/hle/hle.h"
 #include "audio_core/lle/lle.h"
@@ -21,6 +27,11 @@
 #include "core/hle/service/cam/cam.h"
 #include "core/hle/service/hid/hid.h"
 #include "core/hle/service/ir/ir_user.h"
+#ifdef CITRA_NCE
+#include "core/arm/nce/arm_nce.h"
+#include "core/arm/nce/nce_session.h"
+#include "core/arm/nce/nce_support.h"
+#endif
 #if CITRA_ARCH(x86_64) || CITRA_ARCH(arm64)
 #include "core/arm/dynarmic/arm_dynarmic.h"
 #endif
@@ -91,6 +102,17 @@ Core::Timing& Global() {
 System::System() : movie{*this}, cheat_engine{*this} {
     // Process pending work instead of just sleeping while waiting for the next frame
     frame_limiter.SetWaitCallback([this](std::chrono::steady_clock::time_point deadline) {
+#ifdef CITRA_NCE
+        // Where the game's code runs natively and a test asked for it: the runner's thread, which
+        // would rest for a run meanwhile, sleeps for about as long as this thread waits
+        if (nce_naps && nce_session) {
+            const auto wait = std::chrono::duration_cast<std::chrono::microseconds>(
+                deadline - std::chrono::steady_clock::now());
+            if (wait.count() > 0) {
+                nce_session->GetHost().Nap(static_cast<u32>(wait.count()));
+            }
+        }
+#endif
         ProcessPendingWorkUntil(deadline);
     });
 }
@@ -117,6 +139,77 @@ static void ExecuteCore(ARM_Interface& core, Kernel::Thread* thread, bool tight_
         core.Step();
     }
 }
+
+#ifdef CITRA_ENABLE_TRACE_MARKERS
+namespace {
+
+/// Profiling builds: what the slices the cores are given look like, in the log every ten
+/// seconds. A slice costs the JIT next to nothing to begin and end; code run natively
+/// (ARM_Native) pays a hand-over for each, so what cuts them short is worth knowing: a core that
+/// is behind the others and runs alone until it is not, or what is next on a core's timer.
+struct SliceTally {
+    static constexpr s64 SHORT = 8'000;
+
+    std::chrono::steady_clock::time_point since{};
+    u64 checks = 0;
+    u64 catch_ups = 0;
+    u64 catch_up_ticks = 0;
+    std::array<u64, 4> catch_ups_by_core{};
+    u64 rounds = 0;
+    u64 short_rounds = 0;
+    u64 short_ticks = 0;
+    std::array<u64, 4> short_by_core{};
+    /// (By name, not by where the name is kept: a save state loaded makes the events anew)
+    std::unordered_map<std::string, u64> short_by_event;
+
+    void Report() {
+        if ((++checks & 0xFF) != 0) {
+            return;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (since == std::chrono::steady_clock::time_point{}) {
+            since = now;
+            return;
+        }
+        const double seconds = std::chrono::duration<double>(now - since).count();
+        if (seconds < 10.0) {
+            return;
+        }
+        std::string events;
+        for (int i = 0; i < 4 && !short_by_event.empty(); i++) {
+            const auto most = std::max_element(
+                short_by_event.begin(), short_by_event.end(),
+                [](const auto& a, const auto& b) { return a.second < b.second; });
+            events += fmt::format(" {} {:.0f}/s;", most->first, most->second / seconds);
+            short_by_event.erase(most);
+        }
+        LOG_INFO(Core,
+                 "Slices: {:.0f} rounds/s of all cores, {:.0f}/s under {} ticks ({:.0f} ticks "
+                 "each; set by core 0 {:.0f}/s, 1 {:.0f}/s, 2 {:.0f}/s, 3 {:.0f}/s; next on that "
+                 "core's timer:{}); {:.0f}/s of a core behind the others run alone ({:.0f} ticks "
+                 "each; core 0 {:.0f}/s, 1 {:.0f}/s, 2 {:.0f}/s, 3 {:.0f}/s)",
+                 rounds / seconds, short_rounds / seconds, SHORT,
+                 short_rounds != 0 ? static_cast<double>(short_ticks) / short_rounds : 0.0,
+                 short_by_core[0] / seconds, short_by_core[1] / seconds,
+                 short_by_core[2] / seconds, short_by_core[3] / seconds, events,
+                 catch_ups / seconds,
+                 catch_ups != 0 ? static_cast<double>(catch_up_ticks) / catch_ups : 0.0,
+                 catch_ups_by_core[0] / seconds, catch_ups_by_core[1] / seconds,
+                 catch_ups_by_core[2] / seconds, catch_ups_by_core[3] / seconds);
+        const u64 keep = checks;
+        *this = {};
+        checks = keep;
+        since = now;
+    }
+};
+
+SliceTally& Tally() {
+    static SliceTally tally;
+    return tally;
+}
+
+} // Anonymous namespace
+#endif
 
 System::ResultStatus System::RunLoop(bool tight_loop) {
     status = ResultStatus::Success;
@@ -266,8 +359,21 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
     // jit sometimes overshoot by a few ticks which might lead to a minimal desync in the cores.
     // This small difference shouldn't make it necessary to sync the cores and would only cost
     // performance. Thus we don't sync delays below min_delay
-    static constexpr s64 min_delay = 100;
+    // (A profiling build's test may have the JIT run a session of native execution for a while,
+    // to set the two side by side: the JIT's rules hold then)
+    const bool jit_for_a_test = (Common::TraceMarkers::Experiments5() &
+                                 Common::TraceMarkers::NoNativeExecution) != 0;
+    const s64 min_delay = jit_for_a_test ? s64{JIT_SYNC_SLACK_TICKS} : sync_slack_ticks;
+#ifdef CITRA_ENABLE_TRACE_MARKERS
+    SliceTally& tally = Tally();
+    tally.Report();
+#endif
     if (max_delay > min_delay) {
+#ifdef CITRA_ENABLE_TRACE_MARKERS
+        tally.catch_ups++;
+        tally.catch_up_ticks += static_cast<u64>(max_delay);
+        tally.catch_ups_by_core[current_core_to_execute->GetID() & 3]++;
+#endif
         LOG_TRACE(Core_ARM11, "Core {} running (delayed) for {} ticks",
                   current_core_to_execute->GetID(),
                   current_core_to_execute->GetTimer().GetDowncount());
@@ -296,13 +402,39 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
         // with a max slice that is the minimum of all max slices of all cores
         // TODO: Make special check for idle since we can easily revert the time of idle cores
         s64 max_slice = Timing::MAX_SLICE_LENGTH;
+#ifdef CITRA_ENABLE_TRACE_MARKERS
+        const ARM_Interface* shortest = nullptr;
+#endif
         for (const auto& cpu_core : cpu_cores) {
             running_core = cpu_core.get();
             kernel->SetRunningCPU(running_core);
             cpu_core->GetTimer().Advance();
             cpu_core->PrepareReschedule();
             kernel->GetThreadManager(cpu_core->GetID()).Reschedule();
+#ifdef CITRA_ENABLE_TRACE_MARKERS
+            if (cpu_core->GetTimer().GetMaxSliceLength() < max_slice) {
+                shortest = cpu_core.get();
+            }
+#endif
             max_slice = std::min(max_slice, cpu_core->GetTimer().GetMaxSliceLength());
+        }
+#ifdef CITRA_ENABLE_TRACE_MARKERS
+        tally.rounds++;
+        if (max_slice < SliceTally::SHORT && shortest != nullptr) {
+            tally.short_rounds++;
+            tally.short_ticks += static_cast<u64>(max_slice);
+            tally.short_by_core[shortest->GetID() & 3]++;
+            const std::string* const next = shortest->GetTimer().GetNextEventName();
+            tally.short_by_event[next ? *next : std::string{"nothing"}]++;
+        }
+#endif
+        // Where the game's code runs natively, a slice costs a hand-over between two processors
+        // to begin and end: one that another core's next event would cut very short is given
+        // its least length instead. The core whose event it is still stops there (its own slice
+        // ends with what is next on its timer) and catches up alone afterwards; what its event
+        // does for another core's threads reaches them that much later, at the most.
+        if (max_slice < least_round_ticks && !jit_for_a_test) {
+            max_slice = least_round_ticks;
         }
         // With commands still on their way through the thread that decodes them and no core
         // with anything to run, the next thing to happen is the interrupt that says they are
@@ -730,9 +862,26 @@ System::ResultStatus System::Init(Frontend::EmuWindow& emu_window,
             ahead_translation = std::make_shared<AheadTranslation>(program_id);
         }
 #endif
-        for (u32 i = 0; i < num_cores; ++i) {
-            cpu_cores.push_back(std::make_shared<ARM_Dynarmic>(
-                *this, *memory, i, timing->GetTimer(i), *exclusive_monitor));
+#ifdef CITRA_NCE
+        // Where the host's processor runs the game's code itself: the JIT only for what it
+        // cannot run as the console would
+        nce_session = NCE::Session::Start(*memory, num_cores);
+        sync_slack_ticks = nce_session ? NCE::Tunable("sync_ticks", NATIVE_SYNC_SLACK_TICKS)
+                                       : JIT_SYNC_SLACK_TICKS;
+        least_round_ticks = nce_session ? NCE::Tunable("round_ticks", NATIVE_LEAST_ROUND_TICKS) : 0;
+        nce_naps = nce_session && NCE::Tunable("nap", 0) != 0;
+        if (nce_session) {
+            for (u32 i = 0; i < num_cores; ++i) {
+                cpu_cores.push_back(std::make_shared<ARM_Native>(
+                    *this, *memory, i, timing->GetTimer(i), *exclusive_monitor, *nce_session));
+            }
+        } else
+#endif
+        {
+            for (u32 i = 0; i < num_cores; ++i) {
+                cpu_cores.push_back(std::make_shared<ARM_Dynarmic>(
+                    *this, *memory, i, timing->GetTimer(i), *exclusive_monitor));
+            }
         }
 #else
         for (u32 i = 0; i < num_cores; ++i) {
@@ -755,6 +904,9 @@ System::ResultStatus System::Init(Frontend::EmuWindow& emu_window,
         }
     }
     running_core = cpu_cores[0].get();
+    // The runner has the emulated memory by now, if it is there; the host GPU, made below, must
+    // not find a descriptor of it open in this process (Common::SharedBacking)
+    memory->CloseHostPoolDescriptor();
 
     kernel->SetCPUs(cpu_cores);
     kernel->SetRunningCPU(cpu_cores[0].get());
@@ -929,6 +1081,7 @@ void System::Shutdown(bool is_deserializing) {
     dsp_core.reset();
     kernel.reset();
     cpu_cores.clear();
+    nce_session.reset();
     if (jit_code_cache) {
         if (is_deserializing) {
             // Kept for the cores that are about to be made again

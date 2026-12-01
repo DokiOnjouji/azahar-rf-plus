@@ -21,12 +21,24 @@ namespace Common {
  *
  * Only where the host offers this in pages of 4 KiB, the size of the emulated system's pages
  * (Linux and Android for now). Elsewhere IsValid() is false and nothing else may be used.
+ *
+ * Asked for `with_descriptor`, the memory is made from a descriptor that another process can be
+ * handed (the runner of native code execution maps it). For the reason above it has to be closed
+ * (CloseDescriptor) before a host GPU driver is handed the memory.
  */
 class SharedBacking {
 public:
     /// `size` is a multiple of 4 KiB. The memory starts out as zeroes.
-    explicit SharedBacking(std::size_t size);
+    explicit SharedBacking(std::size_t size, bool with_descriptor = false);
     ~SharedBacking();
+
+    /// The descriptor the memory is made from, or -1
+    [[nodiscard]] int Descriptor() const {
+        return descriptor;
+    }
+
+    /// Closes the descriptor; the memory stays
+    void CloseDescriptor();
 
     SharedBacking(const SharedBacking&) = delete;
     SharedBacking& operator=(const SharedBacking&) = delete;
@@ -53,6 +65,7 @@ private:
 
     u8* base = nullptr;
     std::size_t size = 0;
+    int descriptor = -1;
 };
 
 /**

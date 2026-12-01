@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <ctime>
 #include <functional>
 #include <iterator>
@@ -22,7 +23,9 @@
 #include "common/trace_markers.h"
 
 #ifdef __linux__
+#include <fcntl.h>
 #include <sched.h>
+#include <unistd.h>
 #endif
 
 namespace Common::Hitches {
@@ -122,6 +125,35 @@ Nanos ThreadCpuTime() {
     }
 #endif
     return -1;
+}
+
+/// How long the calling thread has been ready to run without a processor to run on, in all so
+/// far, as the kernel counts it (the second number of the thread's schedstat), or -1 where that
+/// is not known. Tells a thread that was held up by others from one that waited for something.
+Nanos ThreadRunDelay() {
+#ifdef __linux__
+    static thread_local int fd = -2;
+    if (fd == -2) {
+        fd = open("/proc/thread-self/schedstat", O_RDONLY | O_CLOEXEC);
+    }
+    if (fd < 0) {
+        return -1;
+    }
+    char text[96];
+    const ssize_t length = pread(fd, text, sizeof(text) - 1, 0);
+    if (length <= 0) {
+        return -1;
+    }
+    text[length] = 0;
+    unsigned long long ran = 0;
+    unsigned long long delay = 0;
+    if (std::sscanf(text, "%llu %llu", &ran, &delay) != 2) {
+        return -1;
+    }
+    return static_cast<Nanos>(delay);
+#else
+    return -1;
+#endif
 }
 
 template <typename T, std::size_t N>
@@ -296,6 +328,10 @@ struct ThreadState {
 
     Clock::time_point vblank_start;
     Nanos vblank_cpu{};
+    /// The thread's time ready to run without a processor (ThreadRunDelay) at the start of
+    /// the VBlank period, and how much of it fell into the game frame in progress
+    Nanos vblank_run_delay{-1};
+    Nanos frame_run_delay{};
     /// Emulated time each core of the emulated system ran threads for, and had none to run,
     /// in the current VBlank period
     GuestTicks guest_busy{};
@@ -425,6 +461,7 @@ void ResetFrame(ThreadState& ts) {
     ts.frame_pipeline_stall = 0;
     ts.frame_vblanks = 0;
     ts.frame_cores = 0;
+    ts.frame_run_delay = 0;
 }
 
 /// Starts tracking on the calling thread, which becomes the emulation thread.
@@ -545,12 +582,13 @@ std::string FinishFrame(ThreadState& ts, u32 id, Clock::time_point now) {
         if (MayLog(now)) {
             log_line = fmt::format(
                 "Hitch: frame {} took {:.1f} ms over {} vblanks (usual {:.1f} over {}): {} +{:.1f} "
-                "ms | {} | longest vblank {:.1f}, pipeline stall {:.1f}, cores {:#x} | emulated "
-                "cores busy {} | threads {}",
+                "ms | {} | longest vblank {:.1f}, pipeline stall {:.1f}, cores {:#x}, ready "
+                "without a processor {:.1f} | emulated cores busy {} | threads {}",
                 id, ToMs(frame.interval), frame.vblanks, ToMs(usual->interval), usual->vblanks,
                 CAUSE_NAMES[frame.cause], ToMs(cause_time), Breakdown(ts.frame_times),
                 ToMs(ts.frame_longest_vblank), ToMs(ts.frame_pipeline_stall), ts.frame_cores,
-                GuestLoad(ts.frame_guest_busy, ts.frame_guest_idle), GuestThreads(ts));
+                ToMs(ts.frame_run_delay), GuestLoad(ts.frame_guest_busy, ts.frame_guest_idle),
+                GuestThreads(ts));
         }
     } else if (ts.has_baseline) {
         for (std::size_t i = 0; i < NUM_CATEGORIES; i++) {
@@ -1278,6 +1316,11 @@ void EndVBlank() {
     const Nanos cpu_used = cpu - ts.vblank_cpu;
     ts.vblank_start = now;
     ts.vblank_cpu = cpu;
+    const Nanos run_delay = ThreadRunDelay();
+    if (run_delay >= 0 && ts.vblank_run_delay >= 0) {
+        ts.frame_run_delay += run_delay - ts.vblank_run_delay;
+    }
+    ts.vblank_run_delay = run_delay;
     CategoryTimes times = ts.times;
     ts.times = {};
     const GuestTicks guest_busy = std::exchange(ts.guest_busy, {});

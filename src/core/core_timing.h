@@ -191,6 +191,9 @@ public:
 
         s64 GetMaxSliceLength() const;
 
+        /// The name of what comes next on this timer, null if nothing does (for reports)
+        const std::string* GetNextEventName() const;
+
         void Advance();
 
         void SetNextSlice(s64 max_slice_length = MAX_SLICE_LENGTH);
@@ -201,6 +204,11 @@ public:
         u64 GetIdleTicks() const;
 
         void AddTicks(u64 ticks);
+
+        /// What AddTicks multiplies by (the emulated processor's clock against the console's)
+        double GetClockScale() const {
+            return cpu_clock_scale;
+        }
 
         s64 GetDowncount() const;
 

@@ -112,6 +112,7 @@ enum class BooleanSetting(
     ),
     CPU_JIT(SettingKeys.use_cpu_jit(), CitraSettings.SECTION_CORE, true),
     USE_FASTINTERP(SettingKeys.use_fastinterp(), CitraSettings.SECTION_CORE, true),
+    USE_NATIVE_EXECUTION(SettingKeys.use_native_execution(), CitraSettings.SECTION_CORE, true),
     HW_SHADER(SettingKeys.use_hw_shader(), CitraSettings.SECTION_RENDERER, true),
     SHADER_JIT(SettingKeys.use_shader_jit(), CitraSettings.SECTION_RENDERER, true),
     VSYNC(SettingKeys.use_vsync(), CitraSettings.SECTION_RENDERER, true),

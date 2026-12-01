@@ -518,6 +518,14 @@ enum Experiment5 : std::uint32_t {
     /// unchanged, are copied into the target at once, as they were, not when something is about
     /// to read them: see Vulkan::TextureRuntime::CopyWhenUsed.
     EagerDepthPutBack = 4096,
+    /// Android: the emulated program's code is not run natively (Core::ARM_Native) even where the
+    /// setting asks for it and the host can: the JIT runs it, as before. Read when a game starts.
+    NoNativeExecution = 8192,
+    /// The first and the last cell of what a surface covers, and of what the emulated GPU
+    /// writes, count whole, as before, not by the byte: what the game keeps beside an image in
+    /// the same 64 bytes is the rasterizer's business again
+    /// (Memory::MemorySystem::Impl::EdgeSlot)
+    LegacyWholeCells = 16384,
 };
 
 /// A hold-up of the emulation asked for through `debug.azahar.stall`, as

@@ -5,8 +5,10 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <csignal>
 #include <cstring>
+#include <string>
 #include <optional>
 #include <span>
 #include <dynarmic/interface/A32/a32.h>
@@ -152,8 +154,104 @@ public:
     }
 
     void CallSVC(std::uint32_t swi) override {
+#ifdef CITRA_ENABLE_TRACE_MARKERS
+        // (timed only in a call of Run that is timed: see TIMED_RUNS)
+        const u64 t0 = timing ? HostTicks() : 0;
         svc_context.CallSVC(swi);
+        if (timing) {
+            svc_host_ticks += HostTicks() - t0;
+        }
+        NoteSupervisorCall(swi);
+#else
+        svc_context.CallSVC(swi);
+#endif
     }
+
+#ifdef CITRA_ENABLE_TRACE_MARKERS
+    /// The host's generic timer and its ticks a second. Not read for every call: on some hosts
+    /// the kernel does the read for the program, at a fifth of a microsecond, which for a game
+    /// that calls the kernel a hundred thousand times a second would be a good part of what is
+    /// measured. One call of Run in TIMED_RUNS is timed, its supervisor calls with it, and
+    /// stands for the others.
+    static constexpr u64 TIMED_RUNS = 16;
+    bool timing = false;
+    u64 timed_runs = 0;
+    static u64 HostTicks() {
+#if defined(__aarch64__)
+        u64 value;
+        asm volatile("mrs %0, cntvct_el0" : "=r"(value));
+        return value;
+#else
+        return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    std::chrono::steady_clock::now().time_since_epoch())
+                                    .count());
+#endif
+    }
+    static double HostTicksASecond() {
+#if defined(__aarch64__)
+        u64 value;
+        asm volatile("mrs %0, cntfrq_el0" : "=r"(value));
+        return static_cast<double>(value);
+#else
+        return 1e9;
+#endif
+    }
+
+    /// Profiling builds: how often this core's program calls the kernel, how long the core ran
+    /// and how much emulated time it counted, in the log every ten seconds, to set against the
+    /// same game run natively (Core::ARM_Native's counts), whose emulated time per instruction is
+    /// an estimate
+    void NoteSupervisorCall(std::uint32_t swi) {
+        using Clock = std::chrono::steady_clock;
+        svc_calls++;
+        svc_by_number[swi & 0x7F]++;
+        if ((svc_calls & 0x3F) != 1) {
+            return;
+        }
+        const auto now = Clock::now();
+        if (svc_since == Clock::time_point{}) {
+            svc_since = now;
+            return;
+        }
+        const double seconds = std::chrono::duration<double>(now - svc_since).count();
+        if (seconds < 10.0) {
+            return;
+        }
+        std::string top;
+        for (int i = 0; i < 5; i++) {
+            const auto most = std::max_element(svc_by_number.begin(), svc_by_number.end());
+            if (*most == 0) {
+                break;
+            }
+            top += fmt::format(" {:02X}:{:.0f}", most - svc_by_number.begin(), *most / seconds);
+            *most = 0;
+        }
+        const double to_ms = timed_runs != 0
+                                 ? 1e3 / HostTicksASecond() / seconds * static_cast<double>(run_calls) /
+                                       static_cast<double>(timed_runs)
+                                 : 0.0;
+        LOG_INFO(Core_ARM11,
+                 "JIT core {}: {:.0f} supervisor calls/s; by number:{}; {:.0f} runs/s using "
+                 "{:.1f}M ticks/s; ms/s in this core's Run: {:.1f} in all, {:.1f} supervisor calls",
+                 parent.GetID(), svc_calls / seconds, top, run_calls / seconds,
+                 run_guest_ticks / 1e6 / seconds, run_host_ticks * to_ms, svc_host_ticks * to_ms);
+        svc_calls = 0;
+        svc_by_number = {};
+        svc_since = now;
+        run_calls = 0;
+        timed_runs = 0;
+        run_guest_ticks = 0;
+        run_host_ticks = 0;
+        svc_host_ticks = 0;
+    }
+    u64 svc_calls = 0;
+    std::array<u64, 128> svc_by_number{};
+    std::chrono::steady_clock::time_point svc_since{};
+    u64 run_calls = 0;
+    u64 run_guest_ticks = 0;
+    u64 run_host_ticks = 0;
+    u64 svc_host_ticks = 0;
+#endif
 
     void ExceptionRaised(VAddr pc, Dynarmic::A32::Exception exception) override {
         switch (exception) {
@@ -344,7 +442,21 @@ void ARM_Dynarmic::Run() {
         return;
     }
 
+#ifdef CITRA_ENABLE_TRACE_MARKERS
+    cb->timing = cb->run_calls % DynarmicUserCallbacks::TIMED_RUNS == 0;
+    const u64 host_before = cb->timing ? DynarmicUserCallbacks::HostTicks() : 0;
+    const u64 guest_before = GetTimer().GetTicks();
     jit->Run();
+    if (cb->timing) {
+        cb->run_host_ticks += DynarmicUserCallbacks::HostTicks() - host_before;
+        cb->timed_runs++;
+        cb->timing = false;
+    }
+    cb->run_guest_ticks += GetTimer().GetTicks() - guest_before;
+    cb->run_calls++;
+#else
+    jit->Run();
+#endif
 #ifdef CITRA_ENABLE_TRACE_MARKERS
     // A write into the stretch watched for a test (Memory::MemorySystem::SetDebugWatch) stopped
     // the recompiler: its registers are the program's again, near the store

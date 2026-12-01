@@ -10,6 +10,7 @@ foreach(KEY IN ITEMS
     "enable_gamemode"
     "use_cpu_jit"
     "use_fastinterp"
+    "use_native_execution"
     "cpu_clock_percentage"
     "is_new_3ds"
     "lle_applets"

@@ -5,10 +5,13 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <csignal>
 #include <cstring>
 #include <deque>
+#include <memory>
 #include <mutex>
+#include <unordered_map>
 #include <vector>
 #include <boost/serialization/array.hpp>
 #include <boost/serialization/binary_object.hpp>
@@ -28,6 +31,7 @@
 #include "common/trace_markers.h"
 #include "core/arm/arm_interface.h"
 #include "core/arm/exception_handler.h"
+#include "core/arm/nce/nce_support.h"
 #include "core/core.h"
 #ifdef ENABLE_GDBSTUB
 #include "core/gdbstub/gdbstub.h"
@@ -65,7 +69,26 @@ constexpr std::size_t BACKING_FCRAM = 0;
 constexpr std::size_t BACKING_VRAM = BACKING_FCRAM + FCRAM_N3DS_SIZE;
 constexpr std::size_t BACKING_N3DS = BACKING_VRAM + VRAM_SIZE;
 constexpr std::size_t BACKING_DSP = BACKING_N3DS + N3DS_EXTRA_RAM_SIZE;
-constexpr std::size_t BACKING_SIZE = BACKING_DSP + DSP_RAM_SIZE;
+/// Behind them, a copy of the kernel's configuration page and shared page for native code
+/// execution (which reads emulated memory only from the backing), see GetKernelPagesCopy
+constexpr std::size_t BACKING_KERNEL_PAGES = BACKING_DSP + DSP_RAM_SIZE;
+/// And for the same: which writes to and reads of pages the rasterizer keeps have to be handed
+/// to the emulator, two words a page of main and video memory, see MemorySystem::GetWriteGuard
+constexpr std::size_t BACKING_WRITE_GUARD =
+    BACKING_KERNEL_PAGES + CONFIG_MEMORY_SIZE + SHARED_PAGE_SIZE;
+constexpr std::size_t WRITE_GUARD_PAGES = (FCRAM_N3DS_SIZE + VRAM_SIZE) >> CITRA_PAGE_BITS;
+/// And behind that table, for the same and for the emulator's own rules: the cells that a
+/// surface covers or the emulated GPU writes only in part, by the byte, five words each, see
+/// MemorySystem::Impl::EdgeSlot
+constexpr std::size_t EDGE_SLOTS = 8192;
+constexpr std::size_t EDGE_PROBES = 16;
+constexpr std::size_t BACKING_EDGES =
+    BACKING_WRITE_GUARD +
+    ((WRITE_GUARD_PAGES * 2 * sizeof(u64) + CITRA_PAGE_SIZE - 1) &
+     ~std::size_t{CITRA_PAGE_MASK});
+constexpr std::size_t BACKING_SIZE =
+    BACKING_EDGES +
+    ((EDGE_SLOTS * 5 * sizeof(u64) + CITRA_PAGE_SIZE - 1) & ~std::size_t{CITRA_PAGE_MASK});
 
 /// A view takes in all 32 bits of an emulated address, and starts at a multiple of that: the
 /// lower half of a host address in it is the emulated one. What is reserved before it and behind
@@ -107,7 +130,9 @@ std::unique_ptr<Common::SharedBacking> MakeHostBacking() {
     if (!WantsHostMmu() && !for_gpu) {
         return nullptr;
     }
-    auto backing = std::make_unique<Common::SharedBacking>(BACKING_SIZE);
+    // Native code execution maps it in its runner, by a descriptor
+    const bool with_descriptor = WantsHostMmu() && Core::NCE::NativeExecutionWanted();
+    auto backing = std::make_unique<Common::SharedBacking>(BACKING_SIZE, with_descriptor);
     if (!backing->IsValid()) {
         LOG_WARNING(HW_Memory, "The emulated memory was asked for in one shared piece, but "
                                "this host has no shared memory in pages of 4 KiB for it");
@@ -236,6 +261,39 @@ void PageTable::Pointers::ApplyToView(std::size_t first, std::size_t count) {
     if (!host_view) {
         return;
     }
+    WalkRuns(
+        first, count,
+        [this](std::size_t offset, std::size_t backing_offset, std::size_t length, bool writable) {
+            host_view->Map(offset, backing_offset, length, writable);
+            if (mirror) [[unlikely]] {
+                mirror->Map(offset, backing_offset, length, writable);
+            }
+        },
+        [this](std::size_t offset, std::size_t length) {
+            host_view->Unmap(offset, length);
+            if (mirror) [[unlikely]] {
+                mirror->Unmap(offset, length);
+            }
+        });
+}
+
+void PageTable::Pointers::SetMirror(PageViewMirror* mirror_) {
+    mirror = mirror_;
+    if (!mirror || !host_view) {
+        return;
+    }
+    mirror->Reset();
+    WalkRuns(
+        0, PAGE_TABLE_NUM_ENTRIES,
+        [this](std::size_t offset, std::size_t backing_offset, std::size_t length, bool writable) {
+            mirror->Map(offset, backing_offset, length, writable);
+        },
+        [](std::size_t, std::size_t) {});
+}
+
+template <typename MapFn, typename UnmapFn>
+void PageTable::Pointers::WalkRuns(std::size_t first, std::size_t count, MapFn&& map,
+                                   UnmapFn&& unmap) const {
     // Only memory of the backing this view was made for can show in it. Everything else (a
     // page without a pointer: not mapped, cached by the renderer, watched; or memory that is
     // not the emulated system's own) is left empty, so that an access faults and the
@@ -285,13 +343,12 @@ void PageTable::Pointers::ApplyToView(std::size_t first, std::size_t count) {
                 }
                 pages++;
             }
-            host_view->Map(idx * CITRA_PAGE_SIZE, start->offset, pages * CITRA_PAGE_SIZE,
-                           start->writable);
+            map(idx * CITRA_PAGE_SIZE, start->offset, pages * CITRA_PAGE_SIZE, start->writable);
         } else {
             while (idx + pages < end && !shown(idx + pages)) {
                 pages++;
             }
-            host_view->Unmap(idx * CITRA_PAGE_SIZE, pages * CITRA_PAGE_SIZE);
+            unmap(idx * CITRA_PAGE_SIZE, pages * CITRA_PAGE_SIZE);
         }
         idx += pages;
     }
@@ -399,6 +456,446 @@ public:
     /// emulation thread arming pages and mapping memory
     std::mutex mark_mutex;
 
+    /// What a surface covers and what the emulated GPU writes begins and ends anywhere, and a
+    /// cell is 64 bytes: the first and the last cell of an image hold the game's own data as
+    /// often as not. Fire Emblem Awakening reads the word 16 bytes in front of its top screen's
+    /// framebuffer, the heap's note of the block, 450 times a VBlank: each read went to the
+    /// rasterizer to be told there was nothing to fetch, and those that came while commands
+    /// were queued that write the framebuffer waited for them first, 2 ms a VBlank.
+    ///
+    /// So for a cell that is covered or written only in part: which of its bytes are covered
+    /// and which written, a bit each, and for native code execution's runner the bytes a store
+    /// and a load has to be handed over for (RefreshWriteGuard). A cell without a slot is
+    /// whole: covered or written altogether where its bit in surface_cells or written_cells is
+    /// set. A slot is found by the cell's number (64 times its page, plus the cell) plus one,
+    /// from EdgeHash on, within EDGE_PROBES slots, the search ending at a slot that was never
+    /// used; ~0 is a slot given up, which is taken again. Where there is no room for a cell it
+    /// stays whole. In the shared memory, behind the runner's table, where there is one.
+    /// Changed under write_guard_mutex and read without it, as the cells are.
+    struct EdgeSlot {
+        std::atomic<u64> key;
+        std::atomic<u64> covered;
+        std::atomic<u64> written;
+        std::atomic<u64> for_write;
+        std::atomic<u64> for_read;
+    };
+    static_assert(sizeof(EdgeSlot) == 5 * sizeof(u64));
+    static_assert(EDGE_SLOTS == std::size_t{1} << 13);
+    static constexpr u64 EDGE_GIVEN_UP = ~u64{0};
+    EdgeSlot* edges = nullptr;
+    std::unique_ptr<EdgeSlot[]> own_edges;
+    /// The cells of each page that have a slot (as surface_cells)
+    std::vector<u64> edge_cells;
+    /// Whether cells counted whole when the runner's table was last made (LegacyWholeCells)
+    bool whole_cells_seen = false;
+
+    /// Cells count whole, as before
+    static bool WholeCells() {
+        return (Common::TraceMarkers::Experiments5() & Common::TraceMarkers::LegacyWholeCells) != 0;
+    }
+    /// The bits of the bytes `first` to `last` of a cell
+    static u64 ByteMask(u32 first, u32 last) {
+        return (~u64{0} >> (63 - last)) & (~u64{0} << first);
+    }
+    static u32 EdgeHash(u32 cell) {
+        return (cell * 0x9E3779B1u) >> 19;
+    }
+    EdgeSlot* FindEdge(u32 cell) const {
+        const u64 key = u64{cell} + 1;
+        u32 at = EdgeHash(cell);
+        for (std::size_t probe = 0; probe < EDGE_PROBES; probe++) {
+            const u64 have = edges[at].key.load(std::memory_order_acquire);
+            if (have == key) {
+                return &edges[at];
+            }
+            if (have == 0) {
+                break;
+            }
+            at = (at + 1) & (EDGE_SLOTS - 1);
+        }
+        return nullptr;
+    }
+    /// Under the mutex: the slot of a page's cell, a new one where it has none (which says of
+    /// it what its bits say: all or nothing); null if there is no room
+    EdgeSlot* TakeEdge(std::size_t page, u32 cell_of_page) {
+        const u32 cell = static_cast<u32>(page * 64 + cell_of_page);
+        if (EdgeSlot* const have = FindEdge(cell)) {
+            return have;
+        }
+        const u64 bit = u64{1} << cell_of_page;
+        u32 at = EdgeHash(cell);
+        for (std::size_t probe = 0; probe < EDGE_PROBES; probe++) {
+            EdgeSlot& slot = edges[at];
+            const u64 have = slot.key.load(std::memory_order_relaxed);
+            if (have == 0 || have == EDGE_GIVEN_UP) {
+                slot.covered.store((surface_cells[page] & bit) != 0 ? ~u64{0} : 0,
+                                   std::memory_order_relaxed);
+                slot.written.store((written_cells[page] & bit) != 0 ? ~u64{0} : 0,
+                                   std::memory_order_relaxed);
+                slot.for_write.store(~u64{0}, std::memory_order_relaxed);
+                slot.for_read.store(~u64{0}, std::memory_order_relaxed);
+                slot.key.store(u64{cell} + 1, std::memory_order_release);
+                edge_cells[page] |= bit;
+                return &slot;
+            }
+            at = (at + 1) & (EDGE_SLOTS - 1);
+        }
+        return nullptr;
+    }
+    /// Under the mutex: a slot that says no more than the cell's bits do (all or nothing of
+    /// each) is given up
+    void SettleEdge(std::size_t page, u32 cell_of_page, EdgeSlot& slot) {
+        const u64 covered = slot.covered.load(std::memory_order_relaxed);
+        const u64 written = slot.written.load(std::memory_order_relaxed);
+        if ((covered == 0 || covered == ~u64{0}) && (written == 0 || written == ~u64{0})) {
+            edge_cells[page] &= ~(u64{1} << cell_of_page);
+            slot.key.store(EDGE_GIVEN_UP, std::memory_order_release);
+        }
+    }
+    /// The bytes of a page's cell that a surface covers, and that the emulated GPU writes
+    u64 CoveredBytes(std::size_t page, u32 cell_of_page) const {
+        const u64 bit = u64{1} << cell_of_page;
+        if ((surface_cells[page] & bit) == 0) {
+            return 0;
+        }
+        if ((edge_cells[page] & bit) == 0 || WholeCells()) {
+            return ~u64{0};
+        }
+        const EdgeSlot* const slot = FindEdge(static_cast<u32>(page * 64 + cell_of_page));
+        return slot ? slot->covered.load(std::memory_order_relaxed) : ~u64{0};
+    }
+    u64 WrittenBytes(std::size_t page, u32 cell_of_page) const {
+        const u64 bit = u64{1} << cell_of_page;
+        if ((written_cells[page] & bit) == 0) {
+            return 0;
+        }
+        if ((edge_cells[page] & bit) == 0 || WholeCells()) {
+            return ~u64{0};
+        }
+        const EdgeSlot* const slot = FindEdge(static_cast<u32>(page * 64 + cell_of_page));
+        return slot ? slot->written.load(std::memory_order_relaxed) : ~u64{0};
+    }
+    /// Whether a surface covers any of the bytes `first` to `last` of a page, and whether the
+    /// emulated GPU is known to write any of them
+    bool TouchesCovered(std::size_t page, u32 first, u32 last) const {
+        u64 hit = surface_cells[page] & CellMask(first, last);
+        if (hit == 0) {
+            return false;
+        }
+        if ((hit & ~edge_cells[page]) != 0) {
+            return true;
+        }
+        for (; hit != 0; hit &= hit - 1) {
+            const u32 cell = static_cast<u32>(std::countr_zero(hit));
+            const u32 from = std::max(first, cell * 64) - cell * 64;
+            const u32 to = std::min(last, cell * 64 + 63) - cell * 64;
+            if ((CoveredBytes(page, cell) & ByteMask(from, to)) != 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+    bool TouchesWritten(std::size_t page, u32 first, u32 last) const {
+        u64 hit = written_cells[page] & CellMask(first, last);
+        if (hit == 0) {
+            return false;
+        }
+        if ((hit & ~edge_cells[page]) != 0) {
+            return true;
+        }
+        for (; hit != 0; hit &= hit - 1) {
+            const u32 cell = static_cast<u32>(std::countr_zero(hit));
+            const u32 from = std::max(first, cell * 64) - cell * 64;
+            const u32 to = std::min(last, cell * 64 + 63) - cell * 64;
+            if ((WrittenBytes(page, cell) & ByteMask(from, to)) != 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+    /// A surface covers the bytes `first` to `last` of a page from now on, or one that did is
+    /// gone (of a cell without a slot all of it then, as before: the surfaces that are left
+    /// there are set again by whoever takes one away)
+    void SetCoveredBytes(std::size_t page, u32 first, u32 last, bool covered) {
+        std::scoped_lock lock{write_guard_mutex};
+        u64 whole = CellMask(first, last);
+        // Its first and its last cell, where it does not take all of them
+        for (const u32 cell : {first >> 6, last >> 6}) {
+            const u64 bit = u64{1} << cell;
+            const u64 bytes = ByteMask(std::max(first, cell * 64) - cell * 64,
+                                       std::min(last, cell * 64 + 63) - cell * 64);
+            if (bytes == ~u64{0} || (whole & bit) == 0) {
+                continue;
+            }
+            whole &= ~bit;
+            if (covered) {
+                if ((surface_cells[page] & bit) != 0 && (edge_cells[page] & bit) == 0) {
+                    continue; // (all of it is covered already)
+                }
+                if (EdgeSlot* const slot = TakeEdge(page, cell)) {
+                    slot->covered.store(slot->covered.load(std::memory_order_relaxed) | bytes,
+                                        std::memory_order_relaxed);
+                    SettleEdge(page, cell, *slot);
+                }
+                surface_cells[page] |= bit;
+                continue;
+            }
+            EdgeSlot* const slot = (edge_cells[page] & bit) != 0
+                                       ? FindEdge(static_cast<u32>(page * 64 + cell))
+                                       : nullptr;
+            if (!slot) {
+                surface_cells[page] &= ~bit;
+                continue;
+            }
+            const u64 left = slot->covered.load(std::memory_order_relaxed) & ~bytes;
+            slot->covered.store(left, std::memory_order_relaxed);
+            if (left == 0) {
+                surface_cells[page] &= ~bit;
+            }
+            SettleEdge(page, cell, *slot);
+        }
+        // The cells it takes all of
+        for (u64 slots = whole & edge_cells[page]; slots != 0; slots &= slots - 1) {
+            const u32 cell = static_cast<u32>(std::countr_zero(slots));
+            if (EdgeSlot* const slot = FindEdge(static_cast<u32>(page * 64 + cell))) {
+                slot->covered.store(covered ? ~u64{0} : 0, std::memory_order_relaxed);
+                SettleEdge(page, cell, *slot);
+            }
+        }
+        if (covered) {
+            surface_cells[page] |= whole;
+        } else {
+            surface_cells[page] &= ~whole;
+        }
+    }
+    /// The emulated GPU is known to write the bytes `first` to `last` of a page (emulation
+    /// thread)
+    void AddWrittenBytes(std::size_t page, u32 first, u32 last) {
+        std::scoped_lock lock{write_guard_mutex};
+        u64 whole = CellMask(first, last);
+        for (const u32 cell : {first >> 6, last >> 6}) {
+            const u64 bit = u64{1} << cell;
+            const u64 bytes = ByteMask(std::max(first, cell * 64) - cell * 64,
+                                       std::min(last, cell * 64 + 63) - cell * 64);
+            if (bytes == ~u64{0} || (whole & bit) == 0) {
+                continue;
+            }
+            whole &= ~bit;
+            if ((written_cells[page] & bit) != 0 && (edge_cells[page] & bit) == 0) {
+                continue; // (all of it is written already)
+            }
+            if (EdgeSlot* const slot = TakeEdge(page, cell)) {
+                slot->written.store(slot->written.load(std::memory_order_relaxed) | bytes,
+                                    std::memory_order_relaxed);
+                SettleEdge(page, cell, *slot);
+            }
+            written_cells[page] |= bit;
+        }
+        for (u64 slots = whole & edge_cells[page]; slots != 0; slots &= slots - 1) {
+            const u32 cell = static_cast<u32>(std::countr_zero(slots));
+            if (EdgeSlot* const slot = FindEdge(static_cast<u32>(page * 64 + cell))) {
+                slot->written.store(~u64{0}, std::memory_order_relaxed);
+                SettleEdge(page, cell, *slot);
+            }
+        }
+        written_cells[page] |= whole;
+    }
+    /// No surface covers anything any more
+    void ClearCoveredBytes() {
+        std::scoped_lock lock{write_guard_mutex};
+        for (std::size_t at = 0; at < EDGE_SLOTS; at++) {
+            const u64 key = edges[at].key.load(std::memory_order_relaxed);
+            if (key == 0 || key == EDGE_GIVEN_UP) {
+                continue;
+            }
+            edges[at].covered.store(0, std::memory_order_relaxed);
+            SettleEdge(static_cast<std::size_t>((key - 1) / 64), static_cast<u32>((key - 1) % 64),
+                       edges[at]);
+        }
+        std::fill(surface_cells.begin(), surface_cells.end(), u64{0});
+    }
+
+    /// For native code execution, whose runner makes the accesses that are nobody's business
+    /// itself (WriteNeedsAnnouncing and ReadTouchesSurface say which those are; here is the
+    /// same for a reader that has only this table). Two words for each page, as surface_cells:
+    /// the cells of 64 bytes a write to which has to come to the emulator, and those a read of
+    /// which has to. A page that is watched: every cell, for both. A page that is shut
+    /// (commands still to be decoded write it) and not armed: for both, what a surface covers
+    /// and what the GPU is known to write of it (BesideGpuWritten); shut and armed: every
+    /// cell. Otherwise, for a write: what a surface covers, or every cell of an armed page;
+    /// for a read: every cell, until the rasterizer has looked at the page and found a surface
+    /// on it holding something newer (holds_newer_pages), and then what a surface covers. In
+    /// the shared memory, behind the emulated system's own; all cells until something is
+    /// known of a page. And whatever else holds, no read of a cell that lies wholly within a
+    /// stretch the rasterizer gives the game late (late_ranges, which change under the mutex
+    /// for that) has to come: it is of memory as it is. Whoever changes a page's marks or cells
+    /// says so afterwards (RefreshWriteGuard), under the mutex: the last to do so has seen
+    /// every change.
+    u64* write_guard = nullptr;
+    std::mutex write_guard_mutex;
+
+    void RefreshWriteGuard(std::size_t cell_page) {
+        if (!write_guard || cell_page >= WRITE_GUARD_PAGES) {
+            return;
+        }
+        const std::size_t fcram_pages = FCRAM_N3DS_SIZE >> CITRA_PAGE_BITS;
+        std::scoped_lock lock{write_guard_mutex};
+        // (the markers know which addresses they have: one outside them is not marked)
+        bool watched = false;
+        bool shut = false;
+        bool armed = false;
+        const auto look = [&](VAddr vaddr) {
+            watched = watched || watch_marker.IsCached(vaddr);
+            shut = shut || shut_marker.IsCached(vaddr);
+            armed = armed || armed_marker.IsCached(vaddr);
+        };
+        if (cell_page < fcram_pages) {
+            const u32 offset = static_cast<u32>(cell_page << CITRA_PAGE_BITS);
+            look(LINEAR_HEAP_VADDR + offset);
+            look(NEW_LINEAR_HEAP_VADDR + offset);
+            // a plugin's framebuffer shows main memory at a third address
+            watched = watched || plugin_fb_address != 0;
+        } else {
+            look(VRAM_VADDR + static_cast<u32>((cell_page - fcram_pages) << CITRA_PAGE_BITS));
+        }
+        const u64 cells = surface_cells[cell_page];
+        const bool shut_by_cells = !armed && (Common::TraceMarkers::Experiments4() &
+                                              Common::TraceMarkers::LegacyGpuWrittenPages) == 0;
+        const bool write_by_cells = !armed && (Common::TraceMarkers::Experiments2() &
+                                               Common::TraceMarkers::LegacyWriteAnnouncements) == 0;
+        const bool read_by_cells =
+            cell_page < holds_newer_pages.size() && holds_newer_pages[cell_page] != 0 &&
+            (Common::TraceMarkers::Experiments3() &
+             Common::TraceMarkers::LegacyReadAnnouncements) == 0;
+        u64 for_write = ~u64{0};
+        u64 for_read = ~u64{0};
+        if (watched) {
+            // (every cell)
+        } else if (shut) {
+            if (shut_by_cells) {
+                for_write = for_read = cells | written_cells[cell_page];
+            }
+        } else {
+            if (write_by_cells) {
+                for_write = cells;
+            }
+            if (read_by_cells) {
+                for_read = cells;
+            }
+        }
+        const PAddr page_start = CellPageAddress(cell_page);
+        // What the game is given late (IsExemptRead): the cells that lie wholly within it
+        if (for_read != 0 && !late_ranges.empty()) {
+            for (const LateRange& range : late_ranges) {
+                if (late_vblank - range.last_vblank > LATE_RANGE_VBLANKS ||
+                    u64{range.addr} + range.size <= page_start ||
+                    range.addr >= u64{page_start} + CITRA_PAGE_SIZE) {
+                    continue;
+                }
+                const u64 from = (std::max<u64>(range.addr, page_start) - page_start + 63) / 64;
+                const u64 to =
+                    (std::min<u64>(u64{range.addr} + range.size, u64{page_start} + CITRA_PAGE_SIZE) -
+                     page_start) /
+                    64;
+                if (to > from) {
+                    for_read &= ~((~u64{0} >> (64 - (to - from))) << from);
+                }
+            }
+        }
+        // The cells covered or written only in part: the same rules for the bytes of each
+        // (EdgeSlot), and the cell's bit by whether any byte is left. The bytes before the
+        // bits: the runner looks at a cell's bytes only where its bit is set.
+        const bool whole_cells = WholeCells();
+        for (u64 partial = edge_cells[cell_page]; partial != 0; partial &= partial - 1) {
+            const u32 cell = static_cast<u32>(std::countr_zero(partial));
+            EdgeSlot* const slot = FindEdge(static_cast<u32>(cell_page * 64 + cell));
+            if (!slot) {
+                continue;
+            }
+            u64 write_bytes = ~u64{0};
+            u64 read_bytes = ~u64{0};
+            if (!whole_cells) {
+                const u64 covered = slot->covered.load(std::memory_order_relaxed);
+                const u64 written = slot->written.load(std::memory_order_relaxed);
+                if (watched) {
+                    // (every byte)
+                } else if (shut) {
+                    if (shut_by_cells) {
+                        write_bytes = read_bytes = covered | written;
+                    }
+                } else {
+                    if (write_by_cells) {
+                        write_bytes = covered;
+                    }
+                    if (read_by_cells) {
+                        read_bytes = covered;
+                    }
+                }
+                const u64 cell_start = u64{page_start} + cell * 64;
+                for (const LateRange& range : late_ranges) {
+                    if (late_vblank - range.last_vblank > LATE_RANGE_VBLANKS ||
+                        u64{range.addr} + range.size <= cell_start ||
+                        range.addr >= cell_start + 64) {
+                        continue;
+                    }
+                    const u64 from = std::max<u64>(range.addr, cell_start) - cell_start;
+                    const u64 to =
+                        std::min<u64>(u64{range.addr} + range.size, cell_start + 64) - cell_start;
+                    read_bytes &= ~ByteMask(static_cast<u32>(from), static_cast<u32>(to - 1));
+                }
+                const u64 bit = u64{1} << cell;
+                for_write = write_bytes != 0 ? for_write | bit : for_write & ~bit;
+                for_read = read_bytes != 0 ? for_read | bit : for_read & ~bit;
+            }
+            slot->for_write.store(write_bytes, std::memory_order_relaxed);
+            slot->for_read.store(read_bytes, std::memory_order_relaxed);
+        }
+        write_guard[2 * cell_page] = for_write;
+        write_guard[2 * cell_page + 1] = for_read;
+    }
+
+    /// RefreshWriteGuard for every page a stretch lies on
+    void RefreshWriteGuardOver(PAddr addr, u32 size) {
+        if (!write_guard || size == 0) {
+            return;
+        }
+        const u64 last = u64{addr} + size - 1;
+        for (u64 at = addr & ~CITRA_PAGE_MASK; at <= last; at += CITRA_PAGE_SIZE) {
+            if (const auto page = CellPage(static_cast<PAddr>(at))) {
+                RefreshWriteGuard(*page);
+            }
+        }
+    }
+
+    /// For a profiling build's count of the accesses that came to the emulator: what the page
+    /// at `vaddr` is by its marks, a bit each: 1 cached, 2 readable, 4 watched, 8 armed, 16
+    /// shut, 32 found to hold something newer, 64 the address's cell is one a surface covers,
+    /// 128 one the GPU is known to write, 256 the table for the runner has it for writes, 512
+    /// for reads, 1024 the address's byte is one a surface covers, 2048 one the GPU is known to
+    /// write
+    u32 DescribePage(VAddr vaddr, PAddr paddr) {
+        u32 bits = (cache_marker.IsCached(vaddr) ? 1u : 0u) |
+                   (readable_marker.IsCached(vaddr) ? 2u : 0u) |
+                   (watch_marker.IsCached(vaddr) ? 4u : 0u) |
+                   (armed_marker.IsCached(vaddr) ? 8u : 0u) |
+                   (shut_marker.IsCached(vaddr) ? 16u : 0u);
+        if (const auto page = CellPage(paddr)) {
+            const u64 cell = u64{1} << ((paddr & CITRA_PAGE_MASK) >> 6);
+            bits |= (*page < holds_newer_pages.size() && holds_newer_pages[*page] != 0 ? 32u : 0u) |
+                    ((surface_cells[*page] & cell) != 0 ? 64u : 0u) |
+                    ((written_cells[*page] & cell) != 0 ? 128u : 0u);
+            if (write_guard) {
+                bits |= ((write_guard[2 * *page] & cell) != 0 ? 256u : 0u) |
+                        ((write_guard[2 * *page + 1] & cell) != 0 ? 512u : 0u);
+            }
+            const u32 cell_of_page = (paddr & CITRA_PAGE_MASK) >> 6;
+            const u64 byte = u64{1} << (paddr & 63);
+            bits |= ((CoveredBytes(*page, cell_of_page) & byte) != 0 ? 1024u : 0u) |
+                    ((WrittenBytes(*page, cell_of_page) & byte) != 0 ? 2048u : 0u);
+        }
+        return bits;
+    }
+
     /// Whether a page that was found to be plain and without a pointer, which none is, is so all
     /// the same. The marks of a page are changed by the thread that decodes GPU commands, the
     /// type and the pointer one after the other, and another thread may come to see the second
@@ -429,10 +926,44 @@ public:
     /// thread; it only grows. A page shut for the decoder is waited for only by what touches
     /// these or a surface (BesideGpuWritten).
     std::vector<u64> written_cells;
-    /// Decoder thread: the cells of written_cells it has noted, and (under reference_mutex)
-    /// those the emulation thread has not taken over yet
+    /// Decoder thread: the cells it has noted as written altogether, the bytes it has noted
+    /// of cells written in part (by the cell's number), and (under reference_mutex) the
+    /// stretches the emulation thread has not taken over yet: a page, its first and last byte
     std::vector<u64> written_cells_noted;
-    std::vector<std::pair<u32, u64>> new_written_cells;
+    std::unordered_map<u32, u64> written_bytes_noted;
+    std::vector<std::array<u32, 3>> new_written_stretches;
+
+    /// Decoder thread: the bytes `first` to `last` of a page are written
+    void NoteWrittenStretch(std::size_t page, u32 first, u32 last) {
+        u64 whole = CellMask(first, last);
+        bool fresh = false;
+        for (const u32 cell : {first >> 6, last >> 6}) {
+            const u64 bit = u64{1} << cell;
+            const u64 bytes = ByteMask(std::max(first, cell * 64) - cell * 64,
+                                       std::min(last, cell * 64 + 63) - cell * 64);
+            if (bytes == ~u64{0} || (whole & bit) == 0) {
+                continue;
+            }
+            whole &= ~bit;
+            if ((written_cells_noted[page] & bit) != 0) {
+                continue;
+            }
+            u64& known = written_bytes_noted[static_cast<u32>(page * 64 + cell)];
+            if ((known & bytes) != bytes) {
+                known |= bytes;
+                fresh = true;
+            }
+        }
+        if ((written_cells_noted[page] & whole) != whole) {
+            written_cells_noted[page] |= whole;
+            fresh = true;
+        }
+        if (fresh) {
+            // Handed to the emulation thread at the next hand-over, with the page
+            std::scoped_lock lock{reference_mutex};
+            new_written_stretches.push_back({static_cast<u32>(page), first, last});
+        }
+    }
     /// Decoder thread: how often the emulated GPU wrote each page, for telling whether what it
     /// rendered and a draw samples has changed (Pica::PicaCore's repeated lists), and which of
     /// the page's 64-byte cells it ever wrote: a stretch none of whose cells it wrote has not
@@ -677,11 +1208,8 @@ public:
             if (bit != 2) {
                 reference_cells[*page] |= cells;
                 reference_kind[*page] = static_cast<u8>(kind);
-            } else if ((written_cells_noted[*page] & cells) != cells) {
-                // Handed to the emulation thread at the next hand-over, with the page
-                written_cells_noted[*page] |= cells;
-                std::scoped_lock lock{reference_mutex};
-                new_written_cells.emplace_back(static_cast<u32>(*page), cells);
+            } else {
+                NoteWrittenStretch(*page, first, end);
             }
             if ((reference_noted[*page] & bit) != 0) {
                 continue;
@@ -721,7 +1249,7 @@ public:
                 continue;
             }
             const u64 mask = CellMask(in_page, in_page + take - 1);
-            if (page && (surface_cells[*page] & mask) != 0) {
+            if (page && TouchesCovered(*page, in_page, in_page + take - 1)) {
                 return Reason::WriteSurface;
             }
             const bool armed = page && armed_marker.IsCached(v);
@@ -758,7 +1286,7 @@ public:
         gpu_written_figures.waited[age <= 2 ? 0 : age <= WRITTEN_FOR ? 1 : 2]++;
         const u32 in_page = paddr & CITRA_PAGE_MASK;
         const u32 last = std::min<u32>(in_page + size, CITRA_PAGE_SIZE) - 1;
-        if ((surface_cells[*page] & CellMask(in_page, last)) == 0) {
+        if (!TouchesCovered(*page, in_page, last)) {
             gpu_written_figures.beside_surfaces++;
         }
         if (gpu_written_pages.size() < 4096) {
@@ -862,7 +1390,7 @@ public:
             }
             const u32 in_page = (paddr + done) & CITRA_PAGE_MASK;
             const u32 take = std::min(size - done, CITRA_PAGE_SIZE - in_page);
-            if ((surface_cells[*page] & CellMask(in_page, in_page + take - 1)) != 0) {
+            if (TouchesCovered(*page, in_page, in_page + take - 1)) {
                 return true;
             }
             done += take;
@@ -900,7 +1428,7 @@ public:
             }
             const u32 in_page = (paddr + done) & CITRA_PAGE_MASK;
             const u32 take = std::min(size - done, CITRA_PAGE_SIZE - in_page);
-            if ((surface_cells[*page] & CellMask(in_page, in_page + take - 1)) != 0) {
+            if (TouchesCovered(*page, in_page, in_page + take - 1)) {
                 return true;
             }
             done += take;
@@ -932,12 +1460,11 @@ public:
             if (!page || watch_marker.IsCached(v) || armed_marker.IsCached(v)) {
                 return false;
             }
-            const u64 cells = CellMask(in_page, in_page + take - 1);
-            if ((surface_cells[*page] & cells) != 0) {
+            if (TouchesCovered(*page, in_page, in_page + take - 1)) {
                 return false;
             }
             if (shut_marker.IsCached(v)) {
-                if ((written_cells[*page] & cells) != 0) {
+                if (TouchesWritten(*page, in_page, in_page + take - 1)) {
                     return false;
                 }
                 shut_seen = true;
@@ -1339,6 +1866,7 @@ MemorySystem::Impl::Impl(Core::System& system_)
     reference_cells.resize(surface_cells.size());
     written_cells.resize(surface_cells.size());
     written_cells_noted.resize(surface_cells.size());
+    edge_cells.resize(surface_cells.size());
     gpu_write_counts.resize(surface_cells.size());
     gpu_write_cells.resize(surface_cells.size());
     cpu_write_counts.resize(surface_cells.size());
@@ -1350,6 +1878,15 @@ MemorySystem::Impl::Impl(Core::System& system_)
     snapshot_slot.resize(surface_cells.size());
     snapshot_last_read = std::make_unique<std::atomic<u32>[]>(surface_cells.size());
     volatile_flag = std::make_unique<std::atomic<u8>[]>(surface_cells.size());
+    if (backing) {
+        write_guard = reinterpret_cast<u64*>(backing->Data() + BACKING_WRITE_GUARD);
+        std::fill_n(write_guard, WRITE_GUARD_PAGES * 2, ~u64{0});
+        edges = reinterpret_cast<EdgeSlot*>(backing->Data() + BACKING_EDGES);
+        std::uninitialized_value_construct_n(edges, EDGE_SLOTS);
+    } else {
+        own_edges = std::make_unique<EdgeSlot[]>(EDGE_SLOTS);
+        edges = own_edges.get();
+    }
     // The page tables made from here on get their views of it
     if (WantsHostMmu()) {
         host_backing = backing.get();
@@ -1391,6 +1928,62 @@ std::span<u8> MemorySystem::GetHostPool() const {
         return {};
     }
     return {impl->backing->Data(), impl->backing->Size()};
+}
+
+int MemorySystem::GetHostPoolDescriptor() const {
+    return impl->backing ? impl->backing->Descriptor() : -1;
+}
+
+std::optional<std::size_t> MemorySystem::GetKernelPagesCopy() const {
+    if (!impl->backing) {
+        return std::nullopt;
+    }
+    return BACKING_KERNEL_PAGES;
+}
+
+u32 MemorySystem::DescribePageForDebug(VAddr vaddr) {
+    PAddr paddr = 0;
+    if (vaddr >= NEW_LINEAR_HEAP_VADDR && vaddr < NEW_LINEAR_HEAP_VADDR_END) {
+        paddr = vaddr - NEW_LINEAR_HEAP_VADDR + FCRAM_PADDR;
+    } else if (vaddr >= LINEAR_HEAP_VADDR && vaddr < LINEAR_HEAP_VADDR_END) {
+        paddr = vaddr - LINEAR_HEAP_VADDR + FCRAM_PADDR;
+    } else if (vaddr >= VRAM_VADDR && vaddr < VRAM_VADDR_END) {
+        paddr = vaddr - VRAM_VADDR + VRAM_PADDR;
+    }
+    return impl->DescribePage(vaddr, paddr);
+}
+
+std::optional<MemorySystem::WriteGuard> MemorySystem::GetWriteGuard() const {
+    if (!impl->write_guard) {
+        return std::nullopt;
+    }
+    return WriteGuard{
+        .offset = BACKING_WRITE_GUARD,
+        .pages = WRITE_GUARD_PAGES,
+        .fcram_offset = BACKING_FCRAM,
+        .fcram_size = FCRAM_N3DS_SIZE,
+        .vram_offset = BACKING_VRAM,
+        .vram_size = VRAM_SIZE,
+        .linear_address = LINEAR_HEAP_VADDR,
+        .linear_size = LINEAR_HEAP_SIZE,
+        .new_linear_address = NEW_LINEAR_HEAP_VADDR,
+        .new_linear_size = NEW_LINEAR_HEAP_SIZE,
+        .vram_address = VRAM_VADDR,
+        .edge_offset = BACKING_EDGES,
+        .edge_slots = EDGE_SLOTS,
+        .edge_probes = EDGE_PROBES,
+    };
+}
+
+void MemorySystem::CloseHostPoolDescriptor() {
+    if (impl->backing) {
+        impl->backing->CloseDescriptor();
+    }
+}
+
+void MemorySystem::MirrorPageTable(PageTable& page_table, PageViewMirror* mirror) {
+    std::scoped_lock mark_lock{impl->mark_mutex};
+    page_table.pointers.SetMirror(mirror);
 }
 
 void MemorySystem::RasterizerFlushVirtualRegion(VAddr start, u32 size, FlushMode mode) {
@@ -2121,6 +2714,9 @@ void MemorySystem::MarkRegionForRasterizer(PAddr start, u32 size, bool set, int 
                 ApplyReadThrough(*page_table, vaddr);
             }
         }
+        if (const auto page = Impl::CellPage(paddr)) {
+            impl->RefreshWriteGuard(*page);
+        }
     }
 }
 
@@ -2152,20 +2748,19 @@ void MemorySystem::RasterizerSetSurfaceCells(PAddr start, u32 size, bool covered
         const u32 in_page = (start + done) & CITRA_PAGE_MASK;
         const u32 take = std::min(size - done, CITRA_PAGE_SIZE - in_page);
         if (const auto page = Impl::CellPage(start + done)) {
-            const u64 mask = Impl::CellMask(in_page, in_page + take - 1);
-            if (covered) {
-                cells[*page] |= mask;
-            } else {
-                cells[*page] &= ~mask;
-            }
+            impl->SetCoveredBytes(*page, in_page, in_page + take - 1, covered);
+            impl->RefreshWriteGuard(*page);
         }
         done += take;
     }
 }
 
 void MemorySystem::RasterizerClearSurfaceCells() {
-    std::fill(impl->surface_cells.begin(), impl->surface_cells.end(), u64{0});
+    impl->ClearCoveredBytes();
     std::fill(impl->holds_newer_pages.begin(), impl->holds_newer_pages.end(), u8{0});
+    for (std::size_t page = 0; page < WRITE_GUARD_PAGES; page++) {
+        impl->RefreshWriteGuard(page);
+    }
 }
 
 void MemorySystem::RasterizerNotePageHoldsNewer(PAddr start) {
@@ -2174,6 +2769,7 @@ void MemorySystem::RasterizerNotePageHoldsNewer(PAddr start) {
     }
     if (const auto page = Impl::CellPage(start)) {
         impl->holds_newer_pages[*page] = 1;
+        impl->RefreshWriteGuard(*page);
     }
 }
 
@@ -2310,19 +2906,20 @@ void MemorySystem::ArmGpuReferences(bool for_list, bool for_transfer, u64 queued
     std::vector<u32> fresh_list;
     std::vector<u32> fresh_transfer;
     std::vector<u32> fresh_written;
-    std::vector<std::pair<u32, u64>> fresh_written_cells;
+    std::vector<std::array<u32, 3>> fresh_written_stretches;
     {
         std::scoped_lock lock{impl->reference_mutex};
         fresh_list.swap(impl->new_references);
         fresh_transfer.swap(impl->new_transfer_references);
         fresh_written.swap(impl->new_written);
-        fresh_written_cells.swap(impl->new_written_cells);
+        fresh_written_stretches.swap(impl->new_written_stretches);
     }
     for (const u32 page : fresh_written) {
         impl->gpu_wrote[page] = impl->late_vblank;
     }
-    for (const auto& [page, cells] : fresh_written_cells) {
-        impl->written_cells[page] |= cells;
+    for (const auto& [page, first, last] : fresh_written_stretches) {
+        impl->AddWrittenBytes(page, first, last);
+        impl->RefreshWriteGuard(page);
     }
     if (for_transfer && source_size != 0) {
         // Known from the command, without the decoder having been there: learnt and armed
@@ -2350,7 +2947,8 @@ void MemorySystem::ArmGpuReferences(bool for_list, bool for_transfer, u64 queued
             const u32 first = at < addr ? addr & CITRA_PAGE_MASK : 0;
             const u32 end = at + CITRA_PAGE_SIZE - 1 > last ? static_cast<u32>(last) & CITRA_PAGE_MASK
                                                             : CITRA_PAGE_MASK;
-            impl->written_cells[*page] |= Impl::CellMask(first, end);
+            impl->AddWrittenBytes(*page, first, end);
+            impl->RefreshWriteGuard(*page);
             impl->gpu_wrote[*page] = impl->late_vblank;
             if ((impl->reference_state[*page] & 4) == 0) {
                 fresh_written.push_back(static_cast<u32>(*page));
@@ -2580,14 +3178,29 @@ MemorySystem::GpuWrittenFigures MemorySystem::TakeGpuWrittenFigures() {
 void MemorySystem::ExemptReads(PAddr addr, u32 size) {
     for (Impl::LateRange& range : impl->late_ranges) {
         if (range.addr == addr && range.size == size) {
+            const bool was_over =
+                impl->late_vblank - range.last_vblank > Impl::LATE_RANGE_VBLANKS;
             range.last_vblank = impl->late_vblank;
+            if (was_over) {
+                impl->RefreshWriteGuardOver(addr, size);
+            }
             return;
         }
     }
-    if (impl->late_ranges.size() >= 16) {
-        impl->late_ranges.erase(impl->late_ranges.begin());
+    // (the table for native code execution's runner is made from these on other threads too)
+    std::optional<Impl::LateRange> dropped;
+    {
+        std::scoped_lock lock{impl->write_guard_mutex};
+        if (impl->late_ranges.size() >= 16) {
+            dropped = impl->late_ranges.front();
+            impl->late_ranges.erase(impl->late_ranges.begin());
+        }
+        impl->late_ranges.push_back({addr, size, impl->late_vblank});
     }
-    impl->late_ranges.push_back({addr, size, impl->late_vblank});
+    if (dropped) {
+        impl->RefreshWriteGuardOver(dropped->addr, dropped->size);
+    }
+    impl->RefreshWriteGuardOver(addr, size);
 }
 
 void MemorySystem::PostLateWrite(PAddr addr, std::vector<u8>&& bytes) {
@@ -2598,6 +3211,21 @@ void MemorySystem::PostLateWrite(PAddr addr, std::vector<u8>&& bytes) {
 
 void MemorySystem::ApplyLateWrites() {
     impl->late_vblank++;
+    // (cells count whole or by the byte from now on: the runner's table is made anew)
+    if (const bool whole = Impl::WholeCells(); whole != impl->whole_cells_seen) [[unlikely]] {
+        impl->whole_cells_seen = whole;
+        for (std::size_t page = 0; page < impl->edge_cells.size(); page++) {
+            if (impl->edge_cells[page] != 0) {
+                impl->RefreshWriteGuard(page);
+            }
+        }
+    }
+    // A stretch the game was given late and is no longer: reads of it come to the emulator again
+    for (const Impl::LateRange& range : impl->late_ranges) {
+        if (impl->late_vblank - range.last_vblank == Impl::LATE_RANGE_VBLANKS + 1) {
+            impl->RefreshWriteGuardOver(range.addr, range.size);
+        }
+    }
     if (impl->late_vblank >= impl->next_note_written) {
         impl->next_note_written = impl->late_vblank + Impl::WRITTEN_NOTED_EVERY;
         impl->note_written_anew.store(true, std::memory_order_relaxed);
@@ -2620,7 +3248,12 @@ void MemorySystem::ApplyLateWrites() {
                 if (u8* const target = GetPhysicalPointer(addr)) {
                     std::memcpy(target, bytes.data(), bytes.size());
                 }
+                const bool was_over =
+                    impl->late_vblank - range.last_vblank > Impl::LATE_RANGE_VBLANKS;
                 range.last_vblank = impl->late_vblank;
+                if (was_over) {
+                    impl->RefreshWriteGuardOver(range.addr, range.size);
+                }
                 break;
             }
         }
@@ -2857,6 +3490,7 @@ void MemorySystem::RasterizerMarkRegionReadable(PAddr start, u32 size, bool read
             page && *page < impl->holds_newer_pages.size()) {
             // Looked at anew at the next read that is announced
             impl->holds_newer_pages[*page] = 0;
+            impl->RefreshWriteGuard(*page);
         }
         for (VAddr vaddr : PhysicalToVirtualAddressForRasterizer(paddr)) {
             // Only of a cached page can this be said

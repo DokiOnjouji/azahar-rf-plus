@@ -31,6 +31,9 @@ val gpuDriverPath = "${layout.buildDirectory.get().asFile.path}/generated/gpuDri
 // Filled by shader_runtime.gradle.kts
 val shaderRuntimePath = "${layout.buildDirectory.get().asFile.path}/generated/shaderRuntime"
 
+// Filled by the task buildNceRunner below
+val nceRunnerPath = "${layout.buildDirectory.get().asFile.path}/generated/nceRunner"
+
 android {
     namespace = "org.citra.citra_emu"
 
@@ -55,6 +58,8 @@ android {
         jniLibs.useLegacyPackaging = true
         // A GPU driver that is put in stays as it was built: profilers name its functions
         jniLibs.keepDebugSymbols += "**/libvulkan*.so"
+        // The runner of native code execution is a 32-bit program, not a library of this ABI
+        jniLibs.keepDebugSymbols += "**/libnce_runner.so"
     }
 
     buildFeatures {
@@ -242,8 +247,56 @@ android {
             assets.srcDir("$gpuDriverPath/assets")
             // And for librashader, which runs RetroArch shader presets, if it is put in
             jniLibs.srcDir("$shaderRuntimePath/jniLibs")
+            // And for the runner of native code execution
+            jniLibs.srcDir("$nceRunnerPath/jniLibs")
         }
     }
+}
+
+// The runner of native code execution (src/core/arm/nce/runner): a 32-bit ARM program, with no
+// library, that the app starts on devices whose processor runs 32-bit code to run the game's code
+// there (Core::ARM_Native). Built with the NDK's clang and put with the arm64 libraries, which
+// is where an app may start a program from; installed devices extract it (legacy packaging).
+val buildNceRunner = tasks.register("buildNceRunner") {
+    val sources = file("../../core/arm/nce")
+    val output = file("$nceRunnerPath/jniLibs/arm64-v8a/libnce_runner.so")
+    inputs.dir(sources)
+    outputs.file(output)
+    doLast {
+        val os = System.getProperty("os.name").lowercase()
+        val host = when {
+            os.contains("windows") -> "windows-x86_64"
+            os.contains("mac") -> "darwin-x86_64"
+            else -> "linux-x86_64"
+        }
+        val bin = android.ndkDirectory.resolve("toolchains/llvm/prebuilt/$host/bin")
+        val clang = bin.resolve(if (os.contains("windows")) "clang.exe" else "clang").path
+        fun run(vararg args: String): String {
+            val process = ProcessBuilder(*args).redirectErrorStream(true).start()
+            val text = process.inputStream.bufferedReader().readText()
+            if (process.waitFor() != 0) {
+                throw GradleException("NCE runner: ${args.joinToString(" ")}\n$text")
+            }
+            return text.trim()
+        }
+        val target = "--target=armv8a-linux-androideabi29"
+        val builtins = run(clang, target, "-rtlib=compiler-rt", "-print-libgcc-file-name")
+        output.parentFile.mkdirs()
+        run(
+            clang, target, "-marm", "-mfloat-abi=soft", "-O2", "-ffreestanding", "-fno-builtin",
+            "-fno-stack-protector", "-fno-pic", "-fomit-frame-pointer",
+            "-I", sources.path, "-nostdlib", "-static",
+            "-Wl,--image-base=0x70000000", "-Wl,-z,max-page-size=16384", "-Wl,--build-id=none",
+            "-Wl,-e,_start", "-o", output.path,
+            sources.resolve("runner/runner.c").path, sources.resolve("runner/runner_asm.S").path,
+            builtins
+        )
+        logger.lifecycle("NCE runner: ${output.length()} bytes")
+    }
+}
+
+tasks.named("preBuild") {
+    dependsOn(buildNceRunner)
 }
 
 dependencies {

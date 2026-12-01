@@ -2226,6 +2226,16 @@ class SettingsFragmentPresenter(
             add(
                 SwitchSetting(
                     editingSettings,
+                    BooleanSetting.USE_NATIVE_EXECUTION,
+                    R.string.use_native_execution,
+                    R.string.use_native_execution_description,
+                    BooleanSetting.USE_NATIVE_EXECUTION.key,
+                    BooleanSetting.USE_NATIVE_EXECUTION.defaultValue
+                )
+            )
+            add(
+                SwitchSetting(
+                    editingSettings,
                     BooleanSetting.USE_FASTINTERP,
                     R.string.use_fastinterp,
                     R.string.use_fastinterp_description,

@@ -62,6 +62,21 @@ enum class PageType : u8 {
 };
 
 /**
+ * Another process's copy of a page table's host view (PageTable::Pointers::HostView): told the
+ * same changes, in the same runs of pages. Offsets are emulated addresses; memory is a stretch of
+ * the emulated system's shared memory, by its offset there.
+ */
+class PageViewMirror {
+public:
+    virtual ~PageViewMirror() = default;
+    virtual void Map(std::size_t offset, std::size_t backing_offset, std::size_t length,
+                     bool writable) = 0;
+    virtual void Unmap(std::size_t offset, std::size_t length) = 0;
+    /// Everything is unmapped
+    virtual void Reset() = 0;
+};
+
+/**
  * A (reasonably) fast way of allowing switchable and remappable process address spaces. It loosely
  * mimics the way a real CPU page table works, but instead is optimized for minimal decoding and
  * fetching requirements when accessing. In the usual case of an access to regular memory, it only
@@ -138,10 +153,29 @@ struct PageTable {
         /// MemorySystem::RasterizerMarkRegionWatched. Null takes it back. Does nothing
         /// without a view.
         void SetReadOnly(std::size_t idx, u8* memory);
+        /// Whether the page without a pointer shows its memory readable in the host's view
+        bool IsShownReadOnly(std::size_t idx) const {
+            return read_only.find(static_cast<u32>(idx)) != read_only.end();
+        }
+
+        /// From now on every change to the host's view is made in `mirror` as well, which is
+        /// first made the same as the view. Null stops that. Under the lock that guards marks
+        /// (MemorySystem::MirrorPageTable).
+        void SetMirror(PageViewMirror* mirror);
+
+        [[nodiscard]] PageViewMirror* Mirror() const {
+            return mirror;
+        }
 
     private:
         void NoteChange(std::size_t idx);
         void ApplyToView(std::size_t first, std::size_t count);
+        /// The view's content for these pages, in runs: map(offset, backing_offset, length,
+        /// writable) and unmap(offset, length)
+        template <typename MapFn, typename UnmapFn>
+        void WalkRuns(std::size_t first, std::size_t count, MapFn&& map, UnmapFn&& unmap) const;
+
+        PageViewMirror* mirror = nullptr;
 
         std::array<u8*, PAGE_TABLE_NUM_ENTRIES> raw;
         std::array<MemoryRef, PAGE_TABLE_NUM_ENTRIES> refs;
@@ -357,6 +391,54 @@ public:
     /// which lets a host GPU that can take memory by its address use the emulated memory
     /// where it is. Empty otherwise.
     [[nodiscard]] std::span<u8> GetHostPool() const;
+
+    /// The descriptor the host pool is made from, for another process to map it (native code
+    /// execution), or -1. Closed by CloseHostPoolDescriptor, which has to come before a host GPU
+    /// is handed the pool (see Common::SharedBacking).
+    [[nodiscard]] int GetHostPoolDescriptor() const;
+    void CloseHostPoolDescriptor();
+
+    /// Where in the host pool two pages are kept for a copy of the kernel's configuration page
+    /// and shared page (in that order), which are not emulated memory: native code execution
+    /// keeps them up to date and shows them at their addresses. None without a pool.
+    [[nodiscard]] std::optional<std::size_t> GetKernelPagesCopy() const;
+
+    /// For native code execution's runner, which makes the accesses to pages the rasterizer
+    /// keeps itself where they are nobody's business: a table in the host pool with two words
+    /// for each page of main memory and then of video memory, a bit for each of its 64-byte
+    /// cells (the lowest for the first), set in the first word where a write has to be handed
+    /// to the emulator and in the second where a read has to; where the two memories are in
+    /// the pool; and where they show in an emulated address space (main memory twice, from its
+    /// start, the second time all of it). And a second table for the cells that are somebody's
+    /// business only in part: `edge_slots` slots of five words (the cell's number plus one, by
+    /// which it is found within `edge_probes` slots from its hash on; two words of the
+    /// emulator's own; the bytes of the cell, a bit each, a write has to be handed over for,
+    /// and those a read has to). None without a pool.
+    struct WriteGuard {
+        std::size_t offset;
+        std::size_t pages;
+        std::size_t fcram_offset;
+        std::size_t fcram_size;
+        std::size_t vram_offset;
+        std::size_t vram_size;
+        u32 linear_address;
+        u32 linear_size;
+        u32 new_linear_address;
+        u32 new_linear_size;
+        u32 vram_address;
+        std::size_t edge_offset;
+        std::size_t edge_slots;
+        std::size_t edge_probes;
+    };
+    [[nodiscard]] std::optional<WriteGuard> GetWriteGuard() const;
+    /// For a profiling build's reports: what the page at an address of main or video memory is
+    /// to the rasterizer by its marks (the bits: see Impl::DescribePage in memory.cpp)
+    u32 DescribePageForDebug(VAddr vaddr);
+
+    /// Has every change to the page table's host view made in `mirror` too (null stops it), see
+    /// PageTable::Pointers::SetMirror
+    void MirrorPageTable(PageTable& page_table, PageViewMirror* mirror);
+
     std::shared_ptr<PageTable> GetCurrentPageTable() const;
 
     /**

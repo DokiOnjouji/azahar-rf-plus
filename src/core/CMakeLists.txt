@@ -573,6 +573,26 @@ if ("x86_64" IN_LIST ARCHITECTURE OR "arm64" IN_LIST ARCHITECTURE)
     target_link_libraries(citra_core PRIVATE dynarmic)
 endif()
 
+# Native code execution: what decides whether it is wanted is everywhere (memory.cpp asks it);
+# the rest only where it runs, Android on arm64, whose app also carries the runner (a 32-bit
+# program built by the Android build, see src/android/app/build.gradle.kts)
+target_sources(citra_core PRIVATE
+    arm/nce/nce_support.cpp
+    arm/nce/nce_support.h
+)
+if (ANDROID AND "arm64" IN_LIST ARCHITECTURE)
+    target_compile_definitions(citra_core PRIVATE CITRA_NCE=1)
+    target_sources(citra_core PRIVATE
+        arm/nce/arm_nce.cpp
+        arm/nce/arm_nce.h
+        arm/nce/nce_host.cpp
+        arm/nce/nce_host.h
+        arm/nce/nce_session.cpp
+        arm/nce/nce_session.h
+        arm/nce/nce_shared.h
+    )
+endif()
+
 # FastInterp's dispatch loop requires GCC/Clang computed goto; MSVC builds
 # fall back to DynCom when the JIT is off.
 if (NOT MSVC)

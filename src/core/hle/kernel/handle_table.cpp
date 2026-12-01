@@ -2,6 +2,7 @@
 // Licensed under GPLv2 or any later version
 // Refer to the misc/licenses/gplv2.txt file included.
 
+#include <atomic>
 #include <utility>
 #include <boost/serialization/array.hpp>
 #include <boost/serialization/shared_ptr.hpp>
@@ -69,7 +70,13 @@ Result HandleTable::Close(Handle handle) {
 
     generations[slot] = next_free_slot;
     next_free_slot = slot;
+    epoch = NewEpoch();
     return ResultSuccess;
+}
+
+u64 HandleTable::NewEpoch() {
+    static std::atomic<u64> next{1};
+    return next.fetch_add(1, std::memory_order_relaxed);
 }
 
 bool HandleTable::IsValid(Handle handle) const {
@@ -97,6 +104,7 @@ void HandleTable::Clear() {
         objects[i] = nullptr;
     }
     next_free_slot = 0;
+    epoch = NewEpoch();
 }
 
 template <class Archive>
@@ -105,6 +113,9 @@ void HandleTable::serialize(Archive& ar, const unsigned int) {
     ar & generations;
     ar & next_generation;
     ar & next_free_slot;
+    if (Archive::is_loading::value) {
+        epoch = NewEpoch();
+    }
 }
 SERIALIZE_IMPL(HandleTable)
 

@@ -91,7 +91,18 @@ public:
     /// Closes all handles held in this table.
     void Clear();
 
+    /// A number no table had before, given anew whenever a handle of this one stops meaning what
+    /// it did (closed, all closed, a save state loaded): what was learnt of a handle holds for as
+    /// long as this stays the same
+    u64 GetEpoch() const {
+        return epoch;
+    }
+
 private:
+    static u64 NewEpoch();
+
+    u64 epoch = NewEpoch();
+
     /**
      * This is the maximum limit of handles allowed per process in CTR-OS. It can be further
      * reduced by ExHeader values, but this is not emulated here.

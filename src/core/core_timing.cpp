@@ -353,6 +353,10 @@ s64 Timing::Timer::GetMaxSliceLength() const {
     return MAX_SLICE_LENGTH;
 }
 
+const std::string* Timing::Timer::GetNextEventName() const {
+    return event_queue.empty() ? nullptr : event_queue.front().type->name;
+}
+
 void Timing::Timer::Advance() {
     MoveEvents();
 

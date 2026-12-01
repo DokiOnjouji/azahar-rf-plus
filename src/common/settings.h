@@ -522,6 +522,9 @@ struct Values {
     // Core
     Setting<bool> use_cpu_jit{true, Keys::use_cpu_jit};
     Setting<bool> use_fastinterp{true, Keys::use_fastinterp};
+    /// With the JIT on: run the emulated program's code on the host's processor as it is, where
+    /// the host can run 32-bit ARM code (Android), the JIT taking only what that cannot run
+    Setting<bool> use_native_execution{true, Keys::use_native_execution};
     SwitchableSetting<s32, true> cpu_clock_percentage{100, 5, 400, Keys::cpu_clock_percentage};
     SwitchableSetting<bool> is_new_3ds{true, Keys::is_new_3ds};
     SwitchableSetting<bool> lle_applets{true, Keys::lle_applets};

@@ -79,6 +79,9 @@ class ARM_Interface;
 class JitCodeCache;
 class ExclusiveMonitor;
 class Timing;
+namespace NCE {
+class Session;
+}
 
 class System {
 public:
@@ -531,6 +534,22 @@ private:
     std::unique_ptr<JitCodeCache> jit_code_cache;
     /// (Shared for its type to be unknown here: there is none but on one kind of host)
     std::shared_ptr<AheadTranslation> ahead_translation;
+    /// Native code execution's runner, where the game's code runs natively (Core::ARM_Native).
+    /// Declared before the cores, which use it. (Shared for the same reason.)
+    std::shared_ptr<NCE::Session> nce_session;
+    /// How far a core may be behind the others, in ticks, before it is run alone to catch up
+    /// (RunLoop). The JIT overshoots a slice by a few ticks. Code run natively is timed by the
+    /// host's clock and ends a slice some microseconds late.
+    static constexpr long JIT_SYNC_SLACK_TICKS = 100;
+    static constexpr long NATIVE_SYNC_SLACK_TICKS = 100;
+    s64 sync_slack_ticks = JIT_SYNC_SLACK_TICKS;
+    /// The least slice a round of all cores is given where the game's code runs natively, in
+    /// ticks (RunLoop); 0: whatever the next event of any core leaves
+    static constexpr long NATIVE_LEAST_ROUND_TICKS = 0;
+    s64 least_round_ticks = 0;
+    /// Whether the runner's thread is told of the frame limiter's waits, to sleep through them
+    /// (a profiling build's test: its processor then idles deeply, and is slower when it wakes)
+    bool nce_naps = false;
     std::vector<std::shared_ptr<ARM_Interface>> cpu_cores;
     ARM_Interface* running_core = nullptr;
 

@@ -415,6 +415,8 @@
     <!-- Debug settings strings -->
     <string name="cpu_jit">CPU JIT</string>
     <string name="cpu_jit_description">Uses the Just-in-Time (JIT) compiler for CPU emulation. When enabled, game performance will be significantly improved.</string>
+    <string name="use_native_execution">Native Code Execution</string>
+    <string name="use_native_execution_description">Runs the game\'s code directly on this device\'s processor where its cores can run 32-bit ARM code; the JIT takes only what cannot run that way. Needs the CPU JIT. Restart required.</string>
     <string name="use_fastinterp">Use Fast Interpreter</string>
     <string name="use_fastinterp_description">When the CPU JIT is disabled, use the fast interpreter instead of the legacy interpreter. Restart required.</string>
     <string name="hw_shaders">Enable Hardware Shader</string>
