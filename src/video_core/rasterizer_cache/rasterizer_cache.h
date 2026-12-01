@@ -587,9 +587,11 @@ void RasterizerCache<T>::CopySurface(Surface& src_surface, Surface& dst_surface,
     }
 
     // Another surface takes its contents from this one. Unless that is the same guest surface
-    // at a different scale, the contents are used for something other than being shrunk.
-    if (src_surface.addr != dst_surface.addr || src_surface.width != dst_surface.width ||
-        src_surface.height != dst_surface.height ||
+    // at a different scale, the contents are used for something other than being shrunk. The
+    // same buffer with more or fewer rows is not another use by itself either: what counts is
+    // what the surface of that shape is then used for (see GetTextureSurface).
+    if (src_surface.addr != dst_surface.addr || src_surface.stride != dst_surface.stride ||
+        src_surface.width != dst_surface.width ||
         src_surface.pixel_format != dst_surface.pixel_format) {
         NoteFullSizeUse(src_surface);
     }
@@ -777,7 +779,12 @@ SurfaceId RasterizerCache<T>::GetTextureSurface(const Pica::Texture::TextureInfo
         initial_flags |= SurfaceFlagBits::ShadowSource;
     }
     params.UpdateParams();
-    NoteFullSizeUse(params);
+    // A draw that samples the buffer it draws into puts what it reads back where it came from
+    // (a filter over the picture): that shows nothing of it at another size than the buffer
+    // is shown at. Any other texture of a target's memory does.
+    if (info.physical_address != regs.framebuffer.framebuffer.GetColorBufferPhysicalAddress()) {
+        NoteFullSizeUse(params);
+    }
 
     const u32 min_width = info.width >> max_level;
     const u32 min_height = info.height >> max_level;
@@ -1007,7 +1014,7 @@ FramebufferHelper<T> RasterizerCache<T>::GetFramebufferSurfaces(bool using_color
     depth_params.pixel_format = PixelFormatFromDepthFormat(config.depth_format);
     depth_params.UpdateParams();
 
-    ApplyDownscaledTargetScale(color_params, depth_params);
+    ApplyDownscaledTargetScale(color_params, depth_params, viewport_clamped);
 
     auto color_vp_interval = color_params.GetSubRectInterval(viewport_clamped);
     auto depth_vp_interval = depth_params.GetSubRectInterval(viewport_clamped);
@@ -1109,10 +1116,11 @@ typename RasterizerCache<T>::Framebuffer* RasterizerCache<T>::RefreshFramebuffer
 
 template <class T>
 typename RasterizerCache<T>::DownscaledTarget* RasterizerCache<T>::FindDownscaledTarget(
-    const SurfaceParams& params) {
+    const SurfaceParams& rows) {
     const auto it = std::ranges::find_if(downscaled_targets, [&](const DownscaledTarget& target) {
-        return target.addr == params.addr && target.width == params.width &&
-               target.height == params.height && target.pixel_format == params.pixel_format;
+        return target.rows.addr == rows.addr && target.rows.width == rows.width &&
+               target.rows.height == rows.height && target.rows.stride == rows.stride &&
+               target.rows.pixel_format == rows.pixel_format;
     });
     return it != downscaled_targets.end() ? &*it : nullptr;
 }
@@ -1120,13 +1128,12 @@ typename RasterizerCache<T>::DownscaledTarget* RasterizerCache<T>::FindDownscale
 template <class T>
 void RasterizerCache<T>::NoteDisplayTransferSource(const SurfaceParams& src_params, bool half_x,
                                                    bool half_y) {
-    DownscaledTarget* target = FindDownscaledTarget(src_params);
     if (!half_x && !half_y) {
-        if (target) {
-            target->used_at_full_size = true;
-        }
+        // Shown as it is: whatever of it is shrunk elsewhere is not only shrunk
+        NoteFullSizeUse(src_params);
         return;
     }
+    DownscaledTarget* target = FindDownscaledTarget(src_params);
     if (!target) {
         // Games have a handful of render targets at most. Should one keep making up new ones,
         // forget the oldest.
@@ -1136,12 +1143,7 @@ void RasterizerCache<T>::NoteDisplayTransferSource(const SurfaceParams& src_para
         if (downscaled_targets.size() == MAX_DOWNSCALED_TARGETS) {
             downscaled_targets.erase(downscaled_targets.begin());
         }
-        target = &downscaled_targets.emplace_back(DownscaledTarget{
-            .addr = src_params.addr,
-            .width = src_params.width,
-            .height = src_params.height,
-            .pixel_format = src_params.pixel_format,
-        });
+        target = &downscaled_targets.emplace_back(DownscaledTarget{.rows = src_params});
     }
     bool& shrunk = half_y ? target->shrunk_xy : target->shrunk_x;
     if (!shrunk) {
@@ -1157,38 +1159,74 @@ void RasterizerCache<T>::NoteFullSizeUse(const SurfaceParams& params) {
     if (downscaled_targets.empty()) {
         return;
     }
-    if (DownscaledTarget* target = FindDownscaledTarget(params)) {
-        if (!target->used_at_full_size) {
-            target->used_at_full_size = true;
-            last_target.valid = false;
-            surface_set_epoch++;
+    // Everything that is shrunk of the memory the surface is in
+    bool changed = false;
+    for (DownscaledTarget& target : downscaled_targets) {
+        if (target.used_at_full_size || target.rows.pixel_format != params.pixel_format ||
+            target.rows.addr >= params.end || params.addr >= target.rows.end) {
+            continue;
         }
+        target.used_at_full_size = true;
+        changed = true;
+    }
+    if (changed) {
+        last_target.valid = false;
+        surface_set_epoch++;
     }
 }
 
 template <class T>
 void RasterizerCache<T>::ApplyDownscaledTargetScale(SurfaceParams& color_params,
-                                                    SurfaceParams& depth_params) {
+                                                    SurfaceParams& depth_params,
+                                                    const Common::Rectangle<u32>& viewport) {
     // A display transfer with scaling halves its source in one or both directions. The host
     // shrinks with a nearest-neighbour blit, so at the full resolution scale half (or three
     // quarters) of the pixels rendered to such a target are thrown away. Rendering at half the
     // scale in the directions that get halved puts the same number of samples on screen for a
     // fraction of the work.
+    //
+    // What a transfer reads need not be all of the target. Dragon Quest VIII draws both
+    // screens at twice their width into one buffer of 512x400, the top one through a viewport
+    // of 480x400 and the bottom one through one of 480x320, and shrinks each from there: the
+    // target is not what either transfer read, but each draw stays within the rows that one
+    // of them did. So a draw goes by what is shrunk of the rows its viewport covers, and a
+    // draw that reaches rows nothing shrinks finds none and keeps the full scale.
     if (downscaled_targets.empty()) {
         return;
     }
-    DownscaledTarget* target = FindDownscaledTarget(color_params);
-    if (!target) {
+    const SurfaceInterval reach = color_params.GetSubRectInterval(viewport);
+    if (boost::icl::is_empty(reach)) {
         return;
     }
-    if (target->shrunk_x || target->shrunk_xy || target->used_at_full_size) {
-        // First draw since the target was last used, which shows what this draw will be used
-        // for. Anything that showed the contents at full size (a plain display transfer, a
-        // texture, a copy) means the target is not only an oversized version of what gets
-        // displayed, and it keeps the full scale.
-        target->half_x = !target->used_at_full_size;
-        target->half_y = !target->used_at_full_size && !target->shrunk_x;
-        target->shrunk_x = target->shrunk_xy = target->used_at_full_size = false;
+    bool found = false;
+    bool half_x = true;
+    bool half_y = true;
+    for (DownscaledTarget& target : downscaled_targets) {
+        if (!color_params.CanSubRect(target.rows)) {
+            continue;
+        }
+        Common::Rectangle<u32> rows = color_params.GetSubRect(target.rows);
+        rows.left = 0;
+        rows.right = color_params.width;
+        const SurfaceInterval shrunk = color_params.GetSubRectInterval(rows);
+        if ((shrunk & reach) != reach) {
+            continue;
+        }
+        if (target.shrunk_x || target.shrunk_xy || target.used_at_full_size) {
+            // First draw since the target was last used, which shows what this draw will be
+            // used for. Anything that showed the contents at full size (a plain display
+            // transfer, a texture, a copy) means the target is not only an oversized version of
+            // what gets displayed, and it keeps the full scale.
+            target.half_x = !target.used_at_full_size;
+            target.half_y = !target.used_at_full_size && !target.shrunk_x;
+            target.shrunk_x = target.shrunk_xy = target.used_at_full_size = false;
+        }
+        found = true;
+        half_x = half_x && target.half_x;
+        half_y = half_y && target.half_y;
+    }
+    if (!found) {
+        return;
     }
 
     // At every scale, the console's own too: the target then has fewer host pixels along that
@@ -1202,8 +1240,8 @@ void RasterizerCache<T>::ApplyDownscaledTargetScale(SurfaceParams& color_params,
         (Common::TraceMarkers::Experiments() & Common::TraceMarkers::LegacyFullScaleTargets)) {
         return;
     }
-    color_params.half_scale_x = depth_params.half_scale_x = target->half_x;
-    color_params.half_scale_y = depth_params.half_scale_y = target->half_y;
+    color_params.half_scale_x = depth_params.half_scale_x = half_x;
+    color_params.half_scale_y = depth_params.half_scale_y = half_y;
 }
 
 template <class T>

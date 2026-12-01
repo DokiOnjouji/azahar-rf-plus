@@ -405,12 +405,12 @@ private:
     u8 sample_count;
     FramebufferParams fb_params;
 
-    /// A render target that the guest has shrunk to half size with a display transfer
+    /// What the guest has shrunk to half size with a display transfer: a render target, or the
+    /// rows of one that the transfer read (a game can draw both screens into one buffer, each
+    /// through its own viewport, and into a buffer wider than what it shows)
     struct DownscaledTarget {
-        PAddr addr;
-        u32 width;
-        u32 height;
-        PixelFormat pixel_format;
+        // What the transfer read
+        SurfaceParams rows;
         // The scale the target is rendered at, until its uses say otherwise
         bool half_x;
         bool half_y;
@@ -419,13 +419,15 @@ private:
         bool shrunk_xy;
         bool used_at_full_size;
     };
-    DownscaledTarget* FindDownscaledTarget(const SurfaceParams& params);
+    DownscaledTarget* FindDownscaledTarget(const SurfaceParams& rows);
     /// Remembers how the source of a display transfer was scaled
     void NoteDisplayTransferSource(const SurfaceParams& src_params, bool half_x, bool half_y);
     /// Remembers that the contents of a surface were used in a way that shows them at full size
     void NoteFullSizeUse(const SurfaceParams& params);
-    /// Gives a render target, and the depth buffer used with it, the reduced scale it can have
-    void ApplyDownscaledTargetScale(SurfaceParams& color_params, SurfaceParams& depth_params);
+    /// Gives a render target, and the depth buffer used with it, the reduced scale it can have:
+    /// that of what is shrunk of it, where the draw's viewport stays within those rows
+    void ApplyDownscaledTargetScale(SurfaceParams& color_params, SurfaceParams& depth_params,
+                                    const Common::Rectangle<u32>& viewport);
 
     std::vector<DownscaledTarget> downscaled_targets;
 

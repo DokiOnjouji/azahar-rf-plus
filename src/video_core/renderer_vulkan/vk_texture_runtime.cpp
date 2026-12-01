@@ -528,22 +528,32 @@ void TextureRuntime::FreeRetired() {
     std::erase_if(retired, [free_tick](const auto& entry) { return free_tick > entry.second; });
 }
 
-void TextureRuntime::NoteStorageUse(PAddr addr, u32 width, u32 height) {
+void TextureRuntime::NoteStorageUse(PAddr addr, u32 width, u32 height, bool r32_view) {
     // A game has a handful of these at a time. What is noted and no longer true costs one
     // surface its framebuffer compression until it leaves the list.
     static constexpr std::size_t MAX_STORAGE_USES = 64;
     const StorageUse use{addr, width, height};
+    if (r32_view && std::ranges::find(r32_view_uses, use) == r32_view_uses.end()) {
+        r32_view_uses.push_back(use);
+    }
     if (std::ranges::find(storage_uses, use) != storage_uses.end()) {
         return;
     }
     if (storage_uses.size() == MAX_STORAGE_USES) {
+        std::erase(r32_view_uses, storage_uses.front());
         storage_uses.erase(storage_uses.begin());
     }
     storage_uses.push_back(use);
 }
 
-bool TextureRuntime::HadStorageUse(PAddr addr, u32 width, u32 height) const {
-    return std::ranges::find(storage_uses, StorageUse{addr, width, height}) != storage_uses.end();
+TextureRuntime::StorageNeed TextureRuntime::HadStorageUse(PAddr addr, u32 width,
+                                                          u32 height) const {
+    const StorageUse use{addr, width, height};
+    if (std::ranges::find(storage_uses, use) == storage_uses.end()) {
+        return StorageNeed::None;
+    }
+    return std::ranges::find(r32_view_uses, use) != r32_view_uses.end() ? StorageNeed::R32View
+                                                                        : StorageNeed::Writes;
 }
 
 void TextureRuntime::NoteStencilUse(PAddr addr, u32 width, u32 height) {
@@ -576,8 +586,8 @@ bool TextureRuntime::Reinterpret(Surface& source, Surface& dest,
     }
 
     if (src_format == PixelFormat::D24S8 && dst_format == PixelFormat::RGBA8) {
-        // The conversion writes the destination as a storage image.
-        dest.MakeStorageCapable();
+        // The conversion writes the destination as a storage image, in its own format.
+        dest.MakeStorageCapable(false);
         if (!dest.HasStorageUsage()) {
             return false;
         }
@@ -991,8 +1001,8 @@ bool TextureRuntime::CanRelayoutTextures(const Surface& source,
 
 bool TextureRuntime::RelayoutTextures(Surface& source, Surface& dest,
                                       const VideoCore::TextureRelayout& relayout) {
-    // The conversion writes the destination as a storage image.
-    dest.MakeStorageCapable();
+    // The conversion writes the destination as a storage image, in its own format.
+    dest.MakeStorageCapable(false);
     dest.NoteAllWritten();
     Common::Hitches::NotePixelsMoved(Common::Hitches::PixelMove::Relayout,
                                      u64{relayout.dst_rect.GetWidth()} *
@@ -1638,16 +1648,21 @@ Surface::Surface(TextureRuntime& runtime_, const VideoCore::SurfaceParams& param
 
     // A shadow map is read through an R32 view and written as a storage image. An image
     // created for that gets no framebuffer compression on some GPUs (an Adreno 6xx leaves it
-    // off for an image with storage usage, and for one with a view format of another kind),
-    // and compression is worth a third of the frame where memory traffic is the limit. So only
-    // a surface known to be a shadow source starts out that way, and one of guest pixels that
-    // needed it before; any other gets such images when it turns out to need them, see
-    // MakeStorageCapable.
+    // off for an image with storage usage, an Adreno 6xx or 7xx for one with a view format of
+    // another kind), and compression is worth a third of the frame where memory traffic is the
+    // limit. So only a surface known to be a shadow source starts out that way, and one of
+    // guest pixels that needed it before; one of guest pixels that a conversion wrote as a
+    // storage image starts out with storage usage alone; any other gets such images when it
+    // turns out to need them, see MakeStorageCapable.
+    const TextureRuntime::StorageNeed had_need =
+        traits.native == vk::Format::eR8G8B8A8Unorm ? runtime.HadStorageUse(addr, width, height)
+                                                    : TextureRuntime::StorageNeed::None;
     const bool is_mutable =
         traits.native == vk::Format::eR8G8B8A8Unorm &&
         (True(flags & VideoCore::SurfaceFlagBits::ShadowSource) ||
-         runtime.HadStorageUse(addr, width, height) ||
+         had_need == TextureRuntime::StorageNeed::R32View ||
          (Common::TraceMarkers::Experiments() & Common::TraceMarkers::LegacyStorageUsage) != 0);
+    const bool is_written_as_storage = had_need == TextureRuntime::StorageNeed::Writes;
 
     const vk::Format format = traits.native;
 
@@ -1671,7 +1686,7 @@ Surface::Surface(TextureRuntime& runtime_, const VideoCore::SurfaceParams& param
     if (is_color && !keeps_etc_blocks) {
         usage |= vk::ImageUsageFlagBits::eColorAttachment;
     }
-    if (is_mutable && traits.storage_support) {
+    if ((is_mutable || is_written_as_storage) && traits.storage_support) {
         usage |= vk::ImageUsageFlagBits::eStorage;
     }
 
@@ -2165,22 +2180,28 @@ vk::PipelineStageFlags Surface::PipelineStageFlags() const noexcept {
                        : vk::PipelineStageFlagBits::eNone);
 }
 
-bool Surface::MakeStorageCapable() {
-    if (HasStorageUsage() || !has_image_params || !traits.storage_support ||
+bool Surface::MakeStorageCapable(bool r32_view) {
+    if (!has_image_params || !traits.storage_support ||
         traits.native != vk::Format::eR8G8B8A8Unorm) {
+        return false;
+    }
+    if (HasStorageUsage() && (HasR32View() || !r32_view)) {
         return false;
     }
     runtime.renderpass_cache.EndRendering();
     NoteAllWritten();
 
     image_usage |= vk::ImageUsageFlagBits::eStorage;
-    image_flags |= vk::ImageCreateFlagBits::eMutableFormat;
-    image_format_list = instance.IsImageFormatListSupported();
+    if (r32_view) {
+        image_flags |= vk::ImageCreateFlagBits::eMutableFormat;
+        image_format_list = instance.IsImageFormatListSupported();
+    }
 
     RemakeImages();
-    runtime.NoteStorageUse(addr, width, height);
-    LOG_INFO(Render_Vulkan, "Surface {}x{} @{:08X} was given images a shadow map can use",
-             GetScaledWidth(), GetScaledHeight(), addr);
+    runtime.NoteStorageUse(addr, width, height, r32_view);
+    LOG_INFO(Render_Vulkan, "Surface {}x{} @{:08X} was given images {}", GetScaledWidth(),
+             GetScaledHeight(), addr,
+             r32_view ? "a shadow map can use" : "a compute shader can write");
     return true;
 }
 
@@ -2649,7 +2670,7 @@ vk::ImageView Surface::ImageView(ViewType view_type, Type type) noexcept {
                    "Creating a storage-view for format({}) which doesn't have storage-support!",
                    vk::to_string(traits.native));
         // The surface's images change here if they are not of the kind that has such a view
-        MakeStorageCapable();
+        MakeStorageCapable(true);
         is_storage = true;
     }
     if (view_type == ViewType::Depth || view_type == ViewType::Stencil) {
@@ -2859,7 +2880,7 @@ Framebuffer::Framebuffer(TextureRuntime& runtime, const VideoCore::FramebufferPa
         height = extent.height;
         render_pass = renderpass_cache.GetRenderpass(PixelFormat::Invalid, PixelFormat::Invalid,
                                                      false, sample_count);
-        color->MakeStorageCapable();
+        color->MakeStorageCapable(true);
         images[0] = color->Image();
         image_views[0] = color->StorageView();
         aspects[0] = vk::ImageAspectFlagBits::eColor;

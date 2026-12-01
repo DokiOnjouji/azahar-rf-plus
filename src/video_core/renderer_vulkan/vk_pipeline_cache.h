@@ -224,7 +224,8 @@ private:
     /// is moved into place. Returns true on success.
     bool WriteDriverCacheFile(const std::string& path, std::span<const u8> driver_data) const;
 
-    /// Leaves the title the files of the drivers that wrote theirs last, MAX_DRIVER_CACHES of them
+    /// Leaves the title the files of the drivers used last, MAX_DRIVER_CACHES of them, and of
+    /// those none that was not used for a month
     void PruneDriverCaches(u64 program_id) const;
 
     /// Create pipeline cache directories. Returns true on success.

@@ -3,6 +3,7 @@
 // Refer to the LICENSE.txt file included.
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <functional>
@@ -58,8 +59,12 @@ namespace {
 /// bytes follow), then the driver's own data
 struct DriverCacheFileHeader {
     std::array<char, 8> magic;
-    /// Seconds since the epoch: which drivers' files of a title were written last
-    u64 written_at;
+    /// Seconds since the epoch: when the file was last written or loaded, which tells the
+    /// drivers in use from those that are not. Loaded counts: a driver whose pipelines are all
+    /// stored does not write its file again, and by the time of writing alone the driver used
+    /// every day had the oldest file (the app's own driver lost its cache to five others tried
+    /// after it).
+    u64 used_at;
     u32 identity_size;
     u32 reserved;
 };
@@ -67,9 +72,20 @@ static_assert(sizeof(DriverCacheFileHeader) == 24);
 
 constexpr std::array<char, 8> DRIVER_CACHE_MAGIC{'A', 'Z', 'D', 'R', 'V', 'P', 'C', '1'};
 
-/// Files of the driver's pipeline cache a title keeps, one per driver: switching between a few
-/// drivers keeps each one's pipelines, and a driver tried once does not stay on the disk for good
-constexpr std::size_t MAX_DRIVER_CACHES = 4;
+/// Files of the driver's pipeline cache a title keeps, one per driver, those used last:
+/// switching between several drivers keeps each one's pipelines, and a driver tried once, or
+/// the version of a driver before its update, does not stay on the disk for good
+constexpr std::size_t MAX_DRIVER_CACHES = 6;
+/// A file not used for this long goes whatever the count
+constexpr u64 DRIVER_CACHE_KEPT_SECONDS = 30 * 24 * 60 * 60;
+/// The time of use is renewed in a file loaded when it is older than this
+constexpr u64 DRIVER_CACHE_USE_STEP_SECONDS = 60 * 60;
+
+u64 SecondsNow() {
+    return static_cast<u64>(std::chrono::duration_cast<std::chrono::seconds>(
+                                std::chrono::system_clock::now().time_since_epoch())
+                                .count());
+}
 
 /// The identity in a cache file's head and the driver's data after it, or nothing where the
 /// file is not of that form (a file from before the files were kept per driver)
@@ -89,15 +105,34 @@ std::optional<std::pair<std::string_view, std::span<const u8>>> SplitDriverCache
     return std::make_pair(identity, file.subspan(sizeof(header) + header.identity_size));
 }
 
-/// When a title's cache file was written, 0 for a file not of the per-driver form
-u64 DriverCacheWrittenAt(const std::string& path) {
+/// When a title's cache file was last used, 0 for a file not of the per-driver form
+u64 DriverCacheUsedAt(const std::string& path) {
     FileUtil::IOFile file{path, "rb"};
     DriverCacheFileHeader header;
     if (!file.IsOpen() || file.ReadBytes(&header, sizeof(header)) != sizeof(header) ||
         header.magic != DRIVER_CACHE_MAGIC) {
         return 0;
     }
-    return header.written_at;
+    return header.used_at;
+}
+
+/// Renews the time of use in a cache file that was loaded, in place, if it is an hour old
+void NoteDriverCacheUsed(const std::string& path, std::span<const u8> file_data) {
+    DriverCacheFileHeader header;
+    if (file_data.size() < sizeof(header)) {
+        return;
+    }
+    std::memcpy(&header, file_data.data(), sizeof(header));
+    const u64 now = SecondsNow();
+    if (header.magic != DRIVER_CACHE_MAGIC ||
+        (now >= header.used_at && now - header.used_at < DRIVER_CACHE_USE_STEP_SECONDS)) {
+        return;
+    }
+    FileUtil::IOFile file{path, "r+b"};
+    if (!file.IsOpen() || !file.Seek(offsetof(DriverCacheFileHeader, used_at), SEEK_SET) ||
+        file.WriteBytes(&now, sizeof(now)) != sizeof(now)) {
+        LOG_WARNING(Render_Vulkan, "The time of use of a pipeline cache file was not renewed");
+    }
 }
 
 /// Size and content hash of the library the function is in, "" where it cannot be read. Two
@@ -312,9 +347,7 @@ bool PipelineCache::WriteDriverCacheFile(const std::string& path,
                                          std::span<const u8> driver_data) const {
     DriverCacheFileHeader header{};
     header.magic = DRIVER_CACHE_MAGIC;
-    header.written_at = static_cast<u64>(std::chrono::duration_cast<std::chrono::seconds>(
-                                             std::chrono::system_clock::now().time_since_epoch())
-                                             .count());
+    header.used_at = SecondsNow();
     header.identity_size = static_cast<u32>(driver_identity.size());
 
     // Written next to the file and moved into place, so that being killed while writing does
@@ -354,19 +387,24 @@ void PipelineCache::PruneDriverCaches(u64 program_id) const {
             if (virtual_name.starts_with(prefix) && virtual_name.ends_with(".bin") &&
                 virtual_name != own_name) {
                 const std::string path = cache_dir + virtual_name;
-                others.emplace_back(DriverCacheWrittenAt(path), path);
+                others.emplace_back(DriverCacheUsedAt(path), path);
             }
             return true;
         });
-    if (others.size() < MAX_DRIVER_CACHES) {
-        return;
-    }
-    // The newest of the others stay next to this driver's file
+    // Those used last stay next to this driver's file, unless they were not used for a long
+    // time (a file of the old naming has no time of use, and goes by the count alone)
     std::sort(others.begin(), others.end(), std::greater<>{});
-    for (std::size_t i = MAX_DRIVER_CACHES - 1; i < others.size(); ++i) {
-        LOG_INFO(Render_Vulkan, "Removing the pipeline cache of a driver not used lately: {}",
-                 others[i].second);
-        FileUtil::Delete(others[i].second);
+    const u64 now = SecondsNow();
+    for (std::size_t i = 0; i < others.size(); ++i) {
+        const u64 used_at = others[i].first;
+        const bool too_many = i + 1 >= MAX_DRIVER_CACHES;
+        const bool too_old = used_at != 0 && now > used_at &&
+                             now - used_at > DRIVER_CACHE_KEPT_SECONDS;
+        if (too_many || too_old) {
+            LOG_INFO(Render_Vulkan, "Removing the pipeline cache of a driver not used lately: {}",
+                     others[i].second);
+            FileUtil::Delete(others[i].second);
+        }
     }
 }
 
@@ -558,6 +596,8 @@ void PipelineCache::LoadDriverPipelineDiskCache(
             load_cache(false);
             return;
         }
+        // (The driver is in use: its file is not one to remove for the others')
+        NoteDriverCacheUsed(cache_file_path, file_data);
     } else {
         // A file from before the caches were kept per driver is taken by the driver it was made
         // with (as far as the driver's own header tells) and renamed for it. Any other driver

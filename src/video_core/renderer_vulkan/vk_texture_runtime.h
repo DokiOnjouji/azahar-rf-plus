@@ -155,15 +155,21 @@ public:
     /// Destroys the retired images the GPU is done with. Called once a frame.
     void FreeRetired();
 
-    /// Notes that the surface of these guest pixels had to be given storage usage
-    /// (Surface::MakeStorageCapable). Games overwrite such a surface every frame (a shadow map
-    /// is cleared with a memory fill, a depth buffer that is sampled as colour is rendered
-    /// again), which makes the cache drop it and create it anew: a surface of pixels noted
-    /// here is created with storage usage, so that it is not given new images every frame.
-    void NoteStorageUse(PAddr addr, u32 width, u32 height);
+    /// What a surface's images are asked for beyond being drawn to and sampled: nothing, to be
+    /// written as storage images in their own format (the output of a conversion done in a
+    /// compute shader), or that and to be viewed as R32 (a shadow map)
+    enum class StorageNeed : u8 { None, Writes, R32View };
 
-    /// Whether a surface of these guest pixels had to be given storage usage before
-    bool HadStorageUse(PAddr addr, u32 width, u32 height) const;
+    /// Notes that the surface of these guest pixels had to be given storage usage
+    /// (Surface::MakeStorageCapable), and whether with a view as R32. Games overwrite such a
+    /// surface every frame (a shadow map is cleared with a memory fill, a depth buffer that is
+    /// sampled as colour is rendered again), which makes the cache drop it and create it anew:
+    /// a surface of pixels noted here is created with what it needed, so that it is not given
+    /// new images every frame.
+    void NoteStorageUse(PAddr addr, u32 width, u32 height, bool r32_view);
+
+    /// What a surface of these guest pixels had to be given before
+    StorageNeed HadStorageUse(PAddr addr, u32 width, u32 height) const;
 
     /// The same for a depth and stencil surface whose stencil had to be sampled
     /// (Surface::MakeStencilSampleable)
@@ -294,6 +300,8 @@ private:
         bool operator==(const StorageUse&) const = default;
     };
     std::vector<StorageUse> storage_uses;
+    /// Those of them that needed a view as R32 too, in no order
+    std::vector<StorageUse> r32_view_uses;
     /// Guest surfaces whose stencil had to be sampled, oldest first, see NoteStencilUse
     std::vector<StorageUse> stencil_uses;
     /// The blits that wait, see HasPendingBlits. Surfaces are told apart by a number of
@@ -482,19 +490,28 @@ public:
         return ImageView(ViewType::Stencil);
     }
 
-    /// Whether the images of the surface can be bound as storage images and viewed as R32
+    /// Whether the images of the surface can be bound as storage images
     bool HasStorageUsage() const noexcept {
         return has_image_params &&
                static_cast<bool>(image_usage & vk::ImageUsageFlagBits::eStorage);
     }
 
-    /// Gives the surface images that can be bound as storage images and viewed as R32, with
-    /// what the ones it had held, if it has none such yet: what a shadow map and the output of
-    /// a conversion done in a compute shader need, and what costs framebuffer compression on
-    /// some GPUs, so that surfaces are not created with it. Ends the render pass. Views and
+    /// Whether they can be viewed as R32 as well
+    bool HasR32View() const noexcept {
+        return HasStorageUsage() &&
+               static_cast<bool>(image_flags & vk::ImageCreateFlagBits::eMutableFormat);
+    }
+
+    /// Gives the surface images that can be bound as storage images, with what the ones it had
+    /// held, if it has none such yet: what the output of a conversion done in a compute shader
+    /// needs. With r32_view they can be viewed as R32 as well, which is what a shadow map
+    /// needs. Either costs framebuffer compression on some GPUs, so that surfaces are not
+    /// created with it, and the second on more of them than the first (an Adreno 7xx keeps an
+    /// image with storage usage compressed, but not one that has a view format of another
+    /// kind): a surface is given no more than it is asked for. Ends the render pass. Views and
     /// framebuffers obtained before are for the old images. Returns whether images changed;
     /// a surface made from a texture pack stays as it is, see HasStorageUsage.
-    bool MakeStorageCapable();
+    bool MakeStorageCapable(bool r32_view);
 
     /// Gives a depth and stencil surface images whose stencil can be sampled, with what the
     /// ones it had held, if it has none such yet. Surfaces are not created that way where the

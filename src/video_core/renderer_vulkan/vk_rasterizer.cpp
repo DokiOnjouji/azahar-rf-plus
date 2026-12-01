@@ -1882,7 +1882,12 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
         (Common::TraceMarkers::Experiments3() & Common::TraceMarkers::LoadOverwrittenDepth) == 0;
     auto fb_helper =
         res_cache.GetFramebufferSurfaces(using_color_fb, using_depth_fb, depth_overwritten);
-    fb_helper.SetWrittenAttachments(needs_color_fb, needs_depth_fb);
+    // A draw that only tests depth leaves the depth buffer as it was: it is not written, and
+    // other surfaces of the same memory keep what they hold. (Dragon Quest VIII tests its
+    // scene's depth, a buffer of 512x400, through a target of 512x512 at the same address
+    // and then goes on with the scene: counted as written, the depth went back into the
+    // scene's own image by a copy of all of it, every frame.)
+    fb_helper.SetWrittenAttachments(needs_color_fb, needs_depth_fb && write_depth_fb);
     const Framebuffer* framebuffer = fb_helper.Framebuffer();
     if (!framebuffer->Handle()) {
         renderpass_cache.SetClearDeferral(false);
