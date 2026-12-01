@@ -365,6 +365,8 @@ private:
 
     Id gl_frag_coord_id{};
     Id gl_frag_depth_id{};
+    /// The depth of a draw with W-buffering as the vertex stage gives it (ATTRIBUTE_W_DEPTH)
+    Id w_depth_id{};
     Id gl_bary_coord_id{};
     Id depth{};
 

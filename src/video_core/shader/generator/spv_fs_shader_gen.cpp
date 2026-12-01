@@ -6,6 +6,7 @@
 #include <boost/container/small_vector.hpp>
 #include "common/trace_markers.h"
 #include "video_core/shader/generator/pica_fs_config.h"
+#include "video_core/shader/generator/shader_gen.h"
 #include "video_core/shader/generator/spv_fs_shader_gen.h"
 
 namespace Pica::Shader::Generator::SPIRV {
@@ -144,15 +145,19 @@ void FragmentModule::WriteDepth() {
         depth = gl_frag_coord_z;
         return;
     }
+    if (config.framebuffer.depthmap_enable == Pica::RasterizerRegs::DepthBuffering::WBuffering) {
+        // With W-buffering the depth is (z / w * scale + offset) * w = z * scale + offset * w,
+        // linear in the clip coordinates: the vertex stage works it out at the vertices
+        // (ATTRIBUTE_W_DEPTH) and it comes here interpolated with perspective, which is the same
+        // number without a division for every fragment.
+        depth = OpLoad(f32_id, w_depth_id);
+        OpStore(gl_frag_depth_id, depth);
+        return;
+    }
     const Id z_over_w{OpFNegate(f32_id, gl_frag_coord_z)};
     const Id depth_scale{GetShaderDataMember(f32_id, ConstS32(2))};
     const Id depth_offset{GetShaderDataMember(f32_id, ConstS32(3))};
     depth = OpFma(f32_id, z_over_w, depth_scale, depth_offset);
-    if (config.framebuffer.depthmap_enable == Pica::RasterizerRegs::DepthBuffering::WBuffering) {
-        const Id gl_frag_coord_w{
-            OpLoad(f32_id, OpAccessChain(input_pointer_id, gl_frag_coord_id, ConstU32(3u)))};
-        depth = OpFDiv(f32_id, depth, gl_frag_coord_w);
-    }
     OpStore(gl_frag_depth_id, depth);
 }
 
@@ -1909,6 +1914,10 @@ void FragmentModule::DefineEntryPoint() {
     if (use_fragment_shader_barycentric) {
         interface_ids.push_back(gl_bary_coord_id);
     }
+    if (config.framebuffer.depthmap_enable == Pica::RasterizerRegs::DepthBuffering::WBuffering &&
+        !config.framebuffer.depth_from_viewport) {
+        interface_ids.push_back(w_depth_id);
+    }
 
     AddEntryPoint(spv::ExecutionModel::Fragment, main_func, "main", interface_ids);
     AddExecutionMode(main_func, spv::ExecutionMode::OriginUpperLeft);
@@ -1974,6 +1983,10 @@ void FragmentModule::DefineInterface() {
         normquat_id = DefineInput(vec_ids.Get(4), 6);
     }
     view_id = DefineInput(vec_ids.Get(3), 7);
+    if (config.framebuffer.depthmap_enable == Pica::RasterizerRegs::DepthBuffering::WBuffering &&
+        !config.framebuffer.depth_from_viewport) {
+        w_depth_id = DefineInput(f32_id, ATTRIBUTE_W_DEPTH);
+    }
     color_id = DefineOutput(vec_ids.Get(4), 0);
 
     // Define the texture unit samplers types

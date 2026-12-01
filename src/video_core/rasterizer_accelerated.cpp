@@ -284,6 +284,13 @@ void RasterizerAccelerated::SyncDrawUniforms() {
         fs_data.depth_scale = f24::FromRaw(regs.rasterizer.viewport_depth_range).ToFloat32();
         fs_data.depth_offset = f24::FromRaw(regs.rasterizer.viewport_depth_near_plane).ToFloat32();
         fs_data_dirty = true;
+        // (the geometry shader of a draw with W-buffering works the depth out per vertex)
+        if (vs_data.depth_scale != fs_data.depth_scale ||
+            vs_data.depth_offset != fs_data.depth_offset) {
+            vs_data.depth_scale = fs_data.depth_scale;
+            vs_data.depth_offset = fs_data.depth_offset;
+            vs_data_dirty = true;
+        }
     }
 
     // Sync alpha testing and blending uniforms

@@ -33,6 +33,11 @@ enum Attributes {
     ATTRIBUTE_TEXCOORD0_W,
     ATTRIBUTE_NORMQUAT,
     ATTRIBUTE_VIEW,
+    /// An output of the vertex stage only (no vertex attribute): the PICA's depth with
+    /// W-buffering at the vertex, z * scale + offset * w. Interpolated with perspective, as
+    /// every output is, it is that depth at the fragment, which the fragment shader would
+    /// otherwise work out from the rasterizer's depth with a division for every fragment.
+    ATTRIBUTE_W_DEPTH,
 };
 
 enum class AttribLoadFlags : u32 {

@@ -80,6 +80,11 @@ static_assert(sizeof(FSUniformData) < 16384,
 struct VSUniformData {
     u32 enable_clip1;
     u32 flip_viewport;
+    /// The PICA's depth mapping, for the geometry shader of a draw with W-buffering (see
+    /// ExtraFixedGSConfig). In what was padding before clip_coef: a shader that does not
+    /// declare them finds everything else where it was.
+    float depth_scale;
+    float depth_offset;
     alignas(16) Common::Vec4f clip_coef;
 #ifdef ENABLE_FREECAM
     alignas(16) std::array<Common::Vec4f, 4> freecam_matrix{

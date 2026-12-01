@@ -35,6 +35,8 @@ layout (binding = 1, std140) uniform vs_data {
 #endif
     bool enable_clip1;
     bool flip_viewport;
+    float depth_scale;
+    float depth_offset;
     vec4 clip_coef;
 )"
 #ifdef ENABLE_FREECAM
@@ -100,6 +102,12 @@ static std::string VSUniformBlockDef(bool wide) {
     return out;
 }
 
+/// The depth of the PICA with W-buffering at the vertex (ATTRIBUTE_W_DEPTH), from its position as
+/// the PICA has it. Every vertex stage gives it; a fragment shader takes it where the draw has
+/// W-buffering.
+constexpr std::string_view WDepthOutput =
+    "    w_depth = vtx_pos.z * depth_scale + depth_offset * vtx_pos.w;\n";
+
 static std::string PositionOutput(bool wide) {
     std::string position = "vec4(vtx_pos.x, vtx_pos.y, -vtx_pos.z, vtx_pos.w)";
 #ifdef ENABLE_FREECAM
@@ -129,6 +137,7 @@ static std::string GetVertexInterfaceDeclaration(bool is_output, bool use_clip_p
     append_variable("float texcoord0_w", ATTRIBUTE_TEXCOORD0_W);
     append_variable("vec4 normquat", ATTRIBUTE_NORMQUAT);
     append_variable("vec3 view", ATTRIBUTE_VIEW);
+    append_variable("float w_depth", ATTRIBUTE_W_DEPTH);
 
     if (is_output && separable_shader) {
         // gl_PerVertex redeclaration is required for separate shader object
@@ -183,6 +192,7 @@ void main() {
         vtx_pos.y = -vtx_pos.y;
     }
 )";
+    out += WDepthOutput;
     out += PositionOutput(wide);
     if (use_clip_planes) {
         out += R"(
@@ -306,6 +316,7 @@ std::string GenerateVertexShader(const ShaderSetup& setup, const PicaVSConfig& c
         out += "    if (flip_viewport) {\n";
         out += "        vtx_pos.y = -vtx_pos.y;\n";
         out += "    }\n";
+        out += WDepthOutput;
         out += PositionOutput(wide);
         if (extra.use_clip_planes) {
             out += "    gl_ClipDistance[0] = -vtx_pos.z;\n"; // fixed PICA clipping plane z <= 0
@@ -408,6 +419,7 @@ struct Vertex {
     out += "    if (flip_viewport) {\n";
     out += "        vtx_pos.y = -vtx_pos.y;\n";
     out += "    }\n";
+    out += WDepthOutput;
     out += PositionOutput(true);
     if (extra.use_clip_planes) {
         out += "    gl_ClipDistance[0] = -vtx_pos.z;\n"; // fixed PICA clipping plane z <= 0

@@ -4,6 +4,7 @@
 
 #include "common/trace_markers.h"
 #include "video_core/shader/generator/glsl_fs_shader_gen.h"
+#include "video_core/shader/generator/shader_gen.h"
 
 namespace Pica::Shader::Generator::GLSL {
 
@@ -220,6 +221,14 @@ void FragmentModule::WriteDepth() {
     if (config.framebuffer.depth_from_viewport) {
         // The viewport depth range already applied the PICA depth mapping.
         out += "float depth = gl_FragCoord.z;\n";
+        return;
+    }
+    if (config.framebuffer.depthmap_enable == RasterizerRegs::DepthBuffering::WBuffering) {
+        // With W-buffering the depth is (z / w * scale + offset) * w = z * scale + offset * w,
+        // linear in the clip coordinates: the vertex stage works it out at the vertices and it
+        // comes here interpolated with perspective, which is the same number without a
+        // division for every fragment.
+        out += "float depth = w_depth;\n";
         return;
     }
     if (profile.has_minus_one_to_one_range) {
@@ -1346,6 +1355,14 @@ void FragmentModule::DefineInterface() {
         define_input("vec4 normquat", Semantic::Normquat);
     }
     define_input("vec3 view", Semantic::View);
+    if (config.framebuffer.depthmap_enable == RasterizerRegs::DepthBuffering::WBuffering &&
+        !config.framebuffer.depth_from_viewport) {
+        // (ATTRIBUTE_W_DEPTH, see WriteDepth)
+        if (profile.has_separable_shaders) {
+            out += fmt::format("layout (location = {}) ", static_cast<u32>(ATTRIBUTE_W_DEPTH));
+        }
+        out += "in float w_depth;\n";
+    }
 
     // Output attributes
     out += "layout (location = 0) out vec4 color;\n\n";
