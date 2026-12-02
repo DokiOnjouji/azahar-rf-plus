@@ -1752,6 +1752,26 @@ bool RasterizerVulkan::CaptureListResult(u32 slot, const Common::Rectangle<s32>&
         };
         return runtime.CopyTextures(surface, *image, copy);
     };
+    if (depth) {
+        // The depth is copied below, after the copy of the colour has ended the pass that drew
+        // it: said now, while that pass is open, so that it stores what is copied
+        // (RenderManager::DepthUse)
+        Surface& depth_surface = res_cache.GetSurface(framebuffer->depth_id);
+        // What a pass that has ended did not store of it is not there to keep: the list is
+        // drawn again this time, and its depth is stored from here on (the read is noted)
+        const vk::Rect2D kept_area = {
+            .offset{.x = static_cast<s32>(rect.left), .y = static_cast<s32>(rect.bottom)},
+            .extent{.width = rect.GetWidth(), .height = rect.GetHeight()},
+        };
+        if (renderpass_cache.DepthLeftUnstored(
+                depth_surface.RawImage(), framebuffer->depth_level == 0 ? &kept_area : nullptr)) {
+            renderpass_cache.AlwaysStoreDepth(depth_surface.RawImage());
+            ReleaseListResult(slot);
+            return cannot(7, "its depth was not stored by the pass that drew it");
+        }
+        runtime.NoteRead(depth_surface, framebuffer->depth_level == 0 ? &rect : nullptr,
+                         "a list's result that is kept");
+    }
     if (!keep(framebuffer->color_id, framebuffer->color_level, kept.color)) {
         ReleaseListResult(slot);
         return cannot(5, "the colour could not be copied");
@@ -1896,13 +1916,15 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
     // Getting the target ready brings to it what the game filled its memory with. That is
     // held back until the render pass begins, which can then clear instead of load.
     renderpass_cache.SetClearDeferral(true);
-    // (Whatever of that ends the pass that is open: this draw goes on where that pass was)
-    renderpass_cache.NoteDrawGetsReady(same_target);
     // A draw that replaces depth and stencil in all of its viewport needs nothing of what the
     // depth buffer held there, which can be costly to bring (RasterizerCache::ValidateSurface)
     const bool depth_overwritten =
         next_draw_overwrites_depth && write_depth_fb && !shadow_rendering &&
         (Common::TraceMarkers::Experiments3() & Common::TraceMarkers::LoadOverwrittenDepth) == 0;
+    // (Whatever of that ends the pass that is open: this draw goes on where that pass was.
+    // And whatever it ends that had this draw's depth buffer leaves it for this draw.)
+    renderpass_cache.NoteDrawGetsReady(same_target, shadow_rendering ? 0 : target.depth_addr,
+                                       depth_overwritten);
     auto fb_helper =
         res_cache.GetFramebufferSurfaces(using_color_fb, using_depth_fb, depth_overwritten);
     // A draw that only tests depth leaves the depth buffer as it was: it is not written, and
@@ -2058,15 +2080,34 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
     // colour attachment as an input, and the pipelines of all draws into it are made for such
     // passes), until no draw has done so for a while. Off with `debug.azahar.experiment5`
     // 262144.
+    // Not where the second image costs nothing: a draw that overwrites all of its area in a
+    // target of which nothing else has changed since the draw before it of this kind (Kid
+    // Icarus: Uprising runs one such filter a frame, as the first draw of its pass). The
+    // target then changes places with its second image, nothing is copied, and no pass has
+    // to read what it writes, which is not free everywhere: a GPU without coherent caches for
+    // its framebuffer compression (an Adreno 6xx) draws the primitives of a reading draw one
+    // at a time when it renders direct, and Mesa's driver for it renders every pass of such
+    // a target in tiles instead (that game at 7x on an Adreno 650: 12.7 ms of GPU a VBlank
+    // read in place against 11.3 with the second image; Monster Hunter 4 Ultimate, whose
+    // filters leave parts of the target to copy, 14.3 against 15.2). So a target is read in
+    // place once changing places has had to copy at three of its last eight times
+    // (Surface::SwapsCost).
     u32 own_pixel_units = 0;
     if (framebuffer->color_id && !shadow_rendering) {
         Surface& color_target = res_cache.GetSurface(framebuffer->color_id);
         const u32 frame = static_cast<u32>(frame_count);
-        if (draw_own_pixel_units != 0 && write_color_fb && framebuffer->Samples() == 1 &&
+        const bool reads_own =
+            draw_own_pixel_units != 0 && write_color_fb && framebuffer->Samples() == 1 &&
             framebuffer->color_level == 0 &&
-            (Common::TraceMarkers::Experiments5() & Common::TraceMarkers::LegacyOwnPixelSwaps) ==
-                0 &&
-            color_target.MakeReadInPlace()) {
+            (Common::TraceMarkers::Experiments5() & Common::TraceMarkers::LegacyOwnPixelSwaps) == 0;
+        // (As SyncTextureUnits takes the second image)
+        const bool second_image_does =
+            reads_own && !color_target.read_in_place && next_draw_overwrites_color &&
+            !pipeline_info.state.blending.rgb_blend_emulation &&
+            !pipeline_info.state.blending.alpha_blend_emulation &&
+            (Common::TraceMarkers::Experiments() & Common::TraceMarkers::LegacyAttachments) == 0 &&
+            color_target.CanSwapForOverwrite() && !color_target.SwapsCost();
+        if (reads_own && !second_image_does && color_target.MakeReadInPlace()) {
             if (!color_target.read_in_place) {
                 LOG_INFO(Render_Vulkan,
                          "Target {:08X} is read by draws into it at their own pixels: from the "
@@ -2260,6 +2301,19 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
     // The draw is confined to that rectangle. If it overwrites all of it and a render pass
     // begins with it, there is nothing in the rectangle for the pass to load.
     TellDrawReads();
+    {
+        // Whether the draw's outcome depends on what its depth and stencil buffer holds: a
+        // depth test that can fail, or a stencil test. (One that always passes only writes.)
+        using CompareFunc = Pica::FramebufferRegs::CompareFunc;
+        const auto& merger = regs.framebuffer.output_merger;
+        const bool tests_depth =
+            framebuffer->depth_id && !shadow_rendering &&
+            ((merger.depth_test_enable != 0 &&
+              merger.depth_test_func.Value() != CompareFunc::Always &&
+              merger.depth_test_func.Value() != CompareFunc::Never) ||
+             (has_stencil && pipeline_info.state.depth_stencil.stencil_test_enable));
+        renderpass_cache.NoteDrawTestsDepth(tests_depth);
+    }
     renderpass_cache.BeginRendering(framebuffer, draw_rect, overwrites_color, overwrites_depth);
     renderpass_cache.SetClearDeferral(false);
 
@@ -2669,7 +2723,41 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
             // Another unit samples the colour target as well
             texture_view = swapped_sample_view;
         } else if (surface_view != color_view) {
-            texture_view = surface.ImageView();
+            if (surface.HasPartsLeftBehind() && draw_texel_bounds &&
+                draw_texel_bounds->known[texture_index] &&
+                surface.addr == texture.config.GetPhysicalAddress() &&
+                surface.width == texture.config.width && surface.height == texture.config.height)
+                [[unlikely]] {
+                // A target that left its image to whoever shows the picture (Surface::HandOver)
+                // and has not fetched what was beside the picture: the draw has said where its
+                // texels lie, and only the parts they can be in are fetched (Monster Hunter 4
+                // Ultimate copies the scene out of its target with such a draw, which reads
+                // the picture and none of the rows and columns beside it: 1.56 million pixels
+                // a frame at 7x). A filtered sample takes in the texel next to it as well.
+                using Filter = Pica::TexturingRegs::TextureConfig::TextureFilter;
+                const VideoCore::DrawTexelBounds& bounds = *draw_texel_bounds;
+                const f32 scale_x =
+                    static_cast<f32>(surface.GetScaledWidth()) / static_cast<f32>(surface.width);
+                const f32 scale_y =
+                    static_cast<f32>(surface.GetScaledHeight()) / static_cast<f32>(surface.height);
+                const f32 margin = texture.config.mag_filter != Filter::Nearest ||
+                                           texture.config.min_filter != Filter::Nearest
+                                       ? 1.f
+                                       : 0.f;
+                const auto low = [margin](f32 texel, f32 scale) {
+                    return static_cast<u32>(std::max(std::floor(texel * scale) - margin, 0.f));
+                };
+                const auto high = [margin](f32 texel, f32 scale) {
+                    return static_cast<u32>(std::max(std::ceil(texel * scale) + margin, 0.f));
+                };
+                const Common::Rectangle<u32> within{low(bounds.x0[texture_index], scale_x),
+                                                    high(bounds.y1[texture_index], scale_y),
+                                                    high(bounds.x1[texture_index], scale_x),
+                                                    low(bounds.y0[texture_index], scale_y)};
+                texture_view = surface.ImageView(ViewType::Sample, Type::Current, &within);
+            } else {
+                texture_view = surface.ImageView();
+            }
         } else if (((own_pixel_units >> texture_index) & 1) != 0) {
             // The draw takes what it draws to, at the pixel each fragment is written to: its
             // shader reads the framebuffer for this unit (FSConfig's own_pixel) and samples

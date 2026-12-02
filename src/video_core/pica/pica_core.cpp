@@ -3314,6 +3314,13 @@ void PicaCore::DrawArrays(bool is_indexed) {
     if (own_pixel_units != 0) {
         rasterizer->NoteDrawReadsOwnPixel(own_pixel_units);
     }
+    // A draw that samples a render target the renderer does not hold in one piece: it is told
+    // where the draw's texels lie, and fetches no more of the target than that
+    VideoCore::DrawTexelBounds texel_bounds;
+    const bool texel_bounds_told = accelerate_draw && TexelBoundsOfDraw(is_indexed, texel_bounds);
+    if (texel_bounds_told) {
+        rasterizer->NoteDrawTexelBounds(&texel_bounds);
+    }
     // A draw over all of its area whose colour comes from its vertices can be a clear in all but
     // name (a quad games clear a target with): the renderer is told the colour where every
     // vertex has the same one
@@ -3357,8 +3364,15 @@ void PicaCore::DrawArrays(bool is_indexed) {
         if (own_pixel_units != 0) {
             rasterizer->NoteDrawReadsOwnPixel(0);
         }
+        if (texel_bounds_told) {
+            rasterizer->NoteDrawTexelBounds(nullptr);
+        }
         CITRA_TRACE_COUNT(HwDraws);
         return;
+    }
+    if (texel_bounds_told) {
+        // (Shaded here it may be drawn together with others, see below)
+        rasterizer->NoteDrawTexelBounds(nullptr);
     }
     if (vertex_colour_told) {
         rasterizer->NoteDrawVertexColour(std::nullopt);
@@ -5631,6 +5645,99 @@ u32 PicaCore::OwnPixelUnitsOfDraw(bool is_indexed) {
         }
     }
     return units;
+}
+
+bool PicaCore::TexelBoundsOfDraw(bool is_indexed, VideoCore::DrawTexelBounds& bounds) {
+    const auto [first, last] = rasterizer->MemoryWithPartsLeftBehind();
+    if (first == last) [[likely]] {
+        return false;
+    }
+    const auto& pipeline = regs.internal.pipeline;
+    const auto& texturing = regs.internal.texturing;
+    const auto& rasterizer_regs = regs.internal.rasterizer;
+    const u32 count = pipeline.num_vertices;
+    if (pipeline.use_gs != PipelineRegs::UseGS::No || !primitive_assembler.IsEmpty() || count < 3 ||
+        count > 6) {
+        return false;
+    }
+    // The units that take such memory, as a 2D image
+    const auto textures = texturing.GetTextures();
+    u32 units = 0;
+    for (u32 unit = 0; unit < textures.size(); unit++) {
+        const auto& texture = textures[unit];
+        const PAddr address = texture.config.GetPhysicalAddress();
+        if (texture.enabled && address >= first && address < last &&
+            (unit != 0 || texture.config.type == TexturingRegs::TextureConfig::Texture2D)) {
+            units |= 1u << unit;
+        }
+    }
+    if (units == 0) {
+        return false;
+    }
+
+    // What a pixel of a triangle takes lies between what its vertices take, with all of them in
+    // front of the viewer; and coordinates within the texture are not wrapped, mirrored or
+    // clamped anywhere else
+    const PAddr base_address = pipeline.vertex_attributes.GetPhysicalBaseAddress();
+    const auto& index_info = pipeline.index_array;
+    const u8* index_address_8 = memory.GpuRead(
+        base_address + index_info.offset, pipeline.num_vertices * (index_info.format != 0 ? 2 : 1));
+    if (is_indexed && index_address_8 == nullptr) {
+        return false;
+    }
+    const u16* index_address_16 = reinterpret_cast<const u16*>(index_address_8);
+    const bool index_u16 = index_info.format != 0;
+    const VertexLoader loader(memory, pipeline);
+    ShaderUnit shader_unit;
+    ShaderEngine& engine = EngineForFewVertices();
+    for (u32 index = 0; index < count; ++index) {
+        const u32 vertex = is_indexed
+                               ? (index_u16 ? index_address_16[index] : index_address_8[index])
+                               : (index + pipeline.vertex_offset);
+        AttributeBuffer input;
+        loader.LoadVertex(base_address, index, vertex, input, input_default_attributes);
+        shader_unit.LoadInput(regs.internal.vs, input);
+        engine.Run(vs_setup, shader_unit);
+        AttributeBuffer output;
+        shader_unit.WriteOutput(regs.internal.vs, output);
+        const OutputVertex shaded{rasterizer_regs, output};
+        if (!(shaded.pos.w.ToFloat32() > 0.f)) {
+            return false;
+        }
+        for (u32 unit = 0; unit < textures.size(); unit++) {
+            if (((units >> unit) & 1) == 0) {
+                continue;
+            }
+            const auto& coordinate = unit == 0 ? shaded.tc0
+                                     : (unit == 1 || texturing.main_config.texture2_use_coord1 != 0)
+                                         ? shaded.tc1
+                                         : shaded.tc2;
+            const f32 s = coordinate.x.ToFloat32();
+            const f32 t = coordinate.y.ToFloat32();
+            if (!(s >= 0.f && s <= 1.f && t >= 0.f && t <= 1.f)) {
+                units &= ~(1u << unit);
+                continue;
+            }
+            const f32 x = s * static_cast<f32>(textures[unit].config.width);
+            const f32 y = t * static_cast<f32>(textures[unit].config.height);
+            if (index == 0) {
+                bounds.x0[unit] = bounds.x1[unit] = x;
+                bounds.y0[unit] = bounds.y1[unit] = y;
+            } else {
+                bounds.x0[unit] = std::min(bounds.x0[unit], x);
+                bounds.x1[unit] = std::max(bounds.x1[unit], x);
+                bounds.y0[unit] = std::min(bounds.y0[unit], y);
+                bounds.y1[unit] = std::max(bounds.y1[unit], y);
+            }
+        }
+        if (units == 0) {
+            return false;
+        }
+    }
+    for (u32 unit = 0; unit < textures.size(); unit++) {
+        bounds.known[unit] = ((units >> unit) & 1) != 0;
+    }
+    return true;
 }
 
 bool PicaCore::TextureRowsOfDraw(bool is_indexed, VideoCore::DrawTextureRows& rows) {

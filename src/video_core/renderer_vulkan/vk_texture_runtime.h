@@ -5,6 +5,7 @@
 #pragma once
 
 #include <algorithm>
+#include <bit>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -192,6 +193,11 @@ public:
     void NoteStencilUse(PAddr addr, u32 width, u32 height);
     bool HadStencilUse(PAddr addr, u32 width, u32 height) const;
 
+    /// The same for a surface of which changing places with its second image has cost
+    /// (Surface::SwapsCost): one made anew of the same guest pixels reads in place at once
+    void NoteCostlySwaps(PAddr addr, u32 width, u32 height);
+    bool HadCostlySwaps(PAddr addr, u32 width, u32 height) const;
+
     /// Maps an internal staging buffer of the provided size for pixel uploads/downloads
     VideoCore::StagingData FindStaging(u32 size, bool upload);
 
@@ -294,6 +300,21 @@ public:
     void DropBlitInto(u64 serial);
     /// The cache took the surface out of use: nothing reads it any more
     void NoteSurfaceRemoved(Surface& surface);
+    /// The guest memory of the surface that last had parts left behind in an image it handed
+    /// over (Surface::HandOver) and still has some, both zero if none has: a draw that samples
+    /// it fetches them unless it says where its texels lie
+    /// (VideoCore::RasterizerInterface::NoteDrawTexelBounds)
+    std::pair<PAddr, PAddr> PartsLeftBehind() const noexcept {
+        return parts_left_behind;
+    }
+    void NotePartsLeftBehind(PAddr first, PAddr last) noexcept {
+        parts_left_behind = {first, last};
+    }
+    void NoteNoPartsLeftBehind(PAddr first) noexcept {
+        if (parts_left_behind.first == first) {
+            parts_left_behind = {0, 0};
+        }
+    }
     /// Whether the images of a surface the cache is done with are still read: by a blit that
     /// waits, or by one the GPU may not have finished
     bool StillNeeded(Surface& surface);
@@ -305,7 +326,8 @@ public:
     /// What the image of the surface holds is about to be read otherwise than by a render pass
     /// that draws into it: depth and stencil that a pass did not store is then missed
     /// (RenderManager::NoteDepthRead)
-    void NoteRead(const Surface& surface);
+    void NoteRead(const Surface& surface, const Common::Rectangle<u32>* within = nullptr,
+                  const char* by = nullptr);
     u64 NewSurfaceSerial() noexcept {
         return ++last_surface_serial;
     }
@@ -344,6 +366,8 @@ private:
     std::vector<StorageUse> r32_view_uses;
     /// Guest surfaces whose stencil had to be sampled, oldest first, see NoteStencilUse
     std::vector<StorageUse> stencil_uses;
+    /// See NoteCostlySwaps
+    std::vector<StorageUse> costly_swap_uses;
     /// The blits that wait, see HasPendingBlits. Surfaces are told apart by a number of
     /// their own (the cache moves them about); the images are those the surfaces were in
     /// when the blit was asked for, which is why every change of them carries it out first.
@@ -367,6 +391,8 @@ private:
         std::shared_ptr<HeldImage> held{};
     };
     std::vector<PendingBlit> pending_blits;
+    /// See PartsLeftBehind
+    std::pair<PAddr, PAddr> parts_left_behind{};
     /// A blit that waited is done with or given up: the image it held is free for its surface
     void LetGoOf(std::shared_ptr<HeldImage>& held);
     /// The pixels the largest blit moves that waits to read the image the surface with this
@@ -459,9 +485,17 @@ public:
         return serial.value;
     }
 
-    /// Returns the image view at index, otherwise the base view
-    vk::ImageView ImageView(ViewType view_type = ViewType::Sample,
-                            Type type = Type::Current) noexcept;
+    /// Returns the image view at index, otherwise the base view. `sampled_within`: for a draw
+    /// that samples the surface and can take texels only within that rectangle (in pixels of
+    /// the image): of what is still in an image the surface left (HandOver) only the parts
+    /// that reach into it are fetched, where all of them are otherwise.
+    vk::ImageView ImageView(ViewType view_type = ViewType::Sample, Type type = Type::Current,
+                            const Common::Rectangle<u32>* sampled_within = nullptr) noexcept;
+
+    /// Whether parts of the surface are still in an image it left, see HandOver
+    bool HasPartsLeftBehind() const noexcept {
+        return !lazy_parts.empty();
+    }
 
     /// Returns a framebuffer handle for rendering to this surface
     vk::Framebuffer Framebuffer(Type type = Type::Current) noexcept;
@@ -486,6 +520,15 @@ public:
 
     /// Whether the surface can change places with its second image, see SwapForOverwrite
     bool CanSwapForOverwrite() const noexcept;
+
+    /// Whether changing places costs: at three of the last eight times a sixteenth of the
+    /// surface or more had to be copied across (what was written outside the rectangle since
+    /// the time before). A draw that reads the surface at its own pixel is then better off
+    /// reading it from the framebuffer (RasterizerVulkan::Draw). Remembered for the guest
+    /// pixels: a surface made anew of them does not find out again.
+    bool SwapsCost() const noexcept {
+        return std::popcount(swap_history) >= 3 || runtime.HadCostlySwaps(addr, width, height);
+    }
 
     /// For a draw that samples the surface it draws to and overwrites every pixel of the
     /// rectangle it is confined to: instead of copying the surface for the draw to sample, the
@@ -565,6 +608,8 @@ public:
     /// Fetches the parts of the surface that are still in an image it left: those that touch
     /// the rectangle, or all of them. Ends the render pass if there are any.
     void TakeLazyParts(const Common::Rectangle<u32>* within = nullptr);
+    /// Tells the runtime whether the surface has such parts (TextureRuntime::PartsLeftBehind)
+    void PartsLeftChanged();
 
     /// The sample view of the image the surface is in, as ImageView gives it, without carrying
     /// out or fetching anything. With `opaque` one that gives alpha as one whatever the image
@@ -709,6 +754,8 @@ public:
     /// while there is no second image), or within a rectangle, which is empty while
     /// differs_x0 >= differs_x1. See NoteWritten.
     bool copy_differs_all{true};
+    /// See SwapsCost: a bit for each of the last eight times, the latest lowest
+    u8 swap_history{};
     /// See Serial. Not taken along by a copy of the object that is left behind when the
     /// cache moves the surface.
     struct MovedSerial {

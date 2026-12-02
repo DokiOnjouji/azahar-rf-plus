@@ -76,6 +76,16 @@ public:
     void NoteDrawReadsOwnPixel(u32 units) override {
         draw_own_pixel_units = units;
     }
+    std::pair<PAddr, PAddr> MemoryWithPartsLeftBehind() const override {
+        return runtime.PartsLeftBehind();
+    }
+    void NoteDrawTexelBounds(const VideoCore::DrawTexelBounds* bounds) override {
+        if (bounds) {
+            draw_texel_bounds = *bounds;
+        } else {
+            draw_texel_bounds.reset();
+        }
+    }
     bool KeepsListResults() const override;
     bool CaptureListResult(u32 slot, const Common::Rectangle<s32>& area, bool depth) override;
     bool RestoreListResult(u32 slot, const Common::Rectangle<s32>& area, bool depth) override;
@@ -114,6 +124,8 @@ private:
     u32 own_pixel{};
     /// See NoteDrawReadsOwnPixel
     u32 draw_own_pixel_units{};
+    /// See NoteDrawTexelBounds: of the draw being put together, if it said
+    std::optional<VideoCore::DrawTexelBounds> draw_texel_bounds;
     /// The images the draw samples, gathered by SyncTextureUnits for the render manager (which
     /// puts a pass aside only for draws that have nothing to do with it:
     /// RenderManager::NoteDrawReads); not known for a draw with a cube in unit 0

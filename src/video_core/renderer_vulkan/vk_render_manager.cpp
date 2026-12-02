@@ -100,6 +100,8 @@ void RenderManager::BeginRendering(const Framebuffer* framebuffer, Common::Recta
     if (!reads_known) {
         next_reads.clear();
     }
+    // (See NoteDrawTestsDepth)
+    const bool tests_depth = std::exchange(next_tests_depth, false);
     // (The target, by its surfaces; never 0)
     const u64 target_key = (u64{framebuffer->color_id.index} << 32) |
                            u64{framebuffer->depth_id.index} | (u64{1} << 63);
@@ -147,6 +149,9 @@ void RenderManager::BeginRendering(const Framebuffer* framebuffer, Common::Recta
             num_draws++;
             pass_draws++;
             NotePassReads(reads_known);
+            if (tests_depth) {
+                DepthTested(drawn_to);
+            }
             return;
         }
         // (It ends to begin anew: what it leaves is loaded again)
@@ -203,6 +208,9 @@ void RenderManager::BeginRendering(const Framebuffer* framebuffer, Common::Recta
                 num_draws++;
                 pass_draws++;
                 NotePassReads(reads_known);
+                if (tests_depth) {
+                    DepthTested(drawn_to);
+                }
                 return;
             }
         } else if (Shares(attached, suspended.images) || Shares(attached, suspended.reads)) {
@@ -222,11 +230,30 @@ void RenderManager::BeginRendering(const Framebuffer* framebuffer, Common::Recta
     if (leaves) {
         NotePassLeft(pass_key);
     }
+    if (pass.render_pass && pass_depth && attached[1] == pass_depth && !cleared[1] &&
+        !(overwrites_depth && render_area == drawn_to)) {
+        // (The pass that begins here loads the depth this one leaves)
+        pass_goes_on = true;
+    }
+    if (pass.render_pass && pass_depth && leaves && (!reads_known || Shares(next_reads, images))) {
+        // The draw that ends the pass samples what it drew (or does not say what it samples):
+        // a copy of the picture taken while the game is still at work on it, for what is seen
+        // through it (water, hot air). What it draws after that may be tested against the
+        // depth this pass leaves, whatever the frames before did: Monster Hunter 4 Ultimate
+        // takes the copy every frame and draws something through it now and then. Stored.
+        pass_goes_on = true;
+        pass_ends_because = "a draw into another target that samples what it drew";
+    }
+    // Also a pass whose depth may be left unstored: whether it is, is then still open when
+    // the game comes back to it or begins a pass on what it draws to
+    const bool for_depth = pass_held && pass_without_depth_store && !pass_goes_on;
     if (leaves && pass_suspendable && pass_reads_known && reads_known && !suspended.active &&
         !Shares(next_reads, images) && !Shares(attached, images) && !Shares(attached, pass_reads) &&
         (Common::TraceMarkers::Experiments5() & Common::TraceMarkers::LegacyPassOrder) == 0 &&
-        ComesBackTo(pass_key)) {
+        (ComesBackTo(pass_key) || for_depth)) {
+        const bool comes_back = ComesBackTo(pass_key);
         SuspendPass();
+        suspended.for_depth = !comes_back;
     } else {
         EndPass();
     }
@@ -330,6 +357,11 @@ void RenderManager::BeginRendering(const Framebuffer* framebuffer, Common::Recta
     begin_reads_known = reads_known;
     // (The pass that was open is ended or put aside, and no clear waits)
     BeginPass(new_pass);
+    // (The depth buffer its draws name, see NoteDrawGetsReady)
+    pass_depth_addr = attached[1] ? coming_depth_addr : 0;
+    if (tests_depth) {
+        DepthTested(drawn_to);
+    }
     next_suspendable = false;
     begin_reads_known = false;
     next_images = {};
@@ -359,6 +391,12 @@ void RenderManager::BeginPass(const RenderPass& new_pass) {
                      new_pass.render_area.extent.width, new_pass.render_area.extent.height,
                      new_pass.do_clear);
     passes_begun++;
+    if (suspended.active && suspended.for_depth &&
+        (next_without_depth_store || (next_suspendable && ComesBackTo(next_key)))) {
+        // A pass that was put aside only to leave open whether its depth is stored gives way
+        // to one that is to be held itself
+        ReleaseSuspended("a pass begins that is to be held itself");
+    }
     // The commands of a pass of draws are held back: how it begins is recorded as it ends
     // (EndPass), when more is known of what follows it, for a pass whose depth may be left
     // unstored; and it can be put aside for passes on other targets (SuspendedPass). Not
@@ -386,6 +424,7 @@ void RenderManager::BeginPass(const RenderPass& new_pass) {
     pass_depth_index = next_depth_index;
     pass_without_depth_store = next_without_depth_store;
     pass_depth_read = false;
+    pass_loaded_dropped = std::exchange(next_loads_dropped, false);
     pass_goes_on = false;
     next_depth = nullptr;
     next_depth_index = -1;
@@ -451,9 +490,21 @@ void RenderManager::RecordColorInputBarrier() {
 }
 
 void RenderManager::EndRendering() {
+    // While a draw is getting ready, this is for something the draw needs before it can begin
+    // (a texture brought up, a copy made): the draw comes next, and the pass it begins or goes
+    // on with loads the depth its target has. What is ended here with that depth buffer
+    // stores it: the pass that is open, and the one that was put aside, which may be the very
+    // pass the draw comes back to (it would have gone on in it, had nothing come between).
+    ends_for_coming_draw = coming_depth_addr != 0 && !coming_overwrites_depth;
+    if (pass.render_pass) {
+        pass_ends_because = ends_for_coming_draw ? "something a draw needed before it began"
+                                                 : "something that is not a draw";
+    }
     // (The pass that is open, then the one that was put aside for it, then this)
-    ReleaseSuspended("something else is recorded");
+    ReleaseSuspended(ends_for_coming_draw ? "something a draw needed before it began is recorded"
+                                          : "something else is recorded");
     EndPass();
+    ends_for_coming_draw = false;
     CarryOutClears();
     other_work++;
 }
@@ -559,10 +610,14 @@ void RenderManager::SuspendPass() {
         .depth_index = pass_depth_index,
         .without_depth_store = pass_without_depth_store,
         .depth_read = pass_depth_read,
+        .depth_addr = pass_depth_addr,
+        .loaded_dropped = pass_loaded_dropped,
         .reads = pass_reads,
         .key = pass_key,
     };
     pass_key = 0;
+    pass_depth_addr = 0;
+    pass_loaded_dropped = false;
     pass.render_pass = VK_NULL_HANDLE;
     images = {};
     aspects = {};
@@ -592,6 +647,8 @@ void RenderManager::ResumePass() {
     pass_depth_index = suspended.depth_index;
     pass_without_depth_store = suspended.without_depth_store;
     pass_depth_read = suspended.depth_read;
+    pass_depth_addr = suspended.depth_addr;
+    pass_loaded_dropped = suspended.loaded_dropped;
     pass_goes_on = false;
     pass_held = true;
     pass_suspendable = true;
@@ -613,6 +670,7 @@ void RenderManager::ReleaseSuspended(const char* why) {
     ResumePass();
     NotePassWentOn(pass_key, false);
     CITRA_FRAME_DUMP("vk renderpass that was put aside is ended: {}", why);
+    pass_ends_because = why;
     EndPass();
 }
 
@@ -623,16 +681,23 @@ void RenderManager::ReadDepthLeft(DepthUse& use, const DepthLeft& left, const ch
     if (!left.dropped) {
         return;
     }
-    // Depth that was not stored is read after all
+    // Depth that was not stored is read after all: the second time is the last for this image
+    const bool for_good = use.misses != 0;
     LOG_WARNING(Render_Vulkan,
-                "Depth of a pass over {}x{} at {},{} was left unstored and is read ({}): none is "
-                "left out for the next {} passes",
+                "Depth of a pass over {}x{} at {},{} was left unstored and is read ({}; the pass "
+                "was ended by {}): none of this image is left out {}",
                 left.rect.extent.width, left.rect.extent.height, left.rect.offset.x,
-                left.rect.offset.y, by, DEPTH_PASSES_AFTER_MISS);
+                left.rect.offset.y, by, left.ended_by ? left.ended_by : "?",
+                for_good ? std::string{"any more"}
+                         : fmt::format("for the next {} passes", DEPTH_PASSES_AFTER_MISS));
     for (DepthPass& known : use.passes) {
         known.unread = 0;
     }
-    use.trusted_from = passes_begun + DEPTH_PASSES_AFTER_MISS;
+    use.trusted_from =
+        for_good ? std::numeric_limits<u64>::max() : passes_begun + DEPTH_PASSES_AFTER_MISS;
+    if (use.misses < 255) {
+        use.misses++;
+    }
 }
 
 s32 RenderManager::NoteDepthPassBegins(vk::Image depth, const vk::Rect2D& area, bool loads) {
@@ -656,6 +721,13 @@ s32 RenderManager::NoteDepthPassBegins(vk::Image depth, const vk::Rect2D& area, 
         } else if (!loads && CutOff(left.rect, area)) {
             i++;
             continue;
+        } else if (left.dropped) {
+            // Depth that was not stored is loaded, or a part of it is overwritten that leaves no
+            // rectangle to follow: nothing has read it yet. It is read when a draw of this
+            // pass tests against it (DepthTested), and stays what it is until then.
+            next_loads_dropped = next_loads_dropped || loads;
+            i++;
+            continue;
         } else {
             ReadDepthLeft(use, left,
                           loads ? "a pass loads it"
@@ -677,21 +749,70 @@ s32 RenderManager::NoteDepthPassBegins(vk::Image depth, const vk::Rect2D& area, 
 }
 
 void RenderManager::NoteDepthPassEnded(vk::Image depth, s32 index, const vk::Rect2D& area,
-                                       bool stored) {
+                                       bool stored, const char* ended_by) {
     DepthUse& use = depth_uses[reinterpret_cast<u64>(static_cast<VkImage>(depth))];
-    if (use.left.size() == use.left.capacity()) {
-        // (no room to follow it: taken for read)
-        ReadDepthLeft(use, use.left.front(), "not read, but there is no room to follow it");
-        use.left.erase(use.left.begin());
+    // What was left unstored within this pass's area and has not been read is what the pass
+    // loaded (and, for all that is known, left in part): this pass's now
+    for (std::size_t i = 0; i < use.left.size();) {
+        const DepthLeft& left = use.left[i];
+        if (!left.dropped || !Contains(area, left.rect)) {
+            i++;
+            continue;
+        }
+        if (left.pass >= 0 && use.passes[left.pass].unread < 255) {
+            use.passes[left.pass].unread++;
+        }
+        use.left.erase(use.left.begin() + i);
     }
-    use.left.push_back(DepthLeft{.rect = area, .pass = static_cast<s8>(index), .dropped = !stored});
+    if (use.left.size() == use.left.capacity()) {
+        // No room to follow it: one that was stored is taken for read; one that was not, only
+        // if all are such
+        auto out = std::ranges::find_if(use.left, [](const auto& left) { return !left.dropped; });
+        if (out == use.left.end()) {
+            out = use.left.begin();
+        }
+        ReadDepthLeft(use, *out, "not read, but there is no room to follow it");
+        use.left.erase(out);
+    }
+    use.left.push_back(DepthLeft{
+        .rect = area, .pass = static_cast<s8>(index), .dropped = !stored, .ended_by = ended_by});
 }
 
-void RenderManager::NoteDepthRead(vk::Image image) {
-    if (pass.render_pass && pass_depth == image) {
+void RenderManager::DepthTested(const vk::Rect2D& where) {
+    if (!pass.render_pass || !pass_depth || !pass_loaded_dropped) {
+        return;
+    }
+    const auto it = depth_uses.find(reinterpret_cast<u64>(static_cast<VkImage>(pass_depth)));
+    if (it == depth_uses.end()) {
+        pass_loaded_dropped = false;
+        return;
+    }
+    DepthUse& use = it->second;
+    bool more = false;
+    for (std::size_t i = 0; i < use.left.size();) {
+        if (!use.left[i].dropped || !Intersects(use.left[i].rect, pass.render_area)) {
+            i++;
+            continue;
+        }
+        if (!Intersects(use.left[i].rect, where)) {
+            more = true;
+            i++;
+            continue;
+        }
+        ReadDepthLeft(use, use.left[i], "a draw of a pass that loaded it tests against it");
+        use.left.erase(use.left.begin() + i);
+    }
+    pass_loaded_dropped = more;
+}
+
+void RenderManager::NoteDepthRead(vk::Image image, const vk::Rect2D* within, const char* by) {
+    const auto reads = [within](const vk::Rect2D& area) {
+        return !within || Intersects(area, *within);
+    };
+    if (pass.render_pass && pass_depth == image && reads(pass.render_area)) {
         pass_depth_read = true;
     }
-    if (suspended.active && suspended.depth == image) {
+    if (suspended.active && suspended.depth == image && reads(suspended.pass.render_area)) {
         suspended.depth_read = true;
     }
     const auto it = depth_uses.find(reinterpret_cast<u64>(static_cast<VkImage>(image)));
@@ -699,10 +820,14 @@ void RenderManager::NoteDepthRead(vk::Image image) {
         return;
     }
     DepthUse& use = it->second;
-    for (const DepthLeft& left : use.left) {
-        ReadDepthLeft(use, left, "a copy, a blit or a read back");
+    for (std::size_t i = 0; i < use.left.size();) {
+        if (!reads(use.left[i].rect)) {
+            i++;
+            continue;
+        }
+        ReadDepthLeft(use, use.left[i], by ? by : "a copy, a blit or a read back");
+        use.left.erase(use.left.begin() + i);
     }
-    use.left.clear();
 }
 
 void RenderManager::SetClearDeferral(bool on) {
@@ -710,6 +835,8 @@ void RenderManager::SetClearDeferral(bool on) {
                           Common::TraceMarkers::LegacyClearBeforePass) == 0;
     if (!on) {
         draw_goes_on = false;
+        coming_depth_addr = 0;
+        coming_overwrites_depth = false;
     }
     if (!defer_clears) {
         CarryOutClears();
@@ -730,11 +857,18 @@ void RenderManager::DeferClear(DeferredClear&& clear) {
     if (leaves) {
         NotePassLeft(pass_key);
     }
+    // (Or because its depth may be left unstored, see BeginRendering)
+    const bool for_depth = pass_held && pass_without_depth_store;
     if (leaves && pass_suspendable && pass_reads_known && !suspended.active && !has(pass_reads) &&
         (Common::TraceMarkers::Experiments5() & Common::TraceMarkers::LegacyPassOrder) == 0 &&
-        ComesBackTo(pass_key)) {
+        (ComesBackTo(pass_key) || for_depth)) {
+        const bool comes_back = ComesBackTo(pass_key);
         SuspendPass();
+        suspended.for_depth = !comes_back;
     } else {
+        if (pass.render_pass) {
+            pass_ends_because = "a clear";
+        }
         EndPass();
     }
     // One clear an image, and no more than the two attachments a pass has
@@ -757,7 +891,61 @@ void RenderManager::CarryOutClears() {
     }
     deferred_clears.clear();
     for (const DeferredClear& clear : clears) {
+        // (A clear that is not what a pass begins with overwrites what passes left of depth as
+        // one that is: without this, depth a pass did not store counts as loaded by the next
+        // pass after a clear of it)
+        NoteDepthCleared(clear.image, clear.area);
         clear.carry_out();
+    }
+}
+
+bool RenderManager::DepthLeftUnstored(vk::Image image, const vk::Rect2D* within) const {
+    const auto it = depth_uses.find(reinterpret_cast<u64>(static_cast<VkImage>(image)));
+    if (it == depth_uses.end()) {
+        return false;
+    }
+    return std::ranges::any_of(it->second.left, [within](const DepthLeft& left) {
+        return left.dropped && (!within || Intersects(left.rect, *within));
+    });
+}
+
+void RenderManager::AlwaysStoreDepth(vk::Image image) {
+    if (pass.render_pass && pass_depth == image) {
+        pass_depth_read = true;
+    }
+    if (suspended.active && suspended.depth == image) {
+        suspended.depth_read = true;
+    }
+    DepthUse& use = depth_uses[reinterpret_cast<u64>(static_cast<VkImage>(image))];
+    if (use.trusted_from != std::numeric_limits<u64>::max()) {
+        LOG_INFO(Render_Vulkan, "Depth of an image is wanted by the results kept of command lists: "
+                                "its passes store it from here on");
+        use.trusted_from = std::numeric_limits<u64>::max();
+    }
+}
+
+void RenderManager::NoteDepthCleared(vk::Image image, const vk::Rect2D& area) {
+    const auto it = depth_uses.find(reinterpret_cast<u64>(static_cast<VkImage>(image)));
+    if (it == depth_uses.end()) {
+        return;
+    }
+    DepthUse& use = it->second;
+    for (std::size_t i = 0; i < use.left.size();) {
+        DepthLeft& left = use.left[i];
+        if (!Intersects(left.rect, area)) {
+            i++;
+            continue;
+        }
+        if (Contains(area, left.rect)) {
+            if (left.pass >= 0 && use.passes[left.pass].unread < 255) {
+                use.passes[left.pass].unread++;
+            }
+            use.left.erase(use.left.begin() + i);
+            continue;
+        }
+        // (What is left of it is followed where it is a rectangle, and kept whole where not)
+        CutOff(left.rect, area);
+        i++;
     }
 }
 
@@ -773,7 +961,11 @@ void RenderManager::EndPass() {
     // Whether its depth is stored, for a pass that was held back to say so now: not if it is
     // the end of what is drawn there, as far as can be told (see DepthUse)
     const bool may_leave_depth = pass_held && pass_without_depth_store;
-    const bool stores_depth = !may_leave_depth || draw_goes_on || pass_goes_on || pass_depth_read;
+    // (See EndRendering)
+    const bool draw_loads_it =
+        ends_for_coming_draw && pass_depth_addr != 0 && pass_depth_addr == coming_depth_addr;
+    const bool stores_depth =
+        !may_leave_depth || draw_goes_on || draw_loads_it || pass_goes_on || pass_depth_read;
     if (!stores_depth) {
         pass_target.loads &= ~4u;
     }
@@ -846,9 +1038,15 @@ void RenderManager::EndPass() {
         pass_held = false;
     }
     if (pass_depth) {
-        NoteDepthPassEnded(pass_depth, pass_depth_index, pass.render_area, stores_depth);
+        // (A pass that loaded depth nobody had stored leaves that, for all that is known)
+        NoteDepthPassEnded(pass_depth, pass_depth_index, pass.render_area,
+                           stores_depth && !pass_loaded_dropped,
+                           pass_ends_because ? pass_ends_because : "a pass on another target");
         pass_depth = nullptr;
     }
+    pass_loaded_dropped = false;
+    pass_ends_because = nullptr;
+    pass_depth_addr = 0;
     pass_goes_on = false;
     pass_suspendable = false;
     pass_reads.clear();

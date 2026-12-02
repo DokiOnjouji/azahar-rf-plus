@@ -111,12 +111,34 @@ public:
     /// that end the pass that is open (a texture to bring up, a copy to make), a draw into the
     /// same target is what follows, and the pass that takes it loads what this one leaves.
     /// Over when the draw has begun or given up (SetClearDeferral(false)).
-    void NoteDrawGetsReady(bool into_same_target) noexcept {
+    /// depth_addr: the guest address of the depth buffer the draw's target has, 0 for none;
+    /// overwrites_depth: the draw replaces all of it where it goes. What the draw needs first
+    /// also ends a pass that was put aside (SuspendedPass), and that one may be for another
+    /// colour target with the same depth buffer, or the very pass the draw comes back to: the
+    /// passes ended like that which had this depth buffer store their depth, see EndRendering.
+    void NoteDrawGetsReady(bool into_same_target, PAddr depth_addr = 0,
+                           bool overwrites_depth = false) noexcept {
         draw_goes_on = into_same_target;
+        coming_depth_addr = depth_addr;
+        coming_overwrites_depth = overwrites_depth;
     }
     /// What a depth and stencil image holds is read otherwise than by a render pass that
     /// loads it as it begins: a copy, a blit, a conversion, a read back, new images made from it
-    void NoteDepthRead(vk::Image image);
+    /// (within: the part of the image that is read, in its pixels, where the reader knows)
+    void NoteDepthRead(vk::Image image, const vk::Rect2D* within = nullptr,
+                       const char* by = nullptr);
+    /// Whether a pass that has ended left depth unstored in that part of the image (all of it
+    /// if none is given) that nothing has overwritten since: it is not there to be copied
+    bool DepthLeftUnstored(vk::Image image, const vk::Rect2D* within = nullptr) const;
+    /// The depth of this image is wanted after its passes have ended, as a rule (results of
+    /// command lists are kept of it, depth included): none of it is left unstored any more
+    void AlwaysStoreDepth(vk::Image image);
+    /// Whether the draw BeginRendering is called for next tests against the depth or stencil
+    /// its target holds (and does not just write them, or leave them alone): a pass that
+    /// loads depth has read it only when one of its draws does
+    void NoteDrawTestsDepth(bool tests) noexcept {
+        next_tests_depth = tests;
+    }
     /// The images the draw that BeginRendering is called for next samples, all of them. A draw
     /// that does not say is taken to read anything (see SuspendedPass).
     void NoteDrawReads(std::span<const vk::Image> images);
@@ -205,10 +227,22 @@ private:
     /// keeps that from going wrong where it can be known: the commands of such a pass are
     /// held back (Scheduler::BeginHolding) and its beginning is recorded when it ends, by
     /// which time it is known whether the pass ends only to go on (the draw that ends it goes
-    /// into the same target, or the pass begins anew for a wider area) or something read the
-    /// depth meanwhile; then it stores. What is left is a game that comes back to read depth
-    /// after other passes, where it did not the frames before: it gets depth of an earlier
-    /// frame once, the miss is noted, and nothing is left out again for a few seconds.
+    /// into the same target, the pass begins anew for a wider area, the pass that follows at
+    /// once loads the same depth image, or what ends it is something a draw needed before it
+    /// could begin, a texture brought up, and that draw's target has the same depth buffer)
+    /// or something read the depth meanwhile (a list's result that is kept says so before
+    /// its copies end the pass); then it stores. And where
+    /// the game turns to another target, such a pass is not ended but put aside
+    /// (SuspendedPass), which leaves the question open until it goes on, a pass begins on what
+    /// it draws to, or something else is recorded. A pass that ends because a draw into another
+    /// target samples what it drew stores as well: the game is still at work on the picture.
+    /// What is left is a game that comes back to read depth after something else was recorded
+    /// (a copy, a transfer, the end of a list), where it did not the frames before: it gets
+    /// depth of an earlier frame once, the miss is noted with what ended the pass, nothing of
+    /// that image is left out again for about a minute, and after a second miss never. Read
+    /// means read: by a copy, a blit or a read back that covers it, or by a draw that tests
+    /// against it in a pass that loaded it (a pass that loads depth and only writes it, or
+    /// has it attached and leaves it alone, has read nothing).
     struct DepthPass {
         vk::Rect2D area{};
         /// How many of them in a row left depth that nobody read
@@ -221,26 +255,46 @@ private:
         s8 pass{-1};
         /// It was not stored
         bool dropped{};
+        /// What ended the pass, for the log of a miss
+        const char* ended_by{};
     };
     struct DepthUse {
         std::array<DepthPass, 4> passes{};
         u32 num_passes{};
-        boost::container::static_vector<DepthLeft, 4> left;
+        boost::container::static_vector<DepthLeft, 8> left;
         /// No store is left out before this many passes were begun in all (after a miss)
         u64 trusted_from{};
+        /// How often depth of this image that was left unstored was read: after the second time
+        /// none is left out any more
+        u8 misses{};
     };
-    static constexpr u8 DEPTH_UNREAD_TO_TRUST = 8;
-    static constexpr u64 DEPTH_PASSES_AFTER_MISS = 12000;
+    /// (About a second of a game's frames: what a scene does for less than that says little)
+    static constexpr u8 DEPTH_UNREAD_TO_TRUST = 60;
+    /// (About a minute of a game that draws a thousand passes a second)
+    static constexpr u64 DEPTH_PASSES_AFTER_MISS = 60000;
     std::unordered_map<u64, DepthUse> depth_uses;
     u64 passes_begun{};
     /// A pass begins with this depth image over this area, loading it or not: what earlier
     /// passes left there is read or gone. Returns which of the image's passes this one is, or
     /// -1 if it is not followed.
     s32 NoteDepthPassBegins(vk::Image depth, const vk::Rect2D& area, bool loads);
-    void NoteDepthPassEnded(vk::Image depth, s32 index, const vk::Rect2D& area, bool stored);
+    void NoteDepthPassEnded(vk::Image depth, s32 index, const vk::Rect2D& area, bool stored,
+                            const char* ended_by);
     /// by: who reads it, for the log (a pass that loads it, something that is not a pass, or
     /// nobody yet: what a pass left can be followed no further and is taken for read)
     void ReadDepthLeft(DepthUse& use, const DepthLeft& left, const char* by);
+    /// The image is cleared within `area` otherwise than by a pass that begins with the clear:
+    /// what passes left there is gone unread
+    void NoteDepthCleared(vk::Image image, const vk::Rect2D& area);
+    /// A draw of the pass that is open tests against depth or stencil within `where`: what the
+    /// pass loaded there that had been left unstored is read now (a miss)
+    void DepthTested(const vk::Rect2D& where);
+    /// The pass about to begin, and the one that is open, loaded depth that had been left
+    /// unstored and no draw has tested against it yet
+    bool next_loads_dropped{};
+    bool pass_loaded_dropped{};
+    /// See NoteDrawTestsDepth
+    bool next_tests_depth{};
     /// Of the pass that is open: its depth image and which of its passes it is (if followed),
     /// whether its commands are held back, the render pass it begins with if its depth is not
     /// stored, and whether something read its depth while it was open
@@ -256,6 +310,15 @@ private:
     /// See NoteDrawGetsReady, and the same for a pass that is begun anew for a wider area
     bool draw_goes_on{};
     bool pass_goes_on{};
+    /// See NoteDrawGetsReady: the depth buffer of the draw that is getting ready, the one the
+    /// draws of the pass that is open had, and whether what ends a pass right now is something
+    /// that draw needed first (EndRendering)
+    PAddr coming_depth_addr{};
+    bool coming_overwrites_depth{};
+    PAddr pass_depth_addr{};
+    bool ends_for_coming_draw{};
+    /// What ends the pass that is open, where whoever ends it says (for the log of a miss)
+    const char* pass_ends_because{};
 
     /// A pass the game leaves for other targets and comes back to. Games draw a picture, turn
     /// to small targets for an effect that is laid over it (a glow worked out in a chain of
@@ -290,8 +353,13 @@ private:
         s32 depth_index{-1};
         vk::RenderPass without_depth_store{};
         bool depth_read{};
+        PAddr depth_addr{};
+        bool loaded_dropped{};
         ImageList reads;
         u64 key{};
+        /// Put aside only because its depth may be left unstored (see DepthUse), not because
+        /// the game comes back to it: it gives way to a pass that has more to gain from being held
+        bool for_depth{};
     };
     SuspendedPass suspended;
     /// The target of the pass that is open, by its surfaces (ComesBack), and of the one about

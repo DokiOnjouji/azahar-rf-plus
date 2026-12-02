@@ -8,6 +8,7 @@
 #include <atomic>
 #include <functional>
 #include <optional>
+#include <utility>
 #include "common/common_types.h"
 #include "common/math_util.h"
 
@@ -31,6 +32,18 @@ enum class LoadCallbackStage {
 };
 using DiskResourceLoadCallback =
     std::function<void(LoadCallbackStage, std::size_t, std::size_t, const std::string&)>;
+
+/// Where the texels lie that a draw can take from each of its texture units: a box in texels of
+/// the unit's texture as the game sized it, x along its width and y along its rows. Known only
+/// for a draw whose texture coordinates all lie within the texture. See
+/// RasterizerInterface::NoteDrawTexelBounds.
+struct DrawTexelBounds {
+    std::array<bool, 3> known{};
+    std::array<float, 3> x0{};
+    std::array<float, 3> y0{};
+    std::array<float, 3> x1{};
+    std::array<float, 3> y1{};
+};
 
 class RasterizerInterface {
 public:
@@ -107,6 +120,19 @@ public:
     /// the target to sample. None if any unit takes that buffer otherwise. Said again, with
     /// none, after the draw.
     virtual void NoteDrawReadsOwnPixel([[maybe_unused]] u32 units) {}
+
+    /// The guest memory, from the first address up to the second, of a render target that the
+    /// renderer does not have in one piece: parts of it are still to be fetched from elsewhere,
+    /// which a draw that samples the target makes it do. Both zero if there is none. A draw
+    /// that samples such memory is worth telling about with NoteDrawTexelBounds.
+    virtual std::pair<PAddr, PAddr> MemoryWithPartsLeftBehind() const {
+        return {0, 0};
+    }
+
+    /// Where the texels lie that the draw that comes next can take from its texture units, so
+    /// that a renderer fetches only what the draw can reach of such a target. Said again, with
+    /// none, after the draw.
+    virtual void NoteDrawTexelBounds([[maybe_unused]] const DrawTexelBounds* bounds) {}
 
     /// Whether the two below do anything: a command list sent again unchanged then need not
     /// be drawn again (Pica::PicaCore::ProcessCmdList)

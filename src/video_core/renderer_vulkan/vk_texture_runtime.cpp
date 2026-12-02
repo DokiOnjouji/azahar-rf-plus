@@ -575,15 +575,43 @@ bool TextureRuntime::HadStencilUse(PAddr addr, u32 width, u32 height) const {
     return std::ranges::find(stencil_uses, StorageUse{addr, width, height}) != stencil_uses.end();
 }
 
-void TextureRuntime::NoteRead(const Surface& surface) {
-    if (surface.type == VideoCore::SurfaceType::DepthStencil) {
-        renderpass_cache.NoteDepthRead(surface.RawImage());
+void TextureRuntime::NoteCostlySwaps(PAddr addr, u32 width, u32 height) {
+    static constexpr std::size_t MAX_COSTLY_SWAP_USES = 64;
+    const StorageUse use{addr, width, height};
+    if (std::ranges::find(costly_swap_uses, use) != costly_swap_uses.end()) {
+        return;
     }
+    if (costly_swap_uses.size() == MAX_COSTLY_SWAP_USES) {
+        costly_swap_uses.erase(costly_swap_uses.begin());
+    }
+    costly_swap_uses.push_back(use);
+}
+
+bool TextureRuntime::HadCostlySwaps(PAddr addr, u32 width, u32 height) const {
+    return std::ranges::find(costly_swap_uses, StorageUse{addr, width, height}) !=
+           costly_swap_uses.end();
+}
+
+void TextureRuntime::NoteRead(const Surface& surface, const Common::Rectangle<u32>* within,
+                              const char* by) {
+    if (surface.type != VideoCore::SurfaceType::DepthStencil) {
+        return;
+    }
+    if (!within) {
+        renderpass_cache.NoteDepthRead(surface.RawImage(), nullptr, by);
+        return;
+    }
+    const vk::Rect2D area = {
+        .offset{.x = static_cast<s32>(std::min(within->left, within->right)),
+                .y = static_cast<s32>(std::min(within->bottom, within->top))},
+        .extent{.width = within->GetWidth(), .height = within->GetHeight()},
+    };
+    renderpass_cache.NoteDepthRead(surface.RawImage(), &area, by);
 }
 
 bool TextureRuntime::Reinterpret(Surface& source, Surface& dest,
                                  const VideoCore::TextureCopy& copy) {
-    NoteRead(source);
+    NoteRead(source, nullptr, "a conversion to another format");
     const PixelFormat src_format = source.pixel_format;
     const PixelFormat dst_format = dest.pixel_format;
     ASSERT_MSG(src_format != dst_format, "Reinterpretation with the same format is invalid");
@@ -835,7 +863,15 @@ void RecordCopies(Scheduler& scheduler, const RecordParams& params,
 
 bool TextureRuntime::CopyTextures(Surface& source, Surface& dest,
                                   std::span<const VideoCore::TextureCopy> copies) {
-    NoteRead(source);
+    if (source.type == VideoCore::SurfaceType::DepthStencil) {
+        // (Each copy says what it reads: depth that was left unstored elsewhere is not read)
+        for (const VideoCore::TextureCopy& copy : copies) {
+            const Common::Rectangle<u32> read{
+                copy.src_offset.x, copy.src_offset.y + copy.extent.height,
+                copy.src_offset.x + copy.extent.width, copy.src_offset.y};
+            NoteRead(source, copy.src_level == 0 ? &read : nullptr, "a copy");
+        }
+    }
     // Images of ETC1 blocks have their rows from the top (SurfaceBase::keeps_etc_blocks)
     boost::container::small_vector<VideoCore::TextureCopy, 8> etc_copies;
     if (source.keeps_etc_blocks || dest.keeps_etc_blocks) [[unlikely]] {
@@ -1351,7 +1387,7 @@ void TextureRuntime::RecordPendingCopy(const PendingCopy& pending) {
 
 void TextureRuntime::CopyWhenUsed(Surface& source, Surface& dest,
                                   const VideoCore::TextureCopy& copy) {
-    NoteRead(source);
+    NoteRead(source, nullptr, "a copy that waits to be used");
     const bool waits =
         &source != &dest && !source.keeps_etc_blocks && !dest.keeps_etc_blocks &&
         source.sample_count == 1 && dest.sample_count == 1 && copy.src_level == 0 &&
@@ -1509,6 +1545,7 @@ void TextureRuntime::NoteSurfaceRemoved(Surface& surface) {
         LetGoOf(part.from);
     }
     surface.lazy_parts.clear();
+    NoteNoPartsLeftBehind(surface.addr);
 }
 
 bool TextureRuntime::MayTakeOverNow(const Surface& surface) const {
@@ -1558,7 +1595,7 @@ bool TextureRuntime::StillNeeded(Surface& surface) {
 
 bool TextureRuntime::BlitTextures(Surface& source, Surface& dest,
                                   const VideoCore::TextureBlit& blit) {
-    NoteRead(source);
+    NoteRead(source, blit.src_level == 0 ? &blit.src_rect : nullptr, "a blit");
     if (source.keeps_etc_blocks || dest.keeps_etc_blocks) [[unlikely]] {
         const u32 width = blit.src_rect.GetWidth();
         const u32 height = blit.src_rect.GetHeight();
@@ -2145,7 +2182,7 @@ void Surface::UploadCustom(const VideoCore::Material* material, u32 level) {
 
 void Surface::Download(const VideoCore::BufferTextureCopy& download,
                        const VideoCore::StagingData& staging, bool wait) {
-    runtime.NoteRead(*this);
+    runtime.NoteRead(*this, nullptr, "a download to the game's memory");
     SCOPE_EXIT({
         if (wait) {
             scheduler.Finish();
@@ -2233,7 +2270,7 @@ void Surface::Download(const VideoCore::BufferTextureCopy& download,
 }
 
 void Surface::ScaleUp(Common::ResolutionScale new_scale, u8 new_sample_count) {
-    runtime.NoteRead(*this);
+    runtime.NoteRead(*this, nullptr, "a change of its scale");
     if (keeps_etc_blocks) [[unlikely]] {
         // Only a texture at the console's size keeps its blocks, and nothing larger is made of
         // the same guest pixels while it does (a texture filter enlarges them all)
@@ -2530,6 +2567,15 @@ void Surface::CutLazyParts(u32 x0, u32 y0, u32 x1, u32 y1) {
         }
         i++;
     }
+    PartsLeftChanged();
+}
+
+void Surface::PartsLeftChanged() {
+    if (lazy_parts.empty()) {
+        runtime.NoteNoPartsLeftBehind(addr);
+    } else {
+        runtime.NotePartsLeftBehind(addr, end);
+    }
 }
 
 void Surface::TakeLazyParts(const Common::Rectangle<u32>* within) {
@@ -2551,6 +2597,7 @@ void Surface::TakeLazyParts(const Common::Rectangle<u32>* within) {
     if (taken.empty()) {
         return;
     }
+    PartsLeftChanged();
     runtime.renderpass_cache.EndRendering();
     for (LazyPart& part : taken) {
         const RecordParams params = {
@@ -2701,6 +2748,7 @@ bool Surface::HandOver(const Common::Rectangle<u32>& rect) {
         lazy_parts.push_back(LazyPart{piece.x0, piece.y0, piece.x1, piece.y1, other});
         other->users++;
     }
+    PartsLeftChanged();
     // (The second image, see SwapForOverwrite, is as far from this one as can be told)
     copy_differs_all = true;
     CITRA_FRAME_DUMP("  vk the surface @{:08X} leaves its image to {} blits that wait and goes on "
@@ -2741,7 +2789,7 @@ void Surface::RetireForNewImages(Type type) {
 }
 
 void Surface::RemakeImages() {
-    runtime.NoteRead(*this);
+    runtime.NoteRead(*this, nullptr, "new images made of it");
     // (The images it left are of the old kind too)
     DropHeldImages();
     // The second image holds nothing that lasts: it is made again when it is needed
@@ -2945,6 +2993,16 @@ vk::ImageView Surface::SwapForOverwrite(const Common::Rectangle<u32>& rect) noex
             moved += u64{regions[i].extent.width} * regions[i].extent.height;
         }
         Common::Hitches::NotePixelsMoved(Common::Hitches::PixelMove::SecondImage, moved);
+        // (See SwapsCost. The first time, when the second image is made, says nothing.)
+        if (copy_layout == vk::ImageLayout::eGeneral) {
+            const bool costly = moved * 16 >= u64{width} * height;
+            swap_history = static_cast<u8>((swap_history << 1) | (costly ? 1 : 0));
+            if (std::popcount(swap_history) >= 3) {
+                // (This surface is given up and made anew as the game goes from scene to scene:
+                // the next one of these guest pixels need not find out again)
+                runtime.NoteCostlySwaps(addr, this->width, this->height);
+            }
+        }
     }
     // From here on the two differ within the rectangle at the most: the draw fills it in the
     // one, the other keeps what was there
@@ -3164,14 +3222,16 @@ vk::ImageView Surface::CopyImageView() noexcept {
     return copy_handle.image_views[ViewType::Sample];
 }
 
-vk::ImageView Surface::ImageView(ViewType view_type, Type type) noexcept {
+vk::ImageView Surface::ImageView(ViewType view_type, Type type,
+                                 const Common::Rectangle<u32>* sampled_within) noexcept {
     if (serial.value != 0 && runtime.HasPendingBlits()) [[unlikely]] {
         runtime.CarryOutBlitsInto(serial.value);
     }
     if (!lazy_parts.empty() && view_type != ViewType::Mip0) [[unlikely]] {
-        // What is sampled may be any of the surface. (Not for the view it is drawn to through:
-        // a draw says where it writes, NoteWritten.)
-        TakeLazyParts();
+        // What is sampled may be any of the surface, unless the draw has said where its texels
+        // lie. (Not for the view it is drawn to through: a draw says where it writes,
+        // NoteWritten.)
+        TakeLazyParts(sampled_within);
     }
     auto& handle = handles[type == Type::Current ? current : type];
     if (auto image_view = handle.image_views[view_type]) {
@@ -3258,7 +3318,7 @@ vk::Framebuffer Surface::Framebuffer(Type type) noexcept {
 }
 
 void Surface::BlitScale(const VideoCore::TextureBlit& blit, bool up_scale) {
-    runtime.NoteRead(*this);
+    runtime.NoteRead(*this, nullptr, "a blit between its scales");
     const bool is_depth_stencil = pixel_format == PixelFormat::D24S8;
     if (is_depth_stencil && !traits.blit_support) {
         LOG_WARNING(Render_Vulkan, "Depth scale unsupported by hardware");

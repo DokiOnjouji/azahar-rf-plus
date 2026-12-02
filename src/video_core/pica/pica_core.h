@@ -29,6 +29,7 @@ class MemorySystem;
 
 namespace VideoCore {
 struct DrawPixelCopy;
+struct DrawTexelBounds;
 struct DrawTextureRows;
 class RasterizerInterface;
 class WorkRules;
@@ -500,6 +501,12 @@ private:
     /// Only looks at draws of two triangles at the most, whose vertices are shaded here to find
     /// out, and only where a unit has that buffer for its texture.
     u32 OwnPixelUnitsOfDraw(bool is_indexed);
+    /// See VideoCore::RasterizerInterface::NoteDrawTexelBounds: where the texels lie that the
+    /// draw about to be carried out can take from its units. Only looks at draws of two
+    /// triangles at the most, whose vertices are shaded here to find out, and only where a unit
+    /// has memory for its texture that the renderer says it holds in parts
+    /// (MemoryWithPartsLeftBehind). False if it is known for no unit.
+    bool TexelBoundsOfDraw(bool is_indexed, VideoCore::DrawTexelBounds& bounds);
     /// See VideoCore::DrawFacts::OutputHash
     bool SmallDrawOutputHash(bool is_indexed, u64& hash);
 
