@@ -571,6 +571,11 @@ enum Experiment5 : std::uint32_t {
     /// asks the driver for a block on the thread that makes the image that no longer fits, not
     /// from blocks asked for ahead (Vulkan::ImageMemory). Read when a game starts.
     LegacyImageMemory = 67108864,
+    /// A display transfer that halves a picture takes one pixel of those it merges, as before,
+    /// and the next mipmap level of a texture made by one has all the detail its host pixels
+    /// can hold (VideoCore::RasterizerCache::AccelerateDisplayTransfer). Looked at with every
+    /// transfer.
+    LegacyTransferSampling = 134217728,
 };
 
 /// A hold-up of the emulation asked for through `debug.azahar.stall`, as

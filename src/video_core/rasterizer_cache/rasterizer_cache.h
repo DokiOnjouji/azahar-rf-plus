@@ -460,11 +460,32 @@ bool RasterizerCache<T>::AccelerateDisplayTransfer(const Pica::DisplayTransferCo
         return false;
     }
 
+    // A transfer that halves a picture averages the pixels it merges, two or four of them. (The
+    // host's blit took one of them: a game that draws at twice the size to smooth its edges
+    // had them back, and what a game shrinks to blur came out grainy.)
+    const bool averages =
+        config.scaling != config.NoScale &&
+        (Common::TraceMarkers::Experiments5() & Common::TraceMarkers::LegacyTransferSampling) == 0;
+    // One that halves a picture both ways into the memory right behind it makes the next level
+    // of a texture's mipmaps, which is how a game gets small pictures of the scene it has drawn
+    // to blur it with (Fire Emblem: Awakening for its depth of field: three levels below a
+    // copy of the top screen, then sampled a few texels apart). What reads such a level counts
+    // on a picture of that many pixels. At a resolution scale the level has that many times
+    // the pixels each way, and halved from the level above it has that much more detail too:
+    // the few samples of the game's blur then stand apart, as copies of the scene's outlines
+    // beside them (at 6x, pale doubles of the characters some twenty pixels off). So the level
+    // is given the picture the console would have there, in however many pixels hold it.
+    const bool next_level = averages && config.scaling == config.ScaleXY &&
+                            dst_params.addr == src_params.end &&
+                            src_params.pixel_format == dst_params.pixel_format;
     const TextureBlit texture_blit = {
         .src_level = src_surface.LevelOf(src_params.addr),
         .dst_level = dst_surface.LevelOf(dst_params.addr),
         .src_rect = src_rect,
         .dst_rect = dst_rect,
+        .averages = averages,
+        .detail_width = next_level ? dst_params.width : 0,
+        .detail_height = next_level ? dst_params.height : 0,
     };
     runtime.BlitTextures(src_surface, dst_surface, texture_blit);
 

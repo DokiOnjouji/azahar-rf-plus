@@ -233,6 +233,10 @@ public:
     /// Blits a rectangle of src_tex to another rectange of dst_rect
     bool BlitTextures(Surface& surface, Surface& dest, const VideoCore::TextureBlit& blit);
 
+    /// A blit that halves, with the pixels it merges averaged and, where the blit says so, the
+    /// result brought down to the detail it names before it is written (TextureBlit::averages)
+    void BlitAveraged(Surface& source, Surface& dest, const VideoCore::TextureBlit& blit);
+
     /// Generates mipmaps for all the available levels of the texture
     void GenerateMipmaps(Surface& surface);
 
@@ -358,6 +362,10 @@ private:
     const FormatTraits* etc_block_traits{};
     /// Replaced images and the tick they were last used in, see Retire
     std::vector<std::pair<Handle, u64>> retired;
+    /// For BlitAveraged: an image with all its levels that a picture is halved down in, level
+    /// by level, and the small images a picture gets its final size in, by that size (a few)
+    Handle average_pyramid{instance};
+    std::vector<std::pair<u64, Handle>> average_details;
     /// Guest surfaces that needed storage usage, oldest first, see NoteStorageUse
     struct StorageUse {
         PAddr addr;

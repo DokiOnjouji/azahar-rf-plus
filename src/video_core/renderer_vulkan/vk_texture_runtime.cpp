@@ -1600,6 +1600,128 @@ bool TextureRuntime::StillNeeded(Surface& surface) {
     return false;
 }
 
+void TextureRuntime::BlitAveraged(Surface& source, Surface& dest,
+                                  const VideoCore::TextureBlit& blit) {
+    renderpass_cache.EndRendering();
+    using Rect = Common::Rectangle<u32>;
+    constexpr vk::AccessFlags OWN_ACCESS =
+        vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite;
+    const vk::PipelineStageFlags surface_stages = source.PipelineStageFlags() |
+                                                  dest.PipelineStageFlags() |
+                                                  vk::PipelineStageFlagBits::eTransfer;
+    // One blit with the pixels it merges averaged. Halving exactly, a linear blit samples
+    // between two pixels each way: their average.
+    const auto step = [&](vk::Image from, vk::AccessFlags from_access, u32 from_level,
+                          const Rect& from_rect, vk::Image to, vk::AccessFlags to_access,
+                          u32 to_level, const Rect& to_rect) {
+        const RecordParams params = {
+            .aspect = vk::ImageAspectFlagBits::eColor,
+            .filter = vk::Filter::eLinear,
+            .pipeline_flags = surface_stages,
+            .src_access = from_access,
+            .dst_access = to_access,
+            .src_image = from,
+            .dst_image = to,
+        };
+        const VideoCore::TextureBlit part = {
+            .src_level = from_level,
+            .dst_level = to_level,
+            .src_layer = 0,
+            .dst_layer = 0,
+            .src_rect = from_rect,
+            .dst_rect = to_rect,
+        };
+        Common::Hitches::NotePixelsMoved(Common::Hitches::PixelMove::Blit, PixelsOf(part));
+        RecordBlit(scheduler, params, part);
+    };
+
+    // What the transfer makes of its source: half of it each way, in the source's own pixels
+    u32 width = std::max(blit.src_rect.GetWidth() / 2, 1u);
+    u32 height = std::max(blit.src_rect.GetHeight() / 2, 1u);
+    const u32 detail_width = blit.detail_width != 0 ? blit.detail_width : width;
+    const u32 detail_height = blit.detail_height != 0 ? blit.detail_height : height;
+    if (width <= detail_width && height <= detail_height) {
+        // That is no more than the detail asked for (the console's own scale, or no detail
+        // named): the one halving is all there is to do
+        step(source.Image(), source.AccessFlags(), blit.src_level, blit.src_rect, dest.Image(),
+             dest.AccessFlags(), blit.dst_level, blit.dst_rect);
+        return;
+    }
+
+    // Halved again and again in an image of its own, each time by exactly two, as long as
+    // that leaves at least the detail asked for
+    if (!average_pyramid || average_pyramid.width < width || average_pyramid.height < height) {
+        const u32 new_width = std::max(width, average_pyramid.width);
+        const u32 new_height = std::max(height, average_pyramid.height);
+        if (average_pyramid) {
+            Retire(std::move(average_pyramid));
+        }
+        average_pyramid.Create(new_width, new_height,
+                               static_cast<u32>(std::bit_width(std::max(new_width, new_height))),
+                               VideoCore::TextureType::Texture2D, vk::Format::eR8G8B8A8Unorm,
+                               vk::SampleCountFlagBits::e1,
+                               vk::ImageUsageFlagBits::eTransferSrc |
+                                   vk::ImageUsageFlagBits::eTransferDst |
+                                   vk::ImageUsageFlagBits::eSampled,
+                               {}, vk::ImageAspectFlagBits::eColor, false, "Average pyramid");
+        scheduler.Record([image = average_pyramid.image](vk::CommandBuffer cmdbuf) {
+            const std::array images{image};
+            InitImages(cmdbuf, vk::ImageAspectFlagBits::eColor, images, images);
+        });
+    }
+    const vk::Image pyramid = average_pyramid.image;
+    u32 level = 0;
+    step(source.Image(), source.AccessFlags(), blit.src_level, blit.src_rect, pyramid, OWN_ACCESS,
+         0, Rect{0, height, width, 0});
+    u32 halvings = 1;
+    while (width / 2 >= detail_width && height / 2 >= detail_height &&
+           level + 1 < average_pyramid.levels) {
+        step(pyramid, OWN_ACCESS, level, Rect{0, height, width, 0}, pyramid, OWN_ACCESS, level + 1,
+             Rect{0, height / 2, width / 2, 0});
+        width /= 2;
+        height /= 2;
+        level++;
+        halvings++;
+    }
+
+    // What is left over the detail asked for (a scale that is no power of two) goes in a
+    // last step, into an image of exactly that size: enlarging from part of a larger image
+    // would take in what lies beside the part at its edges
+    vk::Image from = pyramid;
+    u32 from_level = level;
+    if (width != detail_width || height != detail_height) {
+        const u64 key = (u64{detail_width} << 32) | detail_height;
+        auto it = std::ranges::find(average_details, key, &std::pair<u64, Handle>::first);
+        if (it == average_details.end()) {
+            if (average_details.size() == 8) {
+                Retire(std::move(average_details.front().second));
+                average_details.erase(average_details.begin());
+            }
+            it = average_details.emplace(average_details.end(), key, Handle{instance});
+            it->second.Create(detail_width, detail_height, 1, VideoCore::TextureType::Texture2D,
+                              vk::Format::eR8G8B8A8Unorm, vk::SampleCountFlagBits::e1,
+                              vk::ImageUsageFlagBits::eTransferSrc |
+                                  vk::ImageUsageFlagBits::eTransferDst |
+                                  vk::ImageUsageFlagBits::eSampled,
+                              {}, vk::ImageAspectFlagBits::eColor, false, "Average detail");
+            scheduler.Record([image = it->second.image](vk::CommandBuffer cmdbuf) {
+                const std::array images{image};
+                InitImages(cmdbuf, vk::ImageAspectFlagBits::eColor, images, images);
+            });
+        }
+        step(pyramid, OWN_ACCESS, level, Rect{0, height, width, 0}, it->second.image, OWN_ACCESS, 0,
+             Rect{0, detail_height, detail_width, 0});
+        from = it->second.image;
+        from_level = 0;
+        width = detail_width;
+        height = detail_height;
+    }
+    CITRA_FRAME_DUMP("  vk transfer averaged: halved {} times to {}x{}, then into {}x{}", halvings,
+                     width, height, blit.dst_rect.GetWidth(), blit.dst_rect.GetHeight());
+    step(from, OWN_ACCESS, from_level, Rect{0, height, width, 0}, dest.Image(), dest.AccessFlags(),
+         blit.dst_level, blit.dst_rect);
+}
+
 bool TextureRuntime::BlitTextures(Surface& source, Surface& dest,
                                   const VideoCore::TextureBlit& blit) {
     NoteRead(source, blit.src_level == 0 ? &blit.src_rect : nullptr, "a blit");
@@ -1655,6 +1777,21 @@ bool TextureRuntime::BlitTextures(Surface& source, Surface& dest,
         DropBlitInto(dest.SerialIfAny());
     }
     dest.NoteAllWritten();
+
+    // A transfer that halves: with its pixels averaged, and at once (what waits to be read
+    // where it is shown is read pixel by pixel)
+    if (blit.averages && !is_depth_stencil && source.sample_count == 1 && dest.sample_count == 1 &&
+        source.Aspect() == vk::ImageAspectFlagBits::eColor &&
+        dest.Aspect() == vk::ImageAspectFlagBits::eColor && source.traits.blit_support &&
+        dest.traits.blit_support &&
+        (blit.detail_width != 0 || blit.src_rect.GetWidth() != blit.dst_rect.GetWidth() ||
+         blit.src_rect.GetHeight() != blit.dst_rect.GetHeight())) {
+        if (HasPendingBlits()) {
+            CarryOutBlitsInto(source.SerialIfAny());
+        }
+        BlitAveraged(source, dest, blit);
+        return true;
+    }
 
     const bool plain =
         !is_depth_stencil && &source != &dest && source.sample_count == 1 &&

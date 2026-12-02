@@ -52,6 +52,14 @@ struct TextureBlit {
     u32 dst_layer;
     Common::Rectangle<u32> src_rect;
     Common::Rectangle<u32> dst_rect;
+    /// The blit halves a picture the way the console's display transfer does: the pixels that
+    /// fall into one are averaged, not one of them taken
+    bool averages{};
+    /// And what it makes is to hold no more detail than a picture of this many pixels, however
+    /// many pixels its rectangle has (zero: as many as that has). See
+    /// RasterizerCache::AccelerateDisplayTransfer.
+    u32 detail_width{};
+    u32 detail_height{};
 };
 
 /// A conversion between two surfaces that hold the same guest bytes with different layouts
