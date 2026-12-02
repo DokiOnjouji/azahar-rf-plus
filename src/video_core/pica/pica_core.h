@@ -511,6 +511,12 @@ private:
     bool SmallDrawOutputHash(bool is_indexed, u64& hash);
 
 #ifdef CITRA_ENABLE_TRACE_MARKERS
+    /// With the property debug.azahar.left_out set: a log line for the draw the rasterizer has
+    /// just left out because its pipeline is still being built (RasterizerInterface::
+    /// TakeLeftOutDraw): what it would have covered of its viewport, shaded here to find out,
+    /// and what its fragment shader has to do. What is missing from the picture while shaders
+    /// are built in the background, and what a stand-in for them would have to draw.
+    void LogLeftOutDraw(bool is_indexed);
     /// Frame dumps: where the vertices of a draw of two triangles at the most end up in the
     /// target, and which texture coordinates they have
     void DumpSmallDraw(bool is_indexed);

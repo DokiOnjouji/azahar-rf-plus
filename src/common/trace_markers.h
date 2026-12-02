@@ -549,6 +549,17 @@ enum Experiment5 : std::uint32_t {
     /// the image the transfer reads (Vulkan::Surface::HandOver,
     /// Vulkan::TextureRuntime::ShownThroughBlit)
     LegacyDisplayCopies = 1048576,
+    /// Vulkan, checking aid: every draw the stand-in fragment shader knows is drawn with it,
+    /// whether its own pipeline is there or not (Vulkan::StandIn): to compare the pictures of
+    /// the two and to see what the stand-in costs
+    StandInForAll = 2097152,
+    /// Vulkan: a draw whose pipeline is not built yet is drawn with the stand-in fragment
+    /// shader, as with the setting for it on (Vulkan::StandIn). Read when a game starts.
+    StandInShaders = 4194304,
+    /// Vulkan, measuring aid: draws with the stand-in fragment shader are shaded pixel by
+    /// pixel also where the GPU can shade them more coarsely (SetStandInShadingRate). Read
+    /// when a game starts.
+    StandInAtFullRate = 8388608,
 };
 
 /// A hold-up of the emulation asked for through `debug.azahar.stall`, as

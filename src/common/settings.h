@@ -580,6 +580,9 @@ struct Values {
     SwitchableSetting<bool> spirv_shader_gen{true, Keys::spirv_shader_gen};
     SwitchableSetting<bool> disable_spirv_optimizer{true, Keys::disable_spirv_optimizer};
     SwitchableSetting<bool> async_shader_compilation{true, Keys::async_shader_compilation};
+    /// Vulkan: a draw whose shaders are still being compiled in the background is drawn with
+    /// a stand-in for them, not left out until they are there (Vulkan::StandIn)
+    SwitchableSetting<bool> stand_in_shaders{false, Keys::stand_in_shaders};
     SwitchableSetting<bool> async_presentation{true, Keys::async_presentation};
     SwitchableSetting<bool> use_hw_shader{true, Keys::use_hw_shader};
     SwitchableSetting<bool> use_disk_shader_cache{true, Keys::use_disk_shader_cache};

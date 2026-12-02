@@ -429,7 +429,8 @@ bool Instance::CreateDevice() {
         vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT,
         vk::PhysicalDevicePipelineCreationCacheControlFeaturesEXT,
         vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR,
-        vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT>();
+        vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT,
+        vk::PhysicalDeviceFragmentShadingRateFeaturesKHR>();
     const vk::StructureChain properties_chain =
         physical_device
             .getProperties2<vk::PhysicalDeviceProperties2, vk::PhysicalDeviceDriverProperties,
@@ -561,6 +562,14 @@ bool Instance::CreateDevice() {
             .graphicsPipelineLibraryFastLinking &&
         add_extension(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) &&
         add_extension(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
+    // A pipeline whose fragments shade more than a pixel each: for the stand-in fragment
+    // shader, which is drawn with for a few frames and costs several times what the shader it
+    // stands in for does (Vulkan::StandIn). So far only tried with Turnip.
+    const bool shading_rate_feature =
+        is_turnip && feature_chain.get<vk::PhysicalDeviceFragmentShadingRateFeaturesKHR>()
+                         .pipelineFragmentShadingRate;
+    const bool has_fragment_shading_rate =
+        shading_rate_feature && add_extension(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME);
 #ifdef CITRA_ENABLE_TRACE_MARKERS
     // For the timing log of pipeline builds: what the driver spent on each shader stage
     pipeline_creation_feedback = add_extension(VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME);
@@ -638,6 +647,7 @@ bool Instance::CreateDevice() {
         vk::PhysicalDevicePipelineCreationCacheControlFeaturesEXT{},
         vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR{},
         vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT{},
+        vk::PhysicalDeviceFragmentShadingRateFeaturesKHR{},
     };
 
 #define PROP_GET(structName, prop, property) property = properties_chain.get<structName>().prop;
@@ -728,6 +738,36 @@ bool Instance::CreateDevice() {
                  graphics_pipeline_library)
     } else {
         device_chain.unlink<vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT>();
+    }
+
+    max_shading_rate_log2 = 0;
+    if (has_fragment_shading_rate) {
+        device_chain.get<vk::PhysicalDeviceFragmentShadingRateFeaturesKHR>()
+            .pipelineFragmentShadingRate = true;
+        // The squares of two and of four pixels a side, as far as the GPU has them
+        bool two = false;
+        bool four = false;
+        for (const auto& rate : physical_device.getFragmentShadingRatesKHR()) {
+            if (!(rate.sampleCounts & vk::SampleCountFlagBits::e1)) {
+                continue;
+            }
+            two |= rate.fragmentSize.width == 2 && rate.fragmentSize.height == 2;
+            four |= rate.fragmentSize.width == 4 && rate.fragmentSize.height == 4;
+        }
+        max_shading_rate_log2 = two ? (four ? 2 : 1) : 0;
+    } else {
+        device_chain.unlink<vk::PhysicalDeviceFragmentShadingRateFeaturesKHR>();
+        // The app's own Turnip says the GPU has the feature and does not list the extension:
+        // it is built for the Android version of the oldest devices it runs on, and Mesa leaves
+        // out what that version did not know. It takes the rate a pipeline is made with all the
+        // same (the rate is part of the pipeline's state, read whatever is enabled), and its
+        // rates are those its source gives: four by four for one sample, two by two up to
+        // four. Only with that driver, whose source we know.
+        if (shading_rate_feature && own_driver_version != 0) {
+            max_shading_rate_log2 = 2;
+            LOG_INFO(Render_Vulkan, "The shading rate of a pipeline is used without its extension: "
+                                    "the app's own driver takes it");
+        }
     }
 
 #undef PROP_GET

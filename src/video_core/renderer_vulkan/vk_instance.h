@@ -199,6 +199,12 @@ public:
         return pipeline_creation_feedback;
     }
 
+    /// How large a square of pixels a pipeline can have one fragment shade, as the logarithm of
+    /// its side: 0 a pixel (no VK_KHR_fragment_shading_rate), 1 two by two, 2 four by four
+    u32 MaxShadingRateLog2() const {
+        return max_shading_rate_log2;
+    }
+
     /// Returns true when VK_EXT_pipeline_creation_cache_control is supported
     bool IsPipelineCreationCacheControlSupported() const {
         return pipeline_creation_cache_control;
@@ -399,6 +405,7 @@ protected:
     bool pipeline_creation_cache_control{};
     bool pipeline_creation_feedback{};
     bool graphics_pipeline_library{};
+    u32 max_shading_rate_log2{};
     bool fragment_shader_barycentric{};
     bool shader_stencil_export{};
     bool external_memory_host{};

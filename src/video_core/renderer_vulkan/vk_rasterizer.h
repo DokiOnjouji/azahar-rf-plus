@@ -12,6 +12,7 @@
 #include "video_core/renderer_vulkan/vk_guest_memory.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_render_manager.h"
+#include "video_core/renderer_vulkan/vk_stand_in.h"
 #include "video_core/renderer_vulkan/vk_stream_buffer.h"
 #include "video_core/renderer_vulkan/vk_texture_runtime.h"
 #include "video_core/shader/generator/pica_fs_config.h"
@@ -79,6 +80,13 @@ public:
     std::pair<PAddr, PAddr> MemoryWithPartsLeftBehind() const override {
         return runtime.PartsLeftBehind();
     }
+    bool TakeLeftOutDraw(LeftOutDraw& draw) override {
+        if (left_out_draw.why == 0) {
+            return false;
+        }
+        draw = std::exchange(left_out_draw, LeftOutDraw{});
+        return true;
+    }
     void NoteDrawTexelBounds(const VideoCore::DrawTexelBounds* bounds) override {
         if (bounds) {
             draw_texel_bounds = *bounds;
@@ -124,6 +132,8 @@ private:
     u32 own_pixel{};
     /// See NoteDrawReadsOwnPixel
     u32 draw_own_pixel_units{};
+    /// See TakeLeftOutDraw
+    LeftOutDraw left_out_draw{};
     /// See NoteDrawTexelBounds: of the draw being put together, if it said
     std::optional<VideoCore::DrawTexelBounds> draw_texel_bounds;
     /// The images the draw samples, gathered by SyncTextureUnits for the render manager (which
@@ -297,6 +307,9 @@ private:
     Scheduler& scheduler;
     RenderManager& renderpass_cache;
     DescriptorUpdateQueue& update_queue;
+    /// The fragment shader for draws whose own is not compiled yet, where that is asked for;
+    /// none otherwise. (Before the pipelines made with it, which it has to outlive.)
+    std::unique_ptr<StandIn> stand_in;
     PipelineCache pipeline_cache;
 
 public:
@@ -403,6 +416,58 @@ private:
     u32 uniform_size_aligned_vs;
     u32 uniform_size_aligned_fs;
     bool async_shaders{false};
+
+    /// What Draw found out about the fragment shader of the draw it is at, of which the
+    /// stand-in's configuration is made (FindStandIn)
+    struct StandInDraw {
+        bool depth_from_viewport{};
+        bool host_scissor{};
+        bool color_unused{};
+        u32 rows_from_top{};
+        u32 own_pixel{};
+        u64 flat_tables{};
+    };
+    StandInDraw stand_in_draw{};
+    /// The stand-in's configuration for a fragment shader, by that shader's id: worked out
+    /// once. Not known: the stand-in cannot draw what that shader draws.
+    struct StandInEntry {
+        bool known{};
+        u32 variant{};
+        StandInConfig config{};
+    };
+    std::unordered_map<u64, StandInEntry> stand_in_configs;
+    Pica::Shader::Profile stand_in_profile{};
+    /// As the buffer set of every draw, with the fragment stage's block as long as the
+    /// stand-in reads it (StandInUniformData)
+    vk::DescriptorSet stand_in_buffer_set{};
+    u32 uniform_size_aligned_stand_in{};
+    /// The rates the stand-in's parts were asked for at, a bit for each, in the shader cache
+    /// they were asked for in
+    u32 stand_in_warmed_rates{};
+    /// The shader cache the stand-in's pipeline parts were asked for in
+    const void* stand_in_warmed_for{};
+    /// For the log: draws drawn with the stand-in, draws left out because its pipeline was
+    /// not there either, and draws it does not know, since the last line
+    u32 stand_in_draws{};
+    u32 stand_in_not_ready{};
+    u32 stand_in_not_known{};
+    u64 stand_in_logged_frame{};
+
+    /// The pipeline of the draw being put together with the stand-in in the place of its
+    /// fragment shader, if the stand-in knows the draw and that pipeline is there at once;
+    /// `info` and `bindings` are then what the draw is recorded with. The stand-in stays
+    /// the fragment shader chosen; the caller puts back `own` when the draw is recorded.
+    GraphicsPipeline* FindStandIn(PipelineInfo& info, PipelineCache::Bindings& bindings,
+                                  PipelineCache::ChosenShader& own);
+    /// How coarsely the draw being put together is shaded if the stand-in draws it: by the
+    /// scale and the samples of its target (StandInShaderId)
+    u32 StandInRateOfDraw() const;
+    /// Has the parts of pipelines with the stand-in built at a rate, in the shader cache now in
+    /// use: of the plain variants, and of those for shadow maps too if asked
+    void WarmStandIn(u32 rate, bool shadow_map_variants);
+    /// Before a draw may be drawn with the stand-in: has WarmStandIn done where it is due, for
+    /// the rate the draw would have
+    void RefreshStandIn();
     /// The draw being put together has a vertex shader whose source a worker is still writing
     /// (SetupVertexShader): it has no pipeline to draw with yet
     bool vs_pending{false};

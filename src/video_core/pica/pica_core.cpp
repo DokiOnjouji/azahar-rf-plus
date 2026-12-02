@@ -17,6 +17,7 @@
 #include <nihstro/shader_bytecode.h>
 #include "common/arch.h"
 #include "common/archives.h"
+#include "common/diagnostics.h"
 #include "common/file_util.h"
 #include "common/hash.h"
 #include "common/hitch_tracker.h"
@@ -3354,6 +3355,9 @@ void PicaCore::DrawArrays(bool is_indexed) {
 
     // Attempt to use hardware vertex shaders if possible.
     if (accelerate_draw && rasterizer->AccelerateDrawBatch(is_indexed)) {
+#ifdef CITRA_ENABLE_TRACE_MARKERS
+        LogLeftOutDraw(is_indexed);
+#endif
         rasterizer->NoteDrawOverwrites(false, false);
         if (vertex_colour_told) {
             rasterizer->NoteDrawVertexColour(std::nullopt);
@@ -5188,6 +5192,85 @@ bool PicaCore::ForDrawnTriangles(bool is_indexed, u32 most_vertices, f32& width,
     }
     return true;
 }
+
+#ifdef CITRA_ENABLE_TRACE_MARKERS
+void PicaCore::LogLeftOutDraw(bool is_indexed) {
+    VideoCore::RasterizerInterface::LeftOutDraw left;
+    if (!rasterizer->TakeLeftOutDraw(left)) {
+        return;
+    }
+    static const bool wanted = [] {
+        const auto value = Common::Diagnostics::Property("debug.azahar.left_out");
+        return value && !value->empty() && *value != "0";
+    }();
+    if (!wanted) {
+        return;
+    }
+    // What the draw would have covered: its triangles as far as they face the viewer and lie
+    // within the viewport and the depth range. What other draws hide of them counts: a shader
+    // that discards or writes depth is run for those pixels too.
+    f32 width = 0.f;
+    f32 height = 0.f;
+    f64 area = 0.0;
+    u32 triangles = 0;
+    const bool shaded = ForDrawnTriangles(is_indexed, 0x10000, width, height, [&](Polygon&& shape) {
+        Polygon inside = SideOf(shape, Point{0.f, 0.f}, Point{width, 0.f}, true);
+        inside = SideOf(inside, Point{width, 0.f}, Point{width, height}, true);
+        inside = SideOf(inside, Point{width, height}, Point{0.f, height}, true);
+        inside = SideOf(inside, Point{0.f, height}, Point{0.f, 0.f}, true);
+        if (inside.size() >= 3) {
+            area += AreaOf(inside);
+            triangles++;
+        }
+        return true;
+    });
+    const auto& r = regs.internal;
+    if (!shaded) {
+        width = f24::FromRaw(r.rasterizer.viewport_size_x).ToFloat32() * 2.f;
+        height = f24::FromRaw(r.rasterizer.viewport_size_y).ToFloat32() * 2.f;
+    }
+    using Stage = TexturingRegs::TevStageConfig;
+    u32 stages = 0;
+    for (const auto& stage : r.texturing.GetTevStages()) {
+        const bool passes_on = stage.color_op == Stage::Operation::Replace &&
+                               stage.alpha_op == Stage::Operation::Replace &&
+                               stage.color_source1 == Stage::Source::Previous &&
+                               stage.alpha_source1 == Stage::Source::Previous &&
+                               stage.color_modifier1 == Stage::ColorModifier::SourceColor &&
+                               stage.alpha_modifier1 == Stage::AlphaModifier::SourceAlpha &&
+                               stage.GetColorMultiplier() == 1 && stage.GetAlphaMultiplier() == 1;
+        stages += passes_on ? 0 : 1;
+    }
+    u32 units = 0;
+    const auto textures = r.texturing.GetTextures();
+    for (u32 unit = 0; unit < textures.size(); unit++) {
+        units |= textures[unit].enabled ? 1u << unit : 0;
+    }
+    const auto& merger = r.framebuffer.output_merger;
+    const bool lit = !r.lighting.disable;
+    LOG_INFO(HW_GPU,
+             "Left out: frame {} pipeline {:016X} why {} target {:08X} viewport {:.0f}x{:.0f} "
+             "vertices {} triangles {} area {:.0f} share {:.2f} known {} | lit {} lights {} "
+             "lconfig {} bump {} | stages {} units {} t0type {} proctex {} fog {} atest {} "
+             "blend {} dtest {} dwrite {} shadow {} gs {}",
+             left.frame, left.pipeline, left.why,
+             r.framebuffer.framebuffer.GetColorBufferPhysicalAddress(), width, height,
+             static_cast<u32>(r.pipeline.num_vertices), triangles, area,
+             width * height > 0.f ? area / (static_cast<f64>(width) * height) * 100.0 : 0.0,
+             shaded ? 1 : 0, lit ? 1 : 0,
+             lit ? static_cast<u32>(r.lighting.max_light_index.Value()) + 1 : 0,
+             lit ? static_cast<u32>(r.lighting.config0.config.Value()) : 0,
+             lit ? static_cast<u32>(r.lighting.config0.bump_mode.Value()) : 0, stages, units,
+             static_cast<u32>(textures[0].config.type.Value()),
+             r.texturing.main_config.texture3_enable.Value() != 0 ? 1 : 0,
+             static_cast<u32>(r.texturing.fog_mode.Value()),
+             merger.alpha_test.enable != 0 ? static_cast<u32>(merger.alpha_test.func.Value()) + 1
+                                           : 0,
+             merger.alphablend_enable != 0 ? 1 : 0, merger.depth_test_enable != 0 ? 1 : 0,
+             merger.depth_write_enable != 0 ? 1 : 0, r.framebuffer.IsShadowRendering() ? 1 : 0,
+             r.pipeline.use_gs == PipelineRegs::UseGS::No ? 0 : 1);
+}
+#endif
 
 bool PicaCore::MeshCoversViewport(bool is_indexed, bool* exactly) {
     // As in CoversViewport: every pixel is covered whose middle is, so the triangles may end

@@ -39,6 +39,7 @@ object SettingKeys {
     external fun spirv_shader_gen(): String
     external fun disable_spirv_optimizer(): String
     external fun async_shader_compilation(): String
+    external fun stand_in_shaders(): String
     external fun async_presentation(): String
     external fun use_hw_shader(): String
     external fun use_disk_shader_cache(): String

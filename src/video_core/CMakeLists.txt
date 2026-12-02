@@ -217,6 +217,8 @@ if (ENABLE_VULKAN)
         renderer_vulkan/vk_shader_preset.h
         renderer_vulkan/vk_shader_util.cpp
         renderer_vulkan/vk_shader_util.h
+        renderer_vulkan/vk_stand_in.cpp
+        renderer_vulkan/vk_stand_in.h
         renderer_vulkan/vk_stream_buffer.cpp
         renderer_vulkan/vk_stream_buffer.h
         $<$<NOT:$<BOOL:${ENABLE_LIBRETRO}>>:renderer_vulkan/vk_swapchain.cpp>

@@ -221,6 +221,14 @@ int BuilderId() {
 #endif
 }
 
+namespace {
+std::atomic<VkPipelineCache> stand_in_driver_cache{};
+} // Anonymous namespace
+
+void SetStandInDriverCache(vk::PipelineCache cache) {
+    stand_in_driver_cache.store(static_cast<VkPipelineCache>(cache), std::memory_order_release);
+}
+
 bool Shader::CompileIfUnclaimed() {
     if (compile_claimed.test_and_set()) {
         return false;
@@ -520,10 +528,16 @@ bool GraphicsPipeline::Build(bool fail_on_compile_required, bool for_waiting_dra
         .lineWidth = 1.0f,
     };
 
+    // A pipeline with the stand-in fragment shader shades coarsely where that is set: one
+    // fragment for a square of pixels
+    const u32 rate_log2 = StandInShadingRateOf(info.state.shader_ids[1]);
+
     const vk::PipelineMultisampleStateCreateInfo multisampling = {
         .rasterizationSamples = vk::SampleCountFlagBits(info.state.attachments.sample_count),
-        .sampleShadingEnable =
-            (Common::TraceMarkers::Experiments2() & Common::TraceMarkers::NoSampleShading) == 0,
+        // (Not together with a coarser rate: shading by the sample is the opposite of that, and
+        // the driver turns the coarser rate off for a shader made for it)
+        .sampleShadingEnable = rate_log2 == 0 && (Common::TraceMarkers::Experiments2() &
+                                                  Common::TraceMarkers::NoSampleShading) == 0,
         .minSampleShading = 1.0f,
     };
 
@@ -687,6 +701,14 @@ bool GraphicsPipeline::Build(bool fail_on_compile_required, bool for_waiting_dra
         pipeline_info.flags |= vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequiredEXT;
     }
 
+    // The coarser rate belongs to the vertex part and to the fragment part of a pipeline alike,
+    // and has to be the same in both
+    vk::PipelineFragmentShadingRateStateCreateInfoKHR rate_info = {
+        .fragmentSize = vk::Extent2D{1u << rate_log2, 1u << rate_log2},
+    };
+    rate_info.combinerOps[0] = vk::FragmentShadingRateCombinerOpKHR::eKeep;
+    rate_info.combinerOps[1] = vk::FragmentShadingRateCombinerOpKHR::eKeep;
+
     // What the driver itself says it spent, in all and on each stage
     vk::PipelineCreationFeedbackEXT whole_feedback{};
     std::array<vk::PipelineCreationFeedbackEXT, MAX_SHADER_STAGES> stage_feedbacks{};
@@ -698,6 +720,10 @@ bool GraphicsPipeline::Build(bool fail_on_compile_required, bool for_waiting_dra
     if (instance.IsPipelineCreationFeedbackSupported() && !fail_on_compile_required &&
         (!parts || optimize)) {
         pipeline_info.pNext = &feedback_info;
+    }
+    if (rate_log2 != 0) {
+        rate_info.pNext = pipeline_info.pNext;
+        pipeline_info.pNext = &rate_info;
     }
 
     [[maybe_unused]] const auto create_start = ShaderTiming::Clock::now();
@@ -762,7 +788,14 @@ bool GraphicsPipeline::Build(bool fail_on_compile_required, bool for_waiting_dra
                     .dynamicStateCount = static_cast<u32>(states.size()),
                     .pDynamicStates = states.data(),
                 };
+                // (The two parts with shaders carry the shading rate)
+                const bool with_rate =
+                    rate_log2 != 0 && (subset == Subset::ePreRasterizationShaders ||
+                                       subset == Subset::eFragmentShader);
+                vk::PipelineFragmentShadingRateStateCreateInfoKHR part_rate = rate_info;
+                part_rate.pNext = nullptr;
                 const vk::GraphicsPipelineLibraryCreateInfoEXT library_info = {
+                    .pNext = with_rate ? &part_rate : nullptr,
                     .flags = subset,
                 };
                 part_info.pNext = &library_info;
@@ -772,8 +805,17 @@ bool GraphicsPipeline::Build(bool fail_on_compile_required, bool for_waiting_dra
                     part_info.flags |=
                         vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequiredEXT;
                 }
+                // (The stand-in's fragment stage goes into the cache kept for it)
+                vk::PipelineCache part_cache = pipeline_cache;
+                if (subset == Subset::eFragmentShader &&
+                    IsStandInShader(info.state.shader_ids[1])) {
+                    if (const VkPipelineCache own =
+                            stand_in_driver_cache.load(std::memory_order_acquire)) {
+                        part_cache = vk::PipelineCache{own};
+                    }
+                }
                 auto part_result =
-                    instance.GetDevice().createGraphicsPipelineUnique(pipeline_cache, part_info);
+                    instance.GetDevice().createGraphicsPipelineUnique(part_cache, part_info);
                 if (part_result.result == vk::Result::eErrorPipelineCompileRequiredEXT) {
                     return nullptr;
                 }
@@ -829,8 +871,12 @@ bool GraphicsPipeline::Build(bool fail_on_compile_required, bool for_waiting_dra
                          .pInputAssemblyState = &input_assembly,
                      },
                      layout_states, layout_ms);
+        // (A part with a shading rate is another part than the one without)
+        const u64 rate_key =
+            rate_log2 != 0 ? Common::HashCombine(u64{0x52415445}, u64{rate_log2}) : u64{0};
         libraries[1] = get_part(Common::HashCombine(u64{2}, raster_hash, attachments_hash,
-                                                    module_id(stages[0]), module_id(stages[2])),
+                                                    module_id(stages[0]), module_id(stages[2])) ^
+                                    rate_key,
                                 Subset::ePreRasterizationShaders,
                                 vk::GraphicsPipelineCreateInfo{
                                     .stageCount = vertex_part_stage_count,
@@ -842,7 +888,8 @@ bool GraphicsPipeline::Build(bool fail_on_compile_required, bool for_waiting_dra
                                 },
                                 vertex_states, vertex_ms);
         libraries[2] = get_part(
-            Common::HashCombine(u64{3}, depth_hash, attachments_hash, module_id(stages[1])),
+            Common::HashCombine(u64{3}, depth_hash, attachments_hash, module_id(stages[1])) ^
+                rate_key,
             Subset::eFragmentShader,
             vk::GraphicsPipelineCreateInfo{
                 .stageCount = fragment_part_stage ? 1u : 0u,
@@ -854,10 +901,12 @@ bool GraphicsPipeline::Build(bool fail_on_compile_required, bool for_waiting_dra
             },
             fragment_states, fragment_ms);
         libraries[3] =
+            // (With its own for a coarser rate: the part says how samples are shaded as well)
             get_part(Common::HashCombine(
                          u64{4}, attachments_hash, Common::ComputeStructHash64(info.state.blending),
                          u64{colorblend_attachment.blendEnable},
-                         u64{static_cast<u32>(colorblend_attachment.colorWriteMask)}),
+                         u64{static_cast<u32>(colorblend_attachment.colorWriteMask)}) ^
+                         rate_key,
                      Subset::eFragmentOutputInterface,
                      vk::GraphicsPipelineCreateInfo{
                          .pMultisampleState = &multisampling,
@@ -937,7 +986,9 @@ bool GraphicsPipeline::Build(bool fail_on_compile_required, bool for_waiting_dra
     }
 
     MarkDone();
-    if (from_parts && parts->optimizer &&
+    // (Not one with the stand-in fragment shader: it is drawn with for a few frames, and the
+    // driver would take as long over that shader again for every vertex shader it meets)
+    if (from_parts && parts->optimizer && !IsStandInShader(info.state.shader_ids[1]) &&
         !(Common::TraceMarkers::Experiments2() & Common::TraceMarkers::KeepPipelinesFromParts)) {
         parts->optimizer->QueueWork([this] {
             // The optimizer gives way to everything else at all times (PipelineCache)

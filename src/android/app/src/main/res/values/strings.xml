@@ -288,6 +288,8 @@
     <string name="disable_spirv_optimizer_description">Disables the SPIR-V optimization pass, reducing stuttering considerably while barely affecting performance.</string>
     <string name="async_shaders">Enable Asynchronous Shader Compilation</string>
     <string name="async_shaders_description">Compiles shaders in the background to reduce stuttering during gameplay. When enabled expect temporary graphical glitches</string>
+    <string name="stand_in_shaders">Stand-in Shaders</string>
+    <string name="stand_in_shaders_description">Draws what is still waiting for its shader with a general-purpose shader instead of leaving it out for a few frames. Removes the temporary glitches of asynchronous shader compilation; the frames it is used in take the GPU longer. Vulkan only</string>
     <string name="screen_upscaling">Screen Upscaling</string>
     <string name="screen_upscaling_description">How the screens are brought to the size they are shown in, when the internal resolution is lower. Light costs the least, then Cubic, then SGSR (Snapdragon Game Super Resolution). With None it is left to Linear Filtering. Vulkan only.</string>
     <string name="screen_upscaling_filter">None</string>

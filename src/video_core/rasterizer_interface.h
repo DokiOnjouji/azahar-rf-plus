@@ -134,6 +134,21 @@ public:
     /// none, after the draw.
     virtual void NoteDrawTexelBounds([[maybe_unused]] const DrawTexelBounds* bounds) {}
 
+    /// A draw that AccelerateDrawBatch took and did not draw, because what it is drawn with was
+    /// still being built in the background: why (1 its pipeline, 2 its vertex shader's source),
+    /// a number for the pipeline it asked for, and the frame. For the log of what is missing
+    /// from the picture meanwhile (profiling builds).
+    struct LeftOutDraw {
+        u32 why{};
+        u64 pipeline{};
+        u64 frame{};
+    };
+    /// The draw AccelerateDrawBatch was last called for, if it was left out like that. Asked
+    /// once after each call.
+    virtual bool TakeLeftOutDraw([[maybe_unused]] LeftOutDraw& draw) {
+        return false;
+    }
+
     /// Whether the two below do anything: a command list sent again unchanged then need not
     /// be drawn again (Pica::PicaCore::ProcessCmdList)
     virtual bool KeepsListResults() const {
