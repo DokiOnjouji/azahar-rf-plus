@@ -27,6 +27,7 @@
 #include "core/hle/service/fs/archive.h"
 #include "core/hle/service/fs/fs_user.h"
 #include "core/hw/unique_data.h"
+#include "core/loader/boot_code.h"
 #include "core/loader/ncch.h"
 #include "core/loader/smdh.h"
 #include "core/memory.h"
@@ -176,11 +177,38 @@ ResultStatus AppLoader_NCCH::LoadExec(std::shared_ptr<Kernel::Process>& process)
 
         // Apply patches now that the entire codeset (including .bss) has been allocated: the
         // built-in mod's in place of the user's patch files (both would patch the same code)
+        std::vector<u8> cartridge_code = code;
         const ResultStatus patch_result = !mod.ips.empty()
                                               ? FileSys::Patch::ApplyIpsPatch(mod.ips, code)
                                               : overlay_ncch->ApplyCodePatch(code);
         if (patch_result != ResultStatus::Success && patch_result != ResultStatus::ErrorNotUsed)
             return patch_result;
+
+        // What this boot made of the game's code, for save states saved with other code (see
+        // Loader::BootCode)
+        const auto category_of_code = static_cast<Kernel::ResourceLimitCategory>(
+            overlay_ncch->exheader_header.arm11_system_local_caps.resource_limit_category);
+        if (category_of_code == Kernel::ResourceLimitCategory::Application) {
+            const u32 own_bss_pages =
+                (overlay_ncch->exheader_header.codeset_info.bss_size + 0xFFF) & ~0xFFF;
+            const auto segment = [](const CodeSet::Segment& s) {
+                return BootCode::Segment{s.offset, s.addr, s.size};
+            };
+            std::string patch;
+            if (mod.active) {
+                patch = mod.name;
+            } else if (patch_result == ResultStatus::Success) {
+                patch = "The code patch from the load/mods folder";
+            }
+            BootCode::Keep(program_id,
+                           {segment(codeset->CodeSegment()), segment(codeset->RODataSegment()),
+                            segment(codeset->DataSegment())},
+                           code, std::move(cartridge_code),
+                           overlay_ncch->exheader_header.codeset_info.data.num_max_pages *
+                                   Memory::CITRA_PAGE_SIZE +
+                               own_bss_pages,
+                           std::move(patch));
+        }
 
         codeset->entrypoint = codeset->CodeSegment().addr;
         codeset->memory = std::move(code);

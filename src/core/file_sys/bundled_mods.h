@@ -39,6 +39,8 @@ struct Use {
     std::vector<u8> ips;
     /// Whether a mod is in use at all
     bool active = false;
+    /// Its name, as the Mods screen shows it
+    std::string name;
 };
 
 /**
@@ -51,7 +53,11 @@ Use Begin(u64 program_id, const ExHeader_Header& exheader);
 /// The emulated display's multiplier the mod in use wants (1: none)
 u32 RefreshMultiplier();
 
-/// A notice for the user from the last boot (a chosen mod left out, and why), once; empty if none
+/// A notice for the user from the last boot or save state load (a chosen mod left out, and
+/// why), once; empty if none
 std::string TakeNotice();
+
+/// Leaves a notice for the user, in place of one not taken yet
+void AddNotice(std::string text);
 
 } // namespace FileSys::BundledMods

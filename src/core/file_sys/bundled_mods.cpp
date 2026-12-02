@@ -137,6 +137,7 @@ Use Begin(u64 program_id, const ExHeader_Header& exheader) {
     }
     Use use;
     use.active = true;
+    use.name = name;
     use.bss_size = bss;
     std::string ips;
     if (ReadWholeFile(dir + "code.ips", ips) && !ips.empty()) {
@@ -155,6 +156,11 @@ u32 RefreshMultiplier() {
 std::string TakeNotice() {
     std::scoped_lock lock{mutex};
     return std::exchange(notice, {});
+}
+
+void AddNotice(std::string text) {
+    std::scoped_lock lock{mutex};
+    notice = std::move(text);
 }
 
 } // namespace FileSys::BundledMods

@@ -478,6 +478,8 @@ add_library(citra_core STATIC EXCLUDE_FROM_ALL
     loader/elf.h
     loader/loader.cpp
     loader/loader.h
+    loader/boot_code.cpp
+    loader/boot_code.h
     loader/ncch.cpp
     loader/ncch.h
     loader/smdh.cpp

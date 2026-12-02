@@ -683,7 +683,7 @@ class EmulationFragment :
                             Toast.LENGTH_SHORT
                         ).show()
                     } else {
-                        NativeLibrary.loadState(slot)
+                        loadStateAndTell(slot)
                         binding.drawerLayout.close()
                         Toast.makeText(
                             context,
@@ -709,6 +709,26 @@ class EmulationFragment :
         popupMenu.show()
     }
 
+    /**
+     * Loads a save state, and says so if the mod chosen for the game could not be given to it
+     * (a state of another version of the game, or one without the memory the mod needs): the
+     * load happens on the emulation thread, so the notice is looked for once it is likely done
+     */
+    private fun loadStateAndTell(slot: Int) {
+        NativeLibrary.loadState(slot)
+        for (delay in longArrayOf(3000L, 8000L)) {
+            binding.root.postDelayed({
+                if (!isAdded) {
+                    return@postDelayed
+                }
+                val notice = NativeLibrary.takeBundledModNotice()
+                if (notice.isNotEmpty()) {
+                    Toast.makeText(requireContext(), notice, Toast.LENGTH_LONG).show()
+                }
+            }, delay)
+        }
+    }
+
     private fun showLoadStateSubmenu() {
         val savestates = NativeLibrary.getSavestateInfo()
 
@@ -722,7 +742,7 @@ class EmulationFragment :
                 val slot = i + 1
                 val text = getString(R.string.emulation_empty_state_slot, slot)
                 add(text).setEnabled(false).setOnMenuItemClickListener {
-                    NativeLibrary.loadState(slot)
+                    loadStateAndTell(slot)
                     true
                 }
             }

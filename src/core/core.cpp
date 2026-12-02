@@ -69,6 +69,7 @@
 #include "core/hle/service/service.h"
 #include "core/hle/service/sm/sm.h"
 #include "core/hw/aes/key.h"
+#include "core/loader/boot_code.h"
 #include "core/loader/loader.h"
 #include "core/movie.h"
 #include "core/savestate.h"
@@ -1301,6 +1302,10 @@ void System::serialize(Archive& ar, const unsigned int file_version) {
 
     // This needs to be set from somewhere - might as well be here!
     if (Archive::is_loading::value) {
+        // The game's code as this boot made it (with the mod chosen now), not as the boot that
+        // saved the state did
+        Loader::BootCode::Restore(*this);
+
         u32 cheats_pid;
         ar & cheats_pid;
         timing->UnlockEventQueue();
