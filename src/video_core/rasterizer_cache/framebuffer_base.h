@@ -31,7 +31,11 @@ struct FramebufferParams {
     bool shadow_rendering;
     /// Which of its two images the colour surface is in, see SurfaceBase::swapped
     bool color_swapped;
-    INSERT_PADDING_BYTES(2);
+    /// Draws into the colour surface read it at their own pixel, see SurfaceBase::read_in_place:
+    /// what is made for a target that is, a framebuffer for one, is not for one that is not
+    bool color_input;
+    /// Which of its images the colour surface is in, see SurfaceBase::image_slot
+    u8 color_slot;
     /// The images of the two surfaces the framebuffer is for, see SurfaceBase::image_generation
     u32 color_generation;
     u32 depth_generation;

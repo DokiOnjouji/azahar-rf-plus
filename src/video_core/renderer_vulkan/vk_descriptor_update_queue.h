@@ -32,6 +32,10 @@ public:
     void AddStorageImage(vk::DescriptorSet target, u8 binding, vk::ImageView image_view,
                          vk::ImageLayout image_layout = vk::ImageLayout::eGeneral);
 
+    /// An attachment of the render pass that the shader reads as an input of its subpass
+    void AddInputAttachment(vk::DescriptorSet target, u8 binding, vk::ImageView image_view,
+                            vk::ImageLayout image_layout = vk::ImageLayout::eGeneral);
+
     void AddImageSampler(vk::DescriptorSet target, u8 binding, u8 array_index,
                          vk::ImageView image_view, vk::Sampler sampler,
                          vk::ImageLayout imageLayout = vk::ImageLayout::eGeneral);

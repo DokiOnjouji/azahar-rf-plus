@@ -20,17 +20,29 @@ layout (push_constant, std140) uniform DrawInfo {
 
 layout (set = 0, binding = 0) uniform sampler2D screen_textures[3];
 
+// The screen can be a part of a larger image (the render target its picture was drawn into, of
+// which it is shown without a copy): the samples keep to that part, as the edge of an image of
+// the screen's own would keep them, and take nothing of what lies beside it
+vec2 ScreenCoord() {
+    if (screen_area.z > screen_area.x && screen_area.w > screen_area.y) {
+        return clamp(frag_tex_coord, screen_area.xy + 0.5 * image_size.zw,
+                     screen_area.zw - 0.5 * image_size.zw);
+    }
+    return frag_tex_coord;
+}
+
 vec4 GetScreen(int screen_id) {
+    vec2 coord = ScreenCoord();
 #ifdef ARRAY_DYNAMIC_INDEX
-    return texture(screen_textures[screen_id], frag_tex_coord);
+    return texture(screen_textures[screen_id], coord);
 #else
     switch (screen_id) {
     case 0:
-        return texture(screen_textures[0], frag_tex_coord);
+        return texture(screen_textures[0], coord);
     case 1:
-        return texture(screen_textures[1], frag_tex_coord);
+        return texture(screen_textures[1], coord);
     case 2:
-        return texture(screen_textures[2], frag_tex_coord);
+        return texture(screen_textures[2], coord);
     }
 #endif
 }

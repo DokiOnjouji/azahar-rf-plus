@@ -4,9 +4,12 @@
 
 #pragma once
 
+#include <array>
 #include <bit>
 #include <functional>
 #include <mutex>
+#include <span>
+#include <unordered_map>
 #include <boost/container/static_vector.hpp>
 
 #include "common/math_util.h"
@@ -104,9 +107,32 @@ public:
     /// Ends the render pass that is open and holds the clear back
     void DeferClear(DeferredClear&& clear);
 
-    /// Returns the renderpass associated with the color-depth format pair
+    /// A draw is getting ready, into the target the draw before it went into or another. Should
+    /// that end the pass that is open (a texture to bring up, a copy to make), a draw into the
+    /// same target is what follows, and the pass that takes it loads what this one leaves.
+    /// Over when the draw has begun or given up (SetClearDeferral(false)).
+    void NoteDrawGetsReady(bool into_same_target) noexcept {
+        draw_goes_on = into_same_target;
+    }
+    /// What a depth and stencil image holds is read otherwise than by a render pass that
+    /// loads it as it begins: a copy, a blit, a conversion, a read back, new images made from it
+    void NoteDepthRead(vk::Image image);
+    /// The images the draw that BeginRendering is called for next samples, all of them. A draw
+    /// that does not say is taken to read anything (see SuspendedPass).
+    void NoteDrawReads(std::span<const vk::Image> images);
+
+    /// What the pass that is open has drawn to its colour attachment so far is there for a
+    /// draw that reads the attachment as an input (a pass for a target with color_input: see
+    /// GetRenderpass). Recorded right before such a draw.
+    void RecordColorInputBarrier();
+
+    /// Returns the renderpass associated with the color-depth format pair. With color_input
+    /// its colour attachment is an input of its subpass as well, for draws whose shader reads
+    /// the pixel it writes to (VideoCore::FramebufferParams::color_input): such a pass is not
+    /// compatible with one without, so a framebuffer and the pipelines drawn with in it have
+    /// to be made for it. One sample and no clear only.
     vk::RenderPass GetRenderpass(VideoCore::PixelFormat color, VideoCore::PixelFormat depth,
-                                 bool is_clear, u8 sample_count = 1);
+                                 bool is_clear, u8 sample_count = 1, bool color_input = false);
 
     /// Returns a renderpass for the format pair that begins by doing this to each of its
     /// attachments: loading it, clearing it, or neither, which leaves its content in the
@@ -116,14 +142,15 @@ public:
                                               VideoCore::PixelFormat depth,
                                               vk::AttachmentLoadOp color_load,
                                               vk::AttachmentLoadOp depth_load,
-                                              bool store_depth = true);
+                                              bool store_depth = true, bool color_input = false);
 
 private:
     /// Creates a renderpass configured appropriately and stores it in cached_renderpasses
     vk::UniqueRenderPass CreateRenderPass(vk::Format color, vk::Format depth,
                                           vk::AttachmentLoadOp color_load_op,
                                           vk::AttachmentLoadOp depth_load_op,
-                                          vk::AttachmentStoreOp depth_store_op) const;
+                                          vk::AttachmentStoreOp depth_store_op,
+                                          bool color_input = false) const;
 
     /// Creates an MSAA renderpass configured appropriately and stores it in cached_renderpasses
     vk::UniqueRenderPass CreateRenderPassMSAA(vk::Format color, vk::Format depth,
@@ -138,10 +165,18 @@ private:
     /// Ends the render pass that is open, if any
     void EndPass();
     void CarryOutClears();
+    /// Records the command that begins a pass
+    void RecordPassBegin(const RenderPass& info);
+    /// Begins a pass, with none open
+    void BeginPass(const RenderPass& new_pass);
 
     /// Those that begin otherwise than by loading both attachments, by what they do to
-    /// colour and to depth, and those of them that do not store depth
-    vk::UniqueRenderPass beginning_renderpasses[NumColorFormats + 1][NumDepthFormats + 1][2][3][3];
+    /// colour and to depth, and those of them that do not store depth; all of them again with
+    /// the colour attachment as an input
+    vk::UniqueRenderPass beginning_renderpasses[NumColorFormats + 1][NumDepthFormats + 1][2][2][3]
+                                               [3];
+    /// Those with the colour attachment as an input that load both
+    vk::UniqueRenderPass input_renderpasses[NumColorFormats + 1][NumDepthFormats + 1];
     boost::container::static_vector<DeferredClear, 2> deferred_clears;
     bool defer_clears{};
     std::mutex cache_mutex;
@@ -158,6 +193,158 @@ private:
     GpuPassMeter::Target pass_target, next_target;
     u32 pass_draws{};
     std::function<void()> before_pass_ends;
+
+    /// Depth and stencil that nobody reads. A GPU that renders in tiles writes the depth of
+    /// every tile of a pass back to memory as the pass ends, a copy of all of it, and games
+    /// that clear their depth before each scene never read it again (two screens drawn into
+    /// one target with one depth buffer: Monster Hunter 4 Ultimate stores 34 MB of depth a
+    /// frame at seven times the resolution that the next clear overwrites). Whether to store
+    /// is said as a pass begins, when nobody knows what follows, so it is a prediction: where
+    /// the last passes over the same area of the same image all left depth that was cleared
+    /// or overwritten before anything read it, the next one does not store its own. What
+    /// keeps that from going wrong where it can be known: the commands of such a pass are
+    /// held back (Scheduler::BeginHolding) and its beginning is recorded when it ends, by
+    /// which time it is known whether the pass ends only to go on (the draw that ends it goes
+    /// into the same target, or the pass begins anew for a wider area) or something read the
+    /// depth meanwhile; then it stores. What is left is a game that comes back to read depth
+    /// after other passes, where it did not the frames before: it gets depth of an earlier
+    /// frame once, the miss is noted, and nothing is left out again for a few seconds.
+    struct DepthPass {
+        vk::Rect2D area{};
+        /// How many of them in a row left depth that nobody read
+        u8 unread{};
+    };
+    /// What a pass left in a part of the image that has been neither read nor overwritten yet
+    struct DepthLeft {
+        vk::Rect2D rect{};
+        /// Which of the image's passes, or -1 for one that is not followed
+        s8 pass{-1};
+        /// It was not stored
+        bool dropped{};
+    };
+    struct DepthUse {
+        std::array<DepthPass, 4> passes{};
+        u32 num_passes{};
+        boost::container::static_vector<DepthLeft, 4> left;
+        /// No store is left out before this many passes were begun in all (after a miss)
+        u64 trusted_from{};
+    };
+    static constexpr u8 DEPTH_UNREAD_TO_TRUST = 8;
+    static constexpr u64 DEPTH_PASSES_AFTER_MISS = 12000;
+    std::unordered_map<u64, DepthUse> depth_uses;
+    u64 passes_begun{};
+    /// A pass begins with this depth image over this area, loading it or not: what earlier
+    /// passes left there is read or gone. Returns which of the image's passes this one is, or
+    /// -1 if it is not followed.
+    s32 NoteDepthPassBegins(vk::Image depth, const vk::Rect2D& area, bool loads);
+    void NoteDepthPassEnded(vk::Image depth, s32 index, const vk::Rect2D& area, bool stored);
+    /// by: who reads it, for the log (a pass that loads it, something that is not a pass, or
+    /// nobody yet: what a pass left can be followed no further and is taken for read)
+    void ReadDepthLeft(DepthUse& use, const DepthLeft& left, const char* by);
+    /// Of the pass that is open: its depth image and which of its passes it is (if followed),
+    /// whether its commands are held back, the render pass it begins with if its depth is not
+    /// stored, and whether something read its depth while it was open
+    vk::Image pass_depth{};
+    s32 pass_depth_index{-1};
+    bool pass_held{};
+    vk::RenderPass pass_without_depth_store{};
+    bool pass_depth_read{};
+    /// Those of the pass about to begin
+    vk::Image next_depth{};
+    s32 next_depth_index{-1};
+    vk::RenderPass next_without_depth_store{};
+    /// See NoteDrawGetsReady, and the same for a pass that is begun anew for a wider area
+    bool draw_goes_on{};
+    bool pass_goes_on{};
+
+    /// A pass the game leaves for other targets and comes back to. Games draw a picture, turn
+    /// to small targets for an effect that is laid over it (a glow worked out in a chain of
+    /// them) and then go on drawing into the picture. Each time a pass is ended a GPU that
+    /// renders in tiles writes all it rendered to memory, and the pass that goes on reads all of
+    /// it back (Monster Hunter 4 Ultimate at seven times the resolution: 4.7 million pixels
+    /// stored and loaded again for ten passes of a few thousand pixels in between). So a pass
+    /// is not ended for a draw into another target that has nothing to do with it: it is put
+    /// aside, the passes that follow are recorded ahead of it, and it goes on when a draw comes
+    /// for its framebuffer again, as one pass. That changes the order things are done in, which
+    /// shows nowhere as long as, while it is put aside, nothing reads what it draws to, nothing
+    /// writes what it draws to and nothing writes what it has read: every draw says what it
+    /// samples (NoteDrawReads) and the pass is ended at once, before whatever comes, for a draw
+    /// that does not say, for one that samples its attachments, for a pass on its attachments
+    /// or on what it sampled, and for everything that is not a draw (a copy, a blit, an upload,
+    /// a clear of something of its own, a submission: EndRendering). Its commands are kept apart
+    /// from when it begins (Scheduler::BeginHolding), which is why every pass of draws is held.
+    /// Only one pass is put aside at a time, and the passes recorded meanwhile are not held, so
+    /// it has to be the right one: a pass is put aside only if the game was seen to come back
+    /// to its framebuffer after leaving it, with nothing but draws in between (ComesBack).
+    /// Off with `debug.azahar.experiment5` 524288.
+    using ImageList = boost::container::static_vector<vk::Image, 12>;
+    struct SuspendedPass {
+        bool active{};
+        RenderPass pass{};
+        std::array<vk::Image, 4> images{};
+        std::array<vk::ImageAspectFlags, 4> aspects{};
+        bool shadow_rendering{};
+        GpuPassMeter::Target target{};
+        u32 draws{};
+        vk::Image depth{};
+        s32 depth_index{-1};
+        vk::RenderPass without_depth_store{};
+        bool depth_read{};
+        ImageList reads;
+        u64 key{};
+    };
+    SuspendedPass suspended;
+    /// The target of the pass that is open, by its surfaces (ComesBack), and of the one about
+    /// to begin; 0 for a pass that is not one of draws
+    u64 pass_key{};
+    u64 next_key{};
+    /// What the draws of the pass that is open sample, if all of them said and it is not too much
+    ImageList pass_reads;
+    bool pass_reads_known{};
+    /// Whether the pass that is open can be put aside: one of draws into a framebuffer whose
+    /// commands are held
+    bool pass_suspendable{};
+    /// Of the draw BeginRendering is called for next, and of the pass about to begin
+    ImageList next_reads;
+    bool next_reads_known{};
+    bool next_suspendable{};
+    bool begin_reads_known{};
+    void NotePassReads(bool known);
+    void SuspendPass();
+    void ResumePass();
+    /// Ends the pass that is open and then the one that was put aside, in the stream after it
+    void ReleaseSuspended(const char* why);
+
+    /// What is known of a target whose pass was left for a draw into another target: when (in
+    /// passes begun), when a pass on it was last seen to go on after that (begun by loading
+    /// its colour with nothing but draws recorded since it was left, or gone on with after being
+    /// put aside), and how often in a row a pass put aside for it was ended without going on,
+    /// after three of which it is left alone for a while. A target is known by its surfaces,
+    /// not by its framebuffer: a surface that changes images (one that hands its image over to
+    /// whoever shows the picture) has a framebuffer for each.
+    struct ComesBack {
+        u64 target{};
+        bool left{};
+        /// passes_begun and other_work when it was left
+        u64 left_at{};
+        u64 left_work{};
+        /// passes_begun + 1 when a pass on it was last seen to go on, or 0
+        u64 came_back_at{};
+        u64 blocked_until{};
+        u8 failures{};
+    };
+    static constexpr u64 COMES_BACK_WITHIN = 64;
+    static constexpr u64 COMES_BACK_FOR = 2000;
+    static constexpr u64 COMES_BACK_BLOCKED_FOR = 4000;
+    std::array<ComesBack, 16> comes_back{};
+    u32 comes_back_next{};
+    /// Counts the times something that is not a draw was recorded (EndRendering)
+    u64 other_work{};
+    ComesBack* ComesBackEntry(u64 target, bool make);
+    void NotePassLeft(u64 target);
+    void NotePassBeginsLoading(u64 target);
+    void NotePassWentOn(u64 target, bool went_on);
+    bool ComesBackTo(u64 target);
 };
 
 } // namespace Vulkan

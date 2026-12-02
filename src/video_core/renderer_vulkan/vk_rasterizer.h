@@ -73,6 +73,9 @@ public:
     void NoteDrawVertexDepth(const std::optional<float>& depth) override {
         draw_vertex_depth = depth;
     }
+    void NoteDrawReadsOwnPixel(u32 units) override {
+        draw_own_pixel_units = units;
+    }
     bool KeepsListResults() const override;
     bool CaptureListResult(u32 slot, const Common::Rectangle<s32>& area, bool depth) override;
     bool RestoreListResult(u32 slot, const Common::Rectangle<s32>& area, bool depth) override;
@@ -97,12 +100,29 @@ private:
     /// The surfaces of the framebuffer can change images: the colour surface moves to its other
     /// one for a draw that samples it and overwrites all of the rectangle it is confined to,
     /// and either is given new ones when a texture is made from it that its own do not do for.
+    /// own_pixel_units: the units that take the colour target at the pixel each fragment is
+    /// written to, for which the shader reads the framebuffer (the framebuffer is one for that
+    /// then): nothing is bound for them, and the target stays in its image.
     void SyncTextureUnits(const Framebuffer* framebuffer, const Common::Rectangle<u32>& draw_rect,
-                          bool overwrites_color);
+                          bool overwrites_color, u32 own_pixel_units);
 
     /// A bit for each texture unit of the draw whose surface has its rows from the top (an ETC1
     /// texture kept in its blocks), set by SyncTextureUnits for the fragment shader's choice
     u32 rows_from_top{};
+    /// A bit for each texture unit of the draw that reads the colour target from the
+    /// framebuffer, set by SyncTextureUnits for the fragment shader's choice
+    u32 own_pixel{};
+    /// See NoteDrawReadsOwnPixel
+    u32 draw_own_pixel_units{};
+    /// The images the draw samples, gathered by SyncTextureUnits for the render manager (which
+    /// puts a pass aside only for draws that have nothing to do with it:
+    /// RenderManager::NoteDrawReads); not known for a draw with a cube in unit 0
+    boost::container::static_vector<vk::Image, 12> draw_reads;
+    bool draw_reads_known{};
+    void TellDrawReads();
+    /// A target is no longer drawn as one that is read in place (VideoCore::SurfaceBase::
+    /// read_in_place) when no draw has read it so for this many frames
+    static constexpr u32 READ_IN_PLACE_FRAMES = 300;
 
     /// Syncs all utility textures in the fragment shader.
     void SyncUtilityTextures(const Framebuffer* framebuffer);
@@ -330,6 +350,7 @@ private:
         bool fs_host_scissor{};
         bool fs_color_unused{};
         u8 fs_rows_from_top{};
+        u8 fs_own_pixel{};
         /// The lighting tables that held 0 and 1 throughout (low and high half) when it was chosen
         u64 fs_flat_tables{};
         /// The lowest and highest index of the draw, good while has_index_range is set and

@@ -583,11 +583,15 @@ float RendererVulkan::NativeScale(const Layout::FramebufferLayout& layout) const
         if (!shown || across < 1.f || info.image_width == 0) {
             return;
         }
-        // The screen's pixels in the image it is in, along its longer side
+        // The screen's pixels in the image it is in, along its longer side. (The console's
+        // image lies on its side: left and right are along the image's rows, see
+        // RasterizerVulkan::AccelerateDisplay, which only shows where the screen is a part of
+        // an image of another shape.)
         const auto& coords = info.texcoords;
-        const float wide = std::abs(coords.right - coords.left) * static_cast<float>(info.image_width);
+        const float wide =
+            std::abs(coords.right - coords.left) * static_cast<float>(info.image_height);
         const float high =
-            std::abs(coords.bottom - coords.top) * static_cast<float>(info.image_height);
+            std::abs(coords.bottom - coords.top) * static_cast<float>(info.image_width);
         scale = std::max(scale, std::max(wide, high) / across);
     };
     take(layout.top_screen_enabled, layout.top_screen, 0);
@@ -1321,6 +1325,12 @@ void RendererVulkan::DrawSingleScreen(u32 screen_id, float x, float y, float w, 
             ScreenRectVertex(x, y + h, 0.f, 1.f),
             ScreenRectVertex(x + w, y + h, 1.f, 1.f),
         }};
+        // (All of its image, for the shader's keeping to the screen's part of it)
+        draw_info.screen_area = Common::MakeVec(0.f, 0.f, 1.f, 1.f);
+        const float image_width = static_cast<float>(std::max(screen_info.image_width, 1u));
+        const float image_height = static_cast<float>(std::max(screen_info.image_height, 1u));
+        draw_info.image_size =
+            Common::MakeVec(image_width, image_height, 1.0f / image_width, 1.0f / image_height);
     } else {
         pipeline = ChoosePresentPipeline(screen_id, upright ? w : h, upright ? h : w);
         vertices = ScreenVertices(texcoords, x, y, w, h, orientation);
@@ -1414,6 +1424,10 @@ void RendererVulkan::DrawSingleScreenStereo(u32 screen_id_l, u32 screen_id_r, fl
     draw_info.output_columns = w * output_scale;
     draw_info.screen_id_l = screen_id_l;
     draw_info.screen_id_r = screen_id_r;
+    // (The part of its image the screen is, as ChoosePresentPipeline says it for one screen)
+    draw_info.screen_area = Common::MakeVec(
+        std::min(texcoords.top, texcoords.bottom), std::min(texcoords.left, texcoords.right),
+        std::max(texcoords.top, texcoords.bottom), std::max(texcoords.left, texcoords.right));
     // (For a post-processing shader's i_resolution)
     const float image_width = static_cast<float>(std::max(screen_info_l.image_width, 1u));
     const float image_height = static_cast<float>(std::max(screen_info_l.image_height, 1u));

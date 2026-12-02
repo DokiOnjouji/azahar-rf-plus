@@ -3301,13 +3301,19 @@ void PicaCore::DrawArrays(bool is_indexed) {
     const bool overwrites =
         (may_overwrite_color || may_overwrite_depth) && facts.CoversViewportExactly();
     const bool tells_overwrite = overwrites;
+    // A draw that takes the buffer it goes into as a texture, at the pixel each fragment is
+    // written to (a filter over the picture done in place): the renderer is told which units
+    const u32 own_pixel_units = OwnPixelUnitsOfDraw(is_indexed);
     // Draws shaded on the CPU that are waiting to be drawn together go first, before a draw
     // that is not added to them: one the host shades, or one the rasterizer is told about
-    if (sw_batch_open && (accelerate_draw || tells_overwrite)) {
+    if (sw_batch_open && (accelerate_draw || tells_overwrite || own_pixel_units != 0)) {
         FlushSoftwareBatch();
     }
     rasterizer->NoteDrawOverwrites(overwrites && may_overwrite_color,
                                    overwrites && may_overwrite_depth);
+    if (own_pixel_units != 0) {
+        rasterizer->NoteDrawReadsOwnPixel(own_pixel_units);
+    }
     // A draw over all of its area whose colour comes from its vertices can be a clear in all but
     // name (a quad games clear a target with): the renderer is told the colour where every
     // vertex has the same one
@@ -3348,6 +3354,9 @@ void PicaCore::DrawArrays(bool is_indexed) {
         if (vertex_depth_told) {
             rasterizer->NoteDrawVertexDepth(std::nullopt);
         }
+        if (own_pixel_units != 0) {
+            rasterizer->NoteDrawReadsOwnPixel(0);
+        }
         CITRA_TRACE_COUNT(HwDraws);
         return;
     }
@@ -3371,7 +3380,8 @@ void PicaCore::DrawArrays(bool is_indexed) {
     // The triangles are with the rasterizer. Draws like this one come in runs (sprites, a
     // quad each): they are drawn together, see FlushSoftwareBatch, unless this one has to be
     // seen on its own.
-    bool on_its_own = tells_overwrite || debug_context || ++sw_batch_draws >= MAX_BATCHED_DRAWS;
+    bool on_its_own = tells_overwrite || own_pixel_units != 0 || debug_context ||
+                      ++sw_batch_draws >= MAX_BATCHED_DRAWS;
 #ifdef CITRA_ENABLE_TRACE_MARKERS
     on_its_own |= VideoCore::FrameStateDump::IsActive();
 #endif
@@ -3382,6 +3392,9 @@ void PicaCore::DrawArrays(bool is_indexed) {
         rasterizer->NoteDrawOverwrites(false, false);
     } else {
         sw_batch_open = true;
+    }
+    if (own_pixel_units != 0) {
+        rasterizer->NoteDrawReadsOwnPixel(0);
     }
 
     if (debug_context) {
@@ -5523,6 +5536,101 @@ std::optional<float> PicaCore::VertexDepthOfDraw(bool is_indexed) {
         depth = vertex_depth;
     }
     return depth;
+}
+
+u32 PicaCore::OwnPixelUnitsOfDraw(bool is_indexed) {
+    const auto& pipeline = regs.internal.pipeline;
+    const auto& texturing = regs.internal.texturing;
+    const auto& target = regs.internal.framebuffer.framebuffer;
+    const auto& rasterizer = regs.internal.rasterizer;
+    // The units that take the colour buffer the draw goes into. (A target that is turned over is
+    // not laid out as a texture of its memory is.)
+    const PAddr color_address = target.GetColorBufferPhysicalAddress();
+    if (color_address == 0 || target.IsFlipped() || regs.internal.framebuffer.IsShadowRendering()) {
+        return 0;
+    }
+    const u32 width = target.GetWidth();
+    const u32 height = target.GetHeight();
+    const auto textures = texturing.GetTextures();
+    u32 units = 0;
+    for (u32 unit = 0; unit < textures.size(); unit++) {
+        const auto& texture = textures[unit];
+        if (!texture.enabled || texture.config.GetPhysicalAddress() != color_address) {
+            continue;
+        }
+        if ((unit == 0 && texture.config.type != TexturingRegs::TextureConfig::Texture2D) ||
+            texture.config.width != width || texture.config.height != height) {
+            // (It takes the buffer some other way: none is told of)
+            return 0;
+        }
+        units |= 1u << unit;
+    }
+    const u32 count = pipeline.num_vertices;
+    if (units == 0 || pipeline.use_gs != PipelineRegs::UseGS::No ||
+        !primitive_assembler.IsEmpty() || count < 3 || count > 6) {
+        return 0;
+    }
+
+    // Each vertex takes the texel at the place it is put at, all at one distance: so does every
+    // pixel between them
+    const PAddr base_address = pipeline.vertex_attributes.GetPhysicalBaseAddress();
+    const auto& index_info = pipeline.index_array;
+    const u8* index_address_8 = memory.GpuRead(
+        base_address + index_info.offset, pipeline.num_vertices * (index_info.format != 0 ? 2 : 1));
+    if (is_indexed && index_address_8 == nullptr) {
+        return 0;
+    }
+    const u16* index_address_16 = reinterpret_cast<const u16*>(index_address_8);
+    const bool index_u16 = index_info.format != 0;
+    const VertexLoader loader(memory, pipeline);
+    ShaderUnit shader_unit;
+    ShaderEngine& engine = EngineForFewVertices();
+    const f32 half_width = f24::FromRaw(rasterizer.viewport_size_x).ToFloat32();
+    const f32 half_height = f24::FromRaw(rasterizer.viewport_size_y).ToFloat32();
+    // Of a pixel of the console: at a resolution scale the texel beside comes into a filtered
+    // sample by no more than this times the scale
+    constexpr f32 TOLERANCE = 1.f / 128.f;
+    f32 first_w = 0.f;
+    for (u32 index = 0; index < count; ++index) {
+        const u32 vertex = is_indexed
+                               ? (index_u16 ? index_address_16[index] : index_address_8[index])
+                               : (index + pipeline.vertex_offset);
+        AttributeBuffer input;
+        loader.LoadVertex(base_address, index, vertex, input, input_default_attributes);
+        shader_unit.LoadInput(regs.internal.vs, input);
+        engine.Run(vs_setup, shader_unit);
+        AttributeBuffer output;
+        shader_unit.WriteOutput(regs.internal.vs, output);
+        const OutputVertex shaded{rasterizer, output};
+        const f32 w = shaded.pos.w.ToFloat32();
+        if (!(w > 0.f)) {
+            return 0;
+        }
+        if (index == 0) {
+            first_w = w;
+        } else if (std::abs(w - first_w) > 1e-5f * first_w) {
+            return 0;
+        }
+        const f32 x = (shaded.pos.x.ToFloat32() / w + 1.f) * half_width +
+                      static_cast<f32>(rasterizer.viewport_corner.x);
+        const f32 y = (shaded.pos.y.ToFloat32() / w + 1.f) * half_height +
+                      static_cast<f32>(rasterizer.viewport_corner.y);
+        for (u32 unit = 0; unit < textures.size(); unit++) {
+            if (((units >> unit) & 1) == 0) {
+                continue;
+            }
+            const auto& coordinate = unit == 0 ? shaded.tc0
+                                     : (unit == 1 || texturing.main_config.texture2_use_coord1 != 0)
+                                         ? shaded.tc1
+                                         : shaded.tc2;
+            const f32 texel_x = coordinate.x.ToFloat32() * static_cast<f32>(width);
+            const f32 texel_y = coordinate.y.ToFloat32() * static_cast<f32>(height);
+            if (!(std::abs(texel_x - x) <= TOLERANCE) || !(std::abs(texel_y - y) <= TOLERANCE)) {
+                return 0;
+            }
+        }
+    }
+    return units;
 }
 
 bool PicaCore::TextureRowsOfDraw(bool is_indexed, VideoCore::DrawTextureRows& rows) {

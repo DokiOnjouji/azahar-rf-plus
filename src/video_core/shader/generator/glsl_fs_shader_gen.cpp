@@ -1406,6 +1406,11 @@ void FragmentModule::DefineBindingsVK() {
     if (user.use_custom_normal) {
         out += "layout(set = 2, binding = 1) uniform sampler2D tex_normal;\n";
     }
+    if (config.texture.own_pixel != 0) {
+        // The colour attachment of the pass, read where the fragment is (TextureConfig::own_pixel)
+        out += "layout(input_attachment_index = 0, set = 2, binding = 2) uniform subpassInput "
+               "own_color;\n";
+    }
 }
 
 void FragmentModule::DefineBindingsGL() {
@@ -1764,6 +1769,12 @@ void FragmentModule::DefineTexUnitSampler(u32 texture_unit) {
     if (texture_unit == 0 &&
         config.texture.texture0_type == TexturingRegs::TextureConfig::Disabled) {
         out += "return vec4(0.0);\n}";
+        return;
+    }
+
+    if (texture_unit < 3 && ((config.texture.own_pixel >> texture_unit) & 1) != 0) {
+        // The texture is the colour buffer the draw goes into, taken at the fragment's own pixel
+        out += "return subpassLoad(own_color);\n}";
         return;
     }
 

@@ -444,6 +444,9 @@ void Handle::Destroy() {
     if (auto view = image_views[ViewType::Stencil]) {
         device.destroyImageView(view);
     }
+    if (auto view = image_views[ViewType::Opaque]) {
+        device.destroyImageView(view);
+    }
 
     image_views = {};
 
@@ -572,8 +575,15 @@ bool TextureRuntime::HadStencilUse(PAddr addr, u32 width, u32 height) const {
     return std::ranges::find(stencil_uses, StorageUse{addr, width, height}) != stencil_uses.end();
 }
 
+void TextureRuntime::NoteRead(const Surface& surface) {
+    if (surface.type == VideoCore::SurfaceType::DepthStencil) {
+        renderpass_cache.NoteDepthRead(surface.RawImage());
+    }
+}
+
 bool TextureRuntime::Reinterpret(Surface& source, Surface& dest,
                                  const VideoCore::TextureCopy& copy) {
+    NoteRead(source);
     const PixelFormat src_format = source.pixel_format;
     const PixelFormat dst_format = dest.pixel_format;
     ASSERT_MSG(src_format != dst_format, "Reinterpretation with the same format is invalid");
@@ -615,6 +625,9 @@ bool TextureRuntime::ClearTexture(Surface& surface, const VideoCore::TextureClea
         }
     }
     if (clear.texture_level == 0 && clear.texture_layer == 0) {
+        // (All of the rectangle is overwritten: a surface that blits wait to read goes on in
+        // another image and leaves them this one, see Surface::HandOver)
+        surface.NoteOverwritten(clear.texture_rect);
         surface.NoteWritten(clear.texture_rect);
     } else {
         surface.NoteAllWritten();
@@ -635,7 +648,7 @@ bool TextureRuntime::ClearTexture(Surface& surface, const VideoCore::TextureClea
             return;
         }
         renderpass_cache.DeferClear(DeferredClear{
-            .image = surface.Image(),
+            .image = surface.RawImage(),
             .area{
                 .offset{
                     .x = static_cast<s32>(clear.texture_rect.left),
@@ -651,11 +664,13 @@ bool TextureRuntime::ClearTexture(Surface& surface, const VideoCore::TextureClea
         });
     };
 
+    // (As it is: what waited to be put there has been seen to above, and what of the surface is
+    // still in an image it left is fetched only where the clear does not cover it)
     const RecordParams params = {
         .aspect = surface.Aspect(),
         .pipeline_flags = surface.PipelineStageFlags(),
         .src_access = surface.AccessFlags(),
-        .src_image = surface.Image(),
+        .src_image = surface.RawImage(),
     };
 
     // MSAA images should always use a render-pass to clear both the MSAA texture and the regular
@@ -733,7 +748,7 @@ std::function<void()> TextureRuntime::ClearWithRenderpass(Surface& surface,
         .aspect = surface.Aspect(),
         .pipeline_flags = surface.PipelineStageFlags(),
         .src_access = surface.AccessFlags(),
-        .src_image = surface.Image(),
+        .src_image = surface.RawImage(),
     };
 
     // Ensure we get the MSAA framebuffer if we are are doing an MSAA texture
@@ -820,6 +835,7 @@ void RecordCopies(Scheduler& scheduler, const RecordParams& params,
 
 bool TextureRuntime::CopyTextures(Surface& source, Surface& dest,
                                   std::span<const VideoCore::TextureCopy> copies) {
+    NoteRead(source);
     // Images of ETC1 blocks have their rows from the top (SurfaceBase::keeps_etc_blocks)
     boost::container::small_vector<VideoCore::TextureCopy, 8> etc_copies;
     if (source.keeps_etc_blocks || dest.keeps_etc_blocks) [[unlikely]] {
@@ -875,7 +891,33 @@ bool TextureRuntime::CopyTextures(Surface& source, Surface& dest,
             return true;
         }
     }
-    dest.NoteAllWritten();
+    // What a copy overwrites of a surface that is in part still in an image it left
+    // (Surface::HandOver) need not be fetched: each rectangle is told of by itself then
+    // (Also a copy from one part of the surface to another, which games make of their render
+    // targets: what it reads of the surface is fetched, and no more)
+    const bool within = &source == &dest;
+    const bool in_parts =
+        !dest.lazy_parts.empty() && std::ranges::all_of(copies, [within](const auto& copy) {
+            return copy.dst_level == 0 && copy.dst_layer == 0 &&
+                   (!within || (copy.src_level == 0 && copy.src_layer == 0));
+        });
+    if (in_parts) {
+        for (const VideoCore::TextureCopy& copy : copies) {
+            if (within) {
+                const Common::Rectangle<u32> read{
+                    copy.src_offset.x, copy.src_offset.y + copy.extent.height,
+                    copy.src_offset.x + copy.extent.width, copy.src_offset.y};
+                dest.TakeLazyParts(&read);
+            }
+            const Common::Rectangle<u32> rect{
+                copy.dst_offset.x, copy.dst_offset.y + copy.extent.height,
+                copy.dst_offset.x + copy.extent.width, copy.dst_offset.y};
+            dest.CutLazyParts(rect.left, rect.bottom, rect.right, rect.top);
+            dest.NoteWritten(rect);
+        }
+    } else {
+        dest.NoteAllWritten();
+    }
     for (const VideoCore::TextureCopy& copy : copies) {
         Common::Hitches::NotePixelsMoved(Common::Hitches::PixelMove::Copy,
                                          u64{copy.extent.width} * copy.extent.height);
@@ -888,8 +930,8 @@ bool TextureRuntime::CopyTextures(Surface& source, Surface& dest,
         .pipeline_flags = source.PipelineStageFlags() | dest.PipelineStageFlags(),
         .src_access = source.AccessFlags(),
         .dst_access = dest.AccessFlags(),
-        .src_image = source.Image(),
-        .dst_image = dest.Image(),
+        .src_image = in_parts && within ? source.RawImage() : source.Image(),
+        .dst_image = in_parts ? dest.RawImage() : dest.Image(),
     };
 
     boost::container::small_vector<vk::ImageCopy, 2> vk_copies;
@@ -1138,6 +1180,104 @@ u64 PixelsOf(const VideoCore::TextureBlit& blit) {
 
 } // Anonymous namespace
 
+void TextureRuntime::LetGoOf(std::shared_ptr<HeldImage>& held) {
+    if (!held) {
+        return;
+    }
+    if (held->users != 0) {
+        held->users--;
+    }
+    if (held.use_count() == 1 && held->handle) {
+        // (Its surface is gone: nobody takes it back)
+        Retire(std::move(held->handle));
+    }
+    held.reset();
+}
+
+u64 TextureRuntime::PixelsOfBlitsReading(u64 serial) const {
+    u64 most = 0;
+    for (const PendingBlit& pending : pending_blits) {
+        if (serial != 0 && pending.src_serial == serial && !pending.held) {
+            most = std::max(most, PixelsOf(pending.blit));
+        }
+    }
+    return most;
+}
+
+u32 TextureRuntime::HoldBlitsReading(u64 serial, const std::shared_ptr<HeldImage>& held) {
+    u32 count = 0;
+    for (PendingBlit& pending : pending_blits) {
+        if (pending.src_serial == serial && !pending.held) {
+            pending.held = held;
+            count++;
+        }
+    }
+    return count;
+}
+
+void TextureRuntime::CarryOutForHandOver(u64 serial) {
+    for (std::size_t i = 0; i < pending_copies.size();) {
+        if (pending_copies[i].src_serial != serial && pending_copies[i].dst_serial != serial) {
+            i++;
+            continue;
+        }
+        const PendingCopy pending = pending_copies[i];
+        pending_copies.erase(pending_copies.begin() + i);
+        CITRA_FRAME_DUMP("  vk the copy that waited is carried out: the surface changes images");
+        renderpass_cache.EndRendering();
+        RecordPendingCopy(pending);
+    }
+    for (std::size_t i = 0; i < pending_blits.size();) {
+        if (pending_blits[i].dst_serial != serial) {
+            i++;
+            continue;
+        }
+        PendingBlit pending = pending_blits[i];
+        pending_blits.erase(pending_blits.begin() + i);
+        CITRA_FRAME_DUMP("  vk the blit that waited is carried out: its destination changes "
+                         "images");
+        renderpass_cache.EndRendering();
+        RecordPendingBlit(pending);
+        LetGoOf(pending.held);
+    }
+}
+
+void TextureRuntime::CarryOutHeldBlits(u64 serial) {
+    for (std::size_t i = 0; i < pending_blits.size();) {
+        if (pending_blits[i].src_serial != serial || !pending_blits[i].held) {
+            i++;
+            continue;
+        }
+        PendingBlit pending = pending_blits[i];
+        pending_blits.erase(pending_blits.begin() + i);
+        CITRA_FRAME_DUMP("  vk the blit that waited is carried out: the image it was left is "
+                         "let go of");
+        renderpass_cache.EndRendering();
+        RecordPendingBlit(pending);
+        LetGoOf(pending.held);
+    }
+}
+
+std::optional<TextureRuntime::ShownSource> TextureRuntime::ShownThroughBlit(
+    const Surface& surface, const Common::Rectangle<u32>& rect) const {
+    if (pending_blits.empty() ||
+        (Common::TraceMarkers::Experiments5() & Common::TraceMarkers::LegacyDisplayCopies) != 0) {
+        return std::nullopt;
+    }
+    const PendingBlit* const into = FindBlitInto(surface.SerialIfAny());
+    if (!into || !into->src_view || !IsOneToOne(into->blit)) {
+        return std::nullopt;
+    }
+    return ShownSource{
+        .view = into->src_view,
+        .image = into->src_image,
+        .width = into->src_width,
+        .height = into->src_height,
+        .format = into->src_format,
+        .rect = SourceOf(into->blit, rect),
+    };
+}
+
 const TextureRuntime::PendingBlit* TextureRuntime::FindBlitInto(u64 serial) const {
     if (serial == 0) {
         return nullptr;
@@ -1211,6 +1351,7 @@ void TextureRuntime::RecordPendingCopy(const PendingCopy& pending) {
 
 void TextureRuntime::CopyWhenUsed(Surface& source, Surface& dest,
                                   const VideoCore::TextureCopy& copy) {
+    NoteRead(source);
     const bool waits =
         &source != &dest && !source.keeps_etc_blocks && !dest.keeps_etc_blocks &&
         source.sample_count == 1 && dest.sample_count == 1 && copy.src_level == 0 &&
@@ -1271,6 +1412,9 @@ void TextureRuntime::DropCopiesWithin(u64 serial, const Common::Rectangle<u32>& 
 
 void TextureRuntime::NoteAreaOverwritten(Surface& surface, const Common::Rectangle<u32>& rect) {
     DropCopiesWithin(surface.SerialIfAny(), rect);
+    if (surface.Aspect() == vk::ImageAspectFlagBits::eColor) {
+        surface.NoteOverwritten(rect);
+    }
 }
 
 void TextureRuntime::CarryOutBlitsInto(u64 serial) {
@@ -1291,11 +1435,12 @@ void TextureRuntime::CarryOutBlitsInto(u64 serial) {
             continue;
         }
         // (taken off the list first: what follows may ask about it again)
-        const PendingBlit pending = pending_blits[i];
+        PendingBlit pending = pending_blits[i];
         pending_blits.erase(pending_blits.begin() + i);
         CITRA_FRAME_DUMP("  vk the blit that waited is carried out: its destination is used");
         renderpass_cache.EndRendering();
         RecordPendingBlit(pending);
+        LetGoOf(pending.held);
         return;
     }
 }
@@ -1313,7 +1458,8 @@ void TextureRuntime::CarryOutBlitsFrom(u64 serial) {
         RecordPendingCopy(pending);
     }
     for (std::size_t i = 0; i < pending_blits.size();) {
-        if (pending_blits[i].src_serial != serial) {
+        // (One that was left the image it reads has nothing to do with the surface any more)
+        if (pending_blits[i].src_serial != serial || pending_blits[i].held) {
             i++;
             continue;
         }
@@ -1346,6 +1492,7 @@ void TextureRuntime::DropBlitInto(u64 serial) {
                              "would have made");
             Common::Hitches::NotePixelsMoved(Common::Hitches::PixelMove::Spared,
                                              PixelsOf(pending_blits[i].blit));
+            LetGoOf(pending_blits[i].held);
             pending_blits.erase(pending_blits.begin() + i);
             return;
         }
@@ -1356,6 +1503,12 @@ void TextureRuntime::NoteSurfaceRemoved(Surface& surface) {
     if (HasPendingBlits()) {
         DropBlitInto(surface.SerialIfAny());
     }
+    // (What it held of these pixels is of no use to whoever has the surface next: nothing of
+    // it is fetched any more)
+    for (Surface::LazyPart& part : surface.lazy_parts) {
+        LetGoOf(part.from);
+    }
+    surface.lazy_parts.clear();
 }
 
 bool TextureRuntime::MayTakeOverNow(const Surface& surface) const {
@@ -1405,6 +1558,7 @@ bool TextureRuntime::StillNeeded(Surface& surface) {
 
 bool TextureRuntime::BlitTextures(Surface& source, Surface& dest,
                                   const VideoCore::TextureBlit& blit) {
+    NoteRead(source);
     if (source.keeps_etc_blocks || dest.keeps_etc_blocks) [[unlikely]] {
         const u32 width = blit.src_rect.GetWidth();
         const u32 height = blit.src_rect.GetHeight();
@@ -1486,18 +1640,34 @@ bool TextureRuntime::BlitTextures(Surface& source, Surface& dest,
                 entry.src_access = into->src_access;
                 entry.stages = into->stages | dest.PipelineStageFlags();
                 entry.blit.src_rect = SourceOf(into->blit, blit.src_rect);
+                entry.src_view = into->src_view;
+                entry.src_width = into->src_width;
+                entry.src_height = into->src_height;
+                entry.src_format = into->src_format;
+                entry.held = into->held;
                 through = true;
             } else {
                 CarryOutBlitsInto(source.SerialIfAny());
             }
         }
         if (!through) {
+            // (What of the rectangle is still in an image the source left is fetched first)
+            source.TakeLazyParts(&blit.src_rect);
             entry.src_image = source.RawImage();
+            // (A destination without alpha has alpha one throughout: so has what is shown for it)
+            entry.src_view = source.RawSampleView(dest.pixel_format == PixelFormat::RGB8 ||
+                                                  dest.pixel_format == PixelFormat::RGB565);
+            entry.src_width = source.ImageExtent().width;
+            entry.src_height = source.ImageExtent().height;
+            entry.src_format = source.traits.native;
         }
         if (whole) {
             CITRA_FRAME_DUMP("  vk blit of {}x{} waits until what it makes is used{}",
                              blit.dst_rect.GetWidth(), blit.dst_rect.GetHeight(),
                              through ? " (it reads through another that waits)" : "");
+            if (entry.held) {
+                entry.held->users++;
+            }
             pending_blits.push_back(entry);
             return true;
         }
@@ -1975,6 +2145,7 @@ void Surface::UploadCustom(const VideoCore::Material* material, u32 level) {
 
 void Surface::Download(const VideoCore::BufferTextureCopy& download,
                        const VideoCore::StagingData& staging, bool wait) {
+    runtime.NoteRead(*this);
     SCOPE_EXIT({
         if (wait) {
             scheduler.Finish();
@@ -2062,6 +2233,7 @@ void Surface::Download(const VideoCore::BufferTextureCopy& download,
 }
 
 void Surface::ScaleUp(Common::ResolutionScale new_scale, u8 new_sample_count) {
+    runtime.NoteRead(*this);
     if (keeps_etc_blocks) [[unlikely]] {
         // Only a texture at the console's size keeps its blocks, and nothing larger is made of
         // the same guest pixels while it does (a texture filter enlarges them all)
@@ -2069,6 +2241,8 @@ void Surface::ScaleUp(Common::ResolutionScale new_scale, u8 new_sample_count) {
         return;
     }
     NoteAllWritten();
+    // (The images it left are of the old size)
+    DropHeldImages();
     // Of the kind the surface's images are, see the constructor
     const bool is_mutable =
         has_image_params &&
@@ -2221,6 +2395,338 @@ bool Surface::MakeStencilSampleable() {
     return true;
 }
 
+bool Surface::MakeReadInPlace() {
+    if (!CanSwapForOverwrite()) {
+        return false;
+    }
+    if (image_usage & vk::ImageUsageFlagBits::eInputAttachment) {
+        return true;
+    }
+    if (serial.value != 0 && runtime.HasPendingBlits()) [[unlikely]] {
+        // The surface gets other images: the blits that wait hold them by name
+        runtime.CarryOutBlitsFrom(serial.value);
+        runtime.CarryOutBlitsInto(serial.value);
+    }
+    runtime.renderpass_cache.EndRendering();
+    NoteAllWritten();
+
+    image_usage |= vk::ImageUsageFlagBits::eInputAttachment;
+
+    RemakeImages();
+    LOG_INFO(Render_Vulkan,
+             "Surface {}x{} @{:08X} was given images a render pass can read as it draws to them",
+             GetScaledWidth(), GetScaledHeight(), addr);
+    return true;
+}
+
+namespace {
+
+/// A rectangle of an image, x0 < x1 and y0 < y1 unless it is empty
+struct Box {
+    u32 x0;
+    u32 y0;
+    u32 x1;
+    u32 y1;
+    bool Empty() const {
+        return x0 >= x1 || y0 >= y1;
+    }
+    bool Touches(const Box& other) const {
+        return x0 < other.x1 && other.x0 < x1 && y0 < other.y1 && other.y0 < y1;
+    }
+    bool Holds(const Box& other) const {
+        return x0 <= other.x0 && y0 <= other.y0 && x1 >= other.x1 && y1 >= other.y1;
+    }
+};
+
+Box BoxOf(const Common::Rectangle<u32>& rect, u32 width, u32 height) {
+    return Box{std::min(std::min(rect.left, rect.right), width),
+               std::min(std::min(rect.bottom, rect.top), height),
+               std::min(std::max(rect.left, rect.right), width),
+               std::min(std::max(rect.bottom, rect.top), height)};
+}
+
+enum class Cut { Untouched, Gone, Shrunk, NoRectangle };
+
+/// Takes `cut` off `box`, if what is left is one rectangle
+Cut CutBox(Box& box, const Box& cut) {
+    if (!box.Touches(cut)) {
+        return Cut::Untouched;
+    }
+    if (cut.Holds(box)) {
+        return Cut::Gone;
+    }
+    if (cut.x0 <= box.x0 && cut.x1 >= box.x1) {
+        if (cut.y0 <= box.y0) {
+            box.y0 = cut.y1;
+            return Cut::Shrunk;
+        }
+        if (cut.y1 >= box.y1) {
+            box.y1 = cut.y0;
+            return Cut::Shrunk;
+        }
+    }
+    if (cut.y0 <= box.y0 && cut.y1 >= box.y1) {
+        if (cut.x0 <= box.x0) {
+            box.x0 = cut.x1;
+            return Cut::Shrunk;
+        }
+        if (cut.x1 >= box.x1) {
+            box.x1 = cut.x0;
+            return Cut::Shrunk;
+        }
+    }
+    return Cut::NoRectangle;
+}
+
+} // Anonymous namespace
+
+vk::ImageView Surface::RawSampleView(bool opaque) {
+    Handle& handle = handles[current];
+    const ViewType view_type = opaque ? ViewType::Opaque : ViewType::Sample;
+    if (!handle.image_views[view_type]) {
+        const vk::ImageViewCreateInfo view_info = {
+            .image = handle.image,
+            .viewType = vk::ImageViewType::e2D,
+            .format = traits.native,
+            .components{
+                .a = opaque ? vk::ComponentSwizzle::eOne : vk::ComponentSwizzle::eIdentity,
+            },
+            .subresourceRange{
+                .aspectMask = traits.aspect,
+                .baseMipLevel = 0,
+                .levelCount = VK_REMAINING_MIP_LEVELS,
+                .baseArrayLayer = 0,
+                .layerCount = VK_REMAINING_ARRAY_LAYERS,
+            },
+        };
+        handle.image_views[view_type] = instance.GetDevice().createImageView(view_info);
+    }
+    return handle.image_views[view_type];
+}
+
+void Surface::CutLazyParts(u32 x0, u32 y0, u32 x1, u32 y1) {
+    const Box cut{std::min(x0, x1), std::min(y0, y1), std::max(x0, x1), std::max(y0, y1)};
+    for (std::size_t i = 0; i < lazy_parts.size();) {
+        LazyPart& part = lazy_parts[i];
+        Box box{part.x0, part.y0, part.x1, part.y1};
+        switch (CutBox(box, cut)) {
+        case Cut::Gone:
+            CITRA_FRAME_DUMP("  vk a part of {}x{} that was still in the image the surface left "
+                             "is overwritten: not fetched",
+                             part.x1 - part.x0, part.y1 - part.y0);
+            runtime.LetGoOf(part.from);
+            lazy_parts.erase(lazy_parts.begin() + i);
+            continue;
+        case Cut::Shrunk:
+            part.x0 = box.x0;
+            part.y0 = box.y0;
+            part.x1 = box.x1;
+            part.y1 = box.y1;
+            break;
+        default:
+            // (Untouched, or what is left is no rectangle: it stays whole and is fetched before
+            // the write, see NoteWritten)
+            break;
+        }
+        i++;
+    }
+}
+
+void Surface::TakeLazyParts(const Common::Rectangle<u32>* within) {
+    if (lazy_parts.empty()) {
+        return;
+    }
+    const Box wanted = within ? BoxOf(*within, GetScaledWidth(), GetScaledHeight())
+                              : Box{0, 0, GetScaledWidth(), GetScaledHeight()};
+    boost::container::small_vector<LazyPart, 8> taken;
+    for (std::size_t i = 0; i < lazy_parts.size();) {
+        const LazyPart& part = lazy_parts[i];
+        if (!wanted.Touches(Box{part.x0, part.y0, part.x1, part.y1})) {
+            i++;
+            continue;
+        }
+        taken.push_back(std::move(lazy_parts[i]));
+        lazy_parts.erase(lazy_parts.begin() + i);
+    }
+    if (taken.empty()) {
+        return;
+    }
+    runtime.renderpass_cache.EndRendering();
+    for (LazyPart& part : taken) {
+        const RecordParams params = {
+            .aspect = Aspect(),
+            .pipeline_flags = PipelineStageFlags(),
+            .src_access = AccessFlags(),
+            .dst_access = AccessFlags(),
+            .src_image = part.from->handle.image,
+            .dst_image = handles[current].image,
+        };
+        const vk::ImageSubresourceLayers layers = {
+            .aspectMask = Aspect(),
+            .mipLevel = 0,
+            .baseArrayLayer = 0,
+            .layerCount = 1,
+        };
+        boost::container::small_vector<vk::ImageCopy, 2> copies;
+        copies.push_back(vk::ImageCopy{
+            .srcSubresource = layers,
+            .srcOffset = {static_cast<s32>(part.x0), static_cast<s32>(part.y0), 0},
+            .dstSubresource = layers,
+            .dstOffset = {static_cast<s32>(part.x0), static_cast<s32>(part.y0), 0},
+            .extent = {part.x1 - part.x0, part.y1 - part.y0, 1},
+        });
+        CITRA_FRAME_DUMP("  vk a part of {}x{} at {},{} is fetched from the image the surface left",
+                         part.x1 - part.x0, part.y1 - part.y0, part.x0, part.y0);
+        RecordCopies(scheduler, params, std::move(copies));
+        Common::Hitches::NotePixelsMoved(Common::Hitches::PixelMove::Copy,
+                                         u64{part.x1 - part.x0} * (part.y1 - part.y0));
+        runtime.LetGoOf(part.from);
+    }
+}
+
+bool Surface::NoteOverwritten(const Common::Rectangle<u32>& rect) {
+    const Box box = BoxOf(rect, GetScaledWidth(), GetScaledHeight());
+    if (box.Empty()) {
+        return false;
+    }
+    if (!lazy_parts.empty()) {
+        CutLazyParts(box.x0, box.y0, box.x1, box.y1);
+    }
+    return HandOver(rect);
+}
+
+bool Surface::HandOver(const Common::Rectangle<u32>& rect) {
+    if (serial.value == 0 || !CanSwapForOverwrite() ||
+        (Common::TraceMarkers::Experiments5() & Common::TraceMarkers::LegacyDisplayCopies) != 0) {
+        return false;
+    }
+    const u64 waiting = runtime.PixelsOfBlitsReading(serial.value);
+    const u32 width = GetScaledWidth();
+    const u32 height = GetScaledHeight();
+    const Box box = BoxOf(rect, width, height);
+    // Only where a picture's worth is overwritten: what stays behind of the surface has to be
+    // fetched sooner or later, and for a small write that is more than the blit would move
+    if (waiting == 0 || box.Empty() || u64{box.x1 - box.x0} * (box.y1 - box.y0) * 2 < waiting) {
+        return false;
+    }
+    // An image to go on in: one the surface left that nothing needs any more, or a new one
+    std::shared_ptr<HeldImage> other;
+    for (const std::shared_ptr<HeldImage>& image : held_images) {
+        if (image->users == 0) {
+            other = image;
+            break;
+        }
+    }
+    const bool made = !other;
+    if (made) {
+        if (held_images.size() >= MAX_HELD_IMAGES) {
+            return false;
+        }
+        other = std::make_shared<HeldImage>(instance);
+        other->handle.Create(width, height, levels, texture_type, traits.native,
+                             vk::SampleCountFlagBits::e1, image_usage, image_flags, traits.aspect,
+                             image_format_list, {}, image_stencil_sampled);
+        other->slot = next_image_slot++;
+        if (next_image_slot == copy_slot) {
+            // (The numbers come round: nothing made for an earlier image must be taken for one
+            // of these)
+            next_image_slot = 1;
+            image_generation++;
+        }
+        held_images.push_back(other);
+    }
+    runtime.renderpass_cache.EndRendering();
+    // Whatever else waits to be read from the image or put into it goes first
+    runtime.CarryOutForHandOver(serial.value);
+    if (made) {
+        scheduler.Record([images = std::array{other->handle.image}, aspect = traits.aspect,
+                          write = WritesNewImages(traits.native)](vk::CommandBuffer cmdbuf) {
+            InitImages(cmdbuf, aspect, images,
+                       write ? std::span<const vk::Image>{images} : std::span<const vk::Image>{});
+        });
+    }
+
+    // What the surface holds outside the rectangle stays in the image it leaves until it is
+    // needed: the strips beside the rectangle over all the rows, and what is below and above
+    // it between them (the same pieces each time a game overwrites the same rectangle, so
+    // that those of the time before, where they still wait, stand for these).
+    CutLazyParts(box.x0, box.y0, box.x1, box.y1);
+    TakeLazyParts(&rect);
+    if (lazy_parts.size() + 4 > lazy_parts.capacity()) {
+        TakeLazyParts();
+    }
+    boost::container::static_vector<Box, 4> pieces;
+    if (box.x0 > 0) {
+        pieces.push_back(Box{0, 0, box.x0, height});
+    }
+    if (box.x1 < width) {
+        pieces.push_back(Box{box.x1, 0, width, height});
+    }
+    if (box.y0 > 0) {
+        pieces.push_back(Box{box.x0, 0, box.x1, box.y0});
+    }
+    if (box.y1 < height) {
+        pieces.push_back(Box{box.x0, box.y1, box.x1, height});
+    }
+    for (std::size_t i = 0; i < pieces.size();) {
+        const Box piece = pieces[i];
+        bool held_whole = false;
+        bool held_in_part = false;
+        for (const LazyPart& part : lazy_parts) {
+            const Box waiting{part.x0, part.y0, part.x1, part.y1};
+            if (waiting.Holds(piece)) {
+                held_whole = true;
+            } else if (waiting.Touches(piece)) {
+                held_in_part = true;
+            }
+        }
+        if (held_whole) {
+            // (It is still where the part that waits has it)
+            pieces.erase(pieces.begin() + i);
+            continue;
+        }
+        if (held_in_part) {
+            // (Fetched into the image that is left, which then has all of the piece)
+            const Common::Rectangle<u32> area{piece.x0, piece.y1, piece.x1, piece.y0};
+            TakeLazyParts(&area);
+        }
+        i++;
+    }
+
+    std::swap(handles[current], other->handle);
+    std::swap(image_slot, other->slot);
+    // (`other` is the image the surface was in from here on)
+    other->users = runtime.HoldBlitsReading(serial.value, other);
+    for (const Box& piece : pieces) {
+        lazy_parts.push_back(LazyPart{piece.x0, piece.y0, piece.x1, piece.y1, other});
+        other->users++;
+    }
+    // (The second image, see SwapForOverwrite, is as far from this one as can be told)
+    copy_differs_all = true;
+    CITRA_FRAME_DUMP("  vk the surface @{:08X} leaves its image to {} blits that wait and goes on "
+                     "in {} one: {}x{} at {},{} is overwritten, {} parts stay behind",
+                     addr, other->users - static_cast<u32>(pieces.size()),
+                     made ? "a new" : "another", box.x1 - box.x0, box.y1 - box.y0, box.x0, box.y0,
+                     pieces.size());
+    return true;
+}
+
+void Surface::DropHeldImages() {
+    if (held_images.empty() && lazy_parts.empty()) {
+        return;
+    }
+    TakeLazyParts();
+    if (serial.value != 0) {
+        runtime.CarryOutHeldBlits(serial.value);
+    }
+    for (std::shared_ptr<HeldImage>& image : held_images) {
+        if (image->handle) {
+            runtime.Retire(std::move(image->handle));
+        }
+    }
+    held_images.clear();
+}
+
 void Surface::RetireForNewImages(Type type) {
     // The framebuffer of the multisampled image is for the one it resolves into as well
     Handle& multisampled = handles[Type::MultiSampled];
@@ -2235,6 +2741,9 @@ void Surface::RetireForNewImages(Type type) {
 }
 
 void Surface::RemakeImages() {
+    runtime.NoteRead(*this);
+    // (The images it left are of the old kind too)
+    DropHeldImages();
     // The second image holds nothing that lasts: it is made again when it is needed
     RetireForNewImages(Type::Copy);
     for (const Type type : {Type::Base, Type::Scaled}) {
@@ -2511,6 +3020,7 @@ vk::ImageView Surface::SwapForOverwrite(const Common::Rectangle<u32>& rect) noex
     CITRA_FRAME_DUMP_GPU_TIME(scheduler, "copy of what is outside the rectangle");
 
     std::swap(handles[current], copy_handle);
+    std::swap(image_slot, copy_slot);
     swapped = !swapped;
     return ImageView(ViewType::Sample, Type::Copy);
 }
@@ -2658,6 +3168,11 @@ vk::ImageView Surface::ImageView(ViewType view_type, Type type) noexcept {
     if (serial.value != 0 && runtime.HasPendingBlits()) [[unlikely]] {
         runtime.CarryOutBlitsInto(serial.value);
     }
+    if (!lazy_parts.empty() && view_type != ViewType::Mip0) [[unlikely]] {
+        // What is sampled may be any of the surface. (Not for the view it is drawn to through:
+        // a draw says where it writes, NoteWritten.)
+        TakeLazyParts();
+    }
     auto& handle = handles[type == Type::Current ? current : type];
     if (auto image_view = handle.image_views[view_type]) {
         return image_view;
@@ -2743,6 +3258,7 @@ vk::Framebuffer Surface::Framebuffer(Type type) noexcept {
 }
 
 void Surface::BlitScale(const VideoCore::TextureBlit& blit, bool up_scale) {
+    runtime.NoteRead(*this);
     const bool is_depth_stencil = pixel_format == PixelFormat::D24S8;
     if (is_depth_stencil && !traits.blit_support) {
         LOG_WARNING(Render_Vulkan, "Depth scale unsupported by hardware");
@@ -2869,7 +3385,9 @@ Framebuffer::Framebuffer(TextureRuntime& runtime, const VideoCore::FramebufferPa
         width = std::min(width, extent.width);
         height = std::min(height, extent.height);
         formats[index] = surface->pixel_format;
-        images[index] = surface->Image();
+        // (As it is: a draw says what it writes and reads of its targets, see
+        // RasterizerVulkan::Draw, and making a framebuffer reads nothing)
+        images[index] = surface->RawImage();
         aspects[index] = surface->Aspect();
         image_views[index] = surface->FramebufferView();
     };
@@ -2909,7 +3427,9 @@ Framebuffer::Framebuffer(TextureRuntime& runtime, const VideoCore::FramebufferPa
                 attachments[num_attachments++] = image_views[3];
             }
         }
-        render_pass = renderpass_cache.GetRenderpass(formats[0], formats[1], false, sample_count);
+        // (For a colour surface that is read in place, the passes that have it as an input)
+        render_pass = renderpass_cache.GetRenderpass(formats[0], formats[1], false, sample_count,
+                                                     color_input);
     }
 
     const vk::FramebufferCreateInfo framebuffer_info = {

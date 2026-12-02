@@ -74,6 +74,8 @@ struct RasterizerVulkan::HeldDraw {
     IndexBinding index{};
     u32 stream_offset{};
     u32 stream_count{};
+    /// Its shader reads the colour attachment at the pixel it writes to
+    bool reads_target{};
 };
 
 struct RasterizerVulkan::DepthFirst {
@@ -1153,15 +1155,24 @@ bool RasterizerVulkan::AccelerateDrawBatchInternal(bool is_indexed) {
         .is_indexed = is_indexed,
     };
     draw.index = index_binding;
+    draw.reads_target = own_pixel != 0;
     KeepPassOpen();
     HoldOrRecord(draw);
     return true;
+}
+
+void RasterizerVulkan::TellDrawReads() {
+    if (draw_reads_known) {
+        renderpass_cache.NoteDrawReads(
+            std::span<const vk::Image>{draw_reads.data(), draw_reads.size()});
+    }
 }
 
 void RasterizerVulkan::KeepPassOpen() {
     if (renderpass_cache.OpenFramebuffer() != 0 || !draw_framebuffer) {
         return;
     }
+    TellDrawReads();
     // (With what is there: whatever the draw was going to overwrite at the pass's beginning,
     // the draws before it in the pass that has ended have drawn there since)
     renderpass_cache.BeginRendering(draw_framebuffer, draw_area, false, false);
@@ -1291,6 +1302,10 @@ bool RasterizerVulkan::MakeDepthFirst(HeldDraw& draw) {
 }
 
 void RasterizerVulkan::RecordHeld(const HeldDraw& draw, bool first) {
+    if (draw.reads_target && !first) {
+        // What the draws before it wrote to the colour attachment has to be there for it
+        renderpass_cache.RecordColorInputBarrier();
+    }
     pipeline_cache.BindFound(first ? draw.first_pipeline : draw.pipeline,
                              first ? draw.first_info : draw.info, draw.bindings,
                              draw.accelerated ? draw.params.vertex_count : draw.stream_count);
@@ -1790,6 +1805,12 @@ bool RasterizerVulkan::RestoreListResult(u32 slot, const Common::Rectangle<s32>&
         };
         return runtime.CopyTextures(image, res_cache.GetSurface(id), copy);
     };
+    if (framebuffer->color_level == 0) {
+        // All of the colour there is replaced: a target whose picture waits to be copied out
+        // leaves its image to that copy (Surface::HandOver). Only the surfaces' numbers are
+        // used of the framebuffer from here on.
+        runtime.NoteAreaOverwritten(res_cache.GetSurface(framebuffer->color_id), rect);
+    }
     if (!put_back(framebuffer->color_id, framebuffer->color_level, *kept.color)) {
         return false;
     }
@@ -1875,6 +1896,8 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
     // Getting the target ready brings to it what the game filled its memory with. That is
     // held back until the render pass begins, which can then clear instead of load.
     renderpass_cache.SetClearDeferral(true);
+    // (Whatever of that ends the pass that is open: this draw goes on where that pass was)
+    renderpass_cache.NoteDrawGetsReady(same_target);
     // A draw that replaces depth and stencil in all of its viewport needs nothing of what the
     // depth buffer held there, which can be costly to bring (RasterizerCache::ValidateSurface)
     const bool depth_overwritten =
@@ -1953,10 +1976,24 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
                 area.right = std::min(area.right, scissor.right);
                 area.top = std::min(area.top, scissor.top);
             }
-            if (area.right > area.left && area.top > area.bottom &&
-                DrawAsDepthClear(framebuffer, area, *draw_vertex_depth, *stencil_value, colour)) {
-                renderpass_cache.SetClearDeferral(false);
-                return true;
+            if (area.right > area.left && area.top > area.bottom) {
+                if (colour && framebuffer->color_id) {
+                    // All of the colour there is replaced: a target whose picture waits to be
+                    // copied out leaves its image to that copy and goes on in another
+                    // (Surface::HandOver), before anything of the clear is recorded
+                    runtime.NoteAreaOverwritten(
+                        res_cache.GetSurface(framebuffer->color_id),
+                        Common::Rectangle<u32>{
+                            static_cast<u32>(area.left), static_cast<u32>(area.top),
+                            static_cast<u32>(area.right), static_cast<u32>(area.bottom)});
+                    framebuffer = fb_helper.Refresh();
+                    draw_framebuffer = framebuffer;
+                }
+                if (DrawAsDepthClear(framebuffer, area, *draw_vertex_depth, *stencil_value,
+                                     colour)) {
+                    renderpass_cache.SetClearDeferral(false);
+                    return true;
+                }
             }
         }
     }
@@ -1984,6 +2021,18 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
                 area.top = std::min(area.top, scissor.top);
             }
             if (area.right > area.left && area.top > area.bottom) {
+                if (framebuffer->color_id) {
+                    Surface& color_target = res_cache.GetSurface(framebuffer->color_id);
+                    const Common::Rectangle<u32> cleared{
+                        static_cast<u32>(area.left), static_cast<u32>(area.top),
+                        static_cast<u32>(area.right), static_cast<u32>(area.bottom)};
+                    // (As above; and what still waits to be read from the target is read before
+                    // the clear, which nothing said of this way of clearing)
+                    runtime.NoteAreaOverwritten(color_target, cleared);
+                    color_target.NoteWritten(cleared);
+                    framebuffer = fb_helper.Refresh();
+                    draw_framebuffer = framebuffer;
+                }
                 DrawAsClear(framebuffer, draw_rect, area, *colour);
                 renderpass_cache.SetClearDeferral(false);
                 return true;
@@ -1998,9 +2047,52 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
         runtime.CarryOutBlitsInto(res_cache.GetSurface(framebuffer->depth_id).SerialIfAny());
     }
 
+    // A draw that takes its colour target as a texture, at the pixel each fragment is written
+    // to: a filter over the picture done in place (Monster Hunter 4 Ultimate runs three of them
+    // a frame over the target both its screens are drawn into). Its shader reads the pixel
+    // from the framebuffer, which a GPU that renders in tiles has at hand, and the draw stays
+    // in the pass with what was drawn before it and what comes after. Otherwise the target
+    // has to be in a second image for the draw to sample the first: the pass ends and is
+    // stored, what the draw does not cover is copied across, and the next pass loads again.
+    // The target is drawn as one that is read like this from here on (its passes have the
+    // colour attachment as an input, and the pipelines of all draws into it are made for such
+    // passes), until no draw has done so for a while. Off with `debug.azahar.experiment5`
+    // 262144.
+    u32 own_pixel_units = 0;
+    if (framebuffer->color_id && !shadow_rendering) {
+        Surface& color_target = res_cache.GetSurface(framebuffer->color_id);
+        const u32 frame = static_cast<u32>(frame_count);
+        if (draw_own_pixel_units != 0 && write_color_fb && framebuffer->Samples() == 1 &&
+            framebuffer->color_level == 0 &&
+            (Common::TraceMarkers::Experiments5() & Common::TraceMarkers::LegacyOwnPixelSwaps) ==
+                0 &&
+            color_target.MakeReadInPlace()) {
+            if (!color_target.read_in_place) {
+                LOG_INFO(Render_Vulkan,
+                         "Target {:08X} is read by draws into it at their own pixels: from the "
+                         "framebuffer from here on",
+                         color_target.addr);
+            }
+            color_target.read_in_place = true;
+            color_target.read_in_place_frame = frame;
+            own_pixel_units = draw_own_pixel_units;
+        } else if (color_target.read_in_place &&
+                   frame - color_target.read_in_place_frame > READ_IN_PLACE_FRAMES) {
+            color_target.read_in_place = false;
+        }
+        // (For the target as it is now: other images, or passes of the other kind)
+        framebuffer = fb_helper.Refresh();
+        draw_framebuffer = framebuffer;
+    }
+
     pipeline_info.state.attachments.color = framebuffer->Format(SurfaceType::Color);
     pipeline_info.state.attachments.depth = framebuffer->Format(SurfaceType::Depth);
     pipeline_info.state.attachments.sample_count = framebuffer->Samples();
+    pipeline_info.state.attachments.color_input =
+        framebuffer->color_input && framebuffer->Samples() == 1 &&
+                framebuffer->Format(SurfaceType::Color) != VideoCore::PixelFormat::Invalid
+            ? 1
+            : 0;
 
     // Update scissor uniforms
     const auto [scissor_x1, scissor_y2, scissor_x2, scissor_y1] = fb_helper.Scissor();
@@ -2015,10 +2107,15 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
     }
 
     // Sync and bind the texture surfaces
-    const bool overwrites_color = next_draw_overwrites_color && write_color_fb && !shadow_rendering;
+    bool overwrites_color = next_draw_overwrites_color && write_color_fb && !shadow_rendering;
     const bool overwrites_depth = next_draw_overwrites_depth && write_depth_fb && !shadow_rendering;
-    SyncTextureUnits(framebuffer, draw_rect, overwrites_color);
+    SyncTextureUnits(framebuffer, draw_rect, overwrites_color, own_pixel_units);
     framebuffer = fb_helper.Refresh();
+    draw_framebuffer = framebuffer;
+    if (own_pixel != 0) {
+        // (What it overwrites it reads first: a pass that begins with it loads the colour)
+        overwrites_color = false;
+    }
     SyncUtilityTextures(framebuffer);
     if (Common::Hitches::IsEnabled() && !regs.lighting.disable) [[unlikely]] {
         // Lights that add no colour, to see what leaving their lookups out would come to
@@ -2067,13 +2164,14 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
         fold_tables ? u64{lut_flat_zero} | (u64{lut_flat_one} << 32) : u64{0};
     if (site_matches && site->has_fs && site->fs_depth_from_viewport == depth_range.has_value() &&
         site->fs_host_scissor == host_scissor && site->fs_color_unused == color_unused &&
-        site->fs_rows_from_top == rows_from_top && site->fs_flat_tables == flat_tables) {
+        site->fs_rows_from_top == rows_from_top && site->fs_own_pixel == own_pixel &&
+        site->fs_flat_tables == flat_tables) {
         pipeline_cache.RestoreShader(ProgramType::FS, site->fs);
     } else {
         pipeline_cache.UseFragmentShader(regs, user_config, depth_range.has_value(), host_scissor,
                                          color_unused, rows_from_top,
                                          static_cast<u32>(flat_tables),
-                                         static_cast<u32>(flat_tables >> 32));
+                                         static_cast<u32>(flat_tables >> 32), own_pixel);
         if (site) {
             site->fs = pipeline_cache.ChosenFor(ProgramType::FS);
             site->has_fs = true;
@@ -2081,6 +2179,7 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
             site->fs_host_scissor = host_scissor;
             site->fs_color_unused = color_unused;
             site->fs_rows_from_top = static_cast<u8>(rows_from_top);
+            site->fs_own_pixel = static_cast<u8>(own_pixel);
             site->fs_flat_tables = flat_tables;
         }
     }
@@ -2096,6 +2195,7 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
                                        static_cast<u32>(flat_tables >> 32));
             fs.framebuffer.depth_from_viewport.Assign(depth_range.has_value());
             fs.texture.rows_from_top.Assign(rows_from_top);
+            fs.texture.own_pixel.Assign(own_pixel);
             if (host_scissor && fs.framebuffer.scissor_test_mode ==
                                     Pica::RasterizerRegs::ScissorMode::Include) {
                 fs.framebuffer.scissor_test_mode.Assign(
@@ -2159,6 +2259,7 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
     }
     // The draw is confined to that rectangle. If it overwrites all of it and a render pass
     // begins with it, there is nothing in the rectangle for the pass to load.
+    TellDrawReads();
     renderpass_cache.BeginRendering(framebuffer, draw_rect, overwrites_color, overwrites_depth);
     renderpass_cache.SetClearDeferral(false);
 
@@ -2248,6 +2349,7 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
         draw.bindings = pipeline_cache.CurrentBindings();
         draw.stream_offset = static_cast<u32>(offset);
         draw.stream_count = vertex_count;
+        draw.reads_target = own_pixel != 0;
         if (draw.pipeline) {
             KeepPassOpen();
             HoldOrRecord(draw);
@@ -2265,7 +2367,9 @@ void RasterizerVulkan::DrawAsClear(const Framebuffer* framebuffer,
                                    const std::array<u8, 4>& colour) {
     // (Draws of the pass that are held back come before it)
     FlushHeldDraws();
-    // (As a draw would: a pass that begins here does not load the colour it overwrites)
+    // (As a draw would: a pass that begins here does not load the colour it overwrites. It
+    // samples nothing.)
+    renderpass_cache.NoteDrawReads({});
     renderpass_cache.BeginRendering(framebuffer, draw_rect, true, false);
     const vk::ClearAttachment attachment = {
         .aspectMask = vk::ImageAspectFlagBits::eColor,
@@ -2376,6 +2480,7 @@ bool RasterizerVulkan::DrawAsDepthClear(const Framebuffer* framebuffer,
     const Common::Rectangle<u32> pass_rect{static_cast<u32>(core.left), static_cast<u32>(core.top),
                                            static_cast<u32>(core.right),
                                            static_cast<u32>(core.bottom)};
+    renderpass_cache.NoteDrawReads({});
     renderpass_cache.BeginRendering(framebuffer, pass_rect, false, false);
     CITRA_FRAME_DUMP("  vk draw done as the clears its pass begins with: depth {} stencil {:02X} "
                      "colour {} over {}x{} at {},{}, {} strips beyond it cleared first",
@@ -2391,7 +2496,7 @@ bool RasterizerVulkan::DrawAsDepthClear(const Framebuffer* framebuffer,
 
 void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
                                         const Common::Rectangle<u32>& draw_rect,
-                                        bool overwrites_color) {
+                                        bool overwrites_color, u32 own_pixel_units) {
     using TextureType = Pica::TexturingRegs::TextureConfig::TextureType;
     // The view the colour surface is drawn to through, before and after it changed images
     const vk::ImageView color_view = framebuffer->ImageView(SurfaceType::Color);
@@ -2405,6 +2510,16 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
 
     const auto pica_textures = regs.texturing.GetTextures();
     rows_from_top = 0;
+    own_pixel = 0;
+    draw_reads.clear();
+    // (The image a surface is in when the draw samples it; a cube's faces are not gathered)
+    const auto reads = [this](const Surface& surface) {
+        if (draw_reads.size() == draw_reads.capacity()) {
+            draw_reads_known = false;
+        } else {
+            draw_reads.push_back(surface.RawImage());
+        }
+    };
 
     // What each binding of the set is to hold is gathered first. Most draws ask for what the
     // draw before them had, and then that draw's set is used again instead of a new one being
@@ -2415,6 +2530,7 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
                                      pica_textures[0].config.type == TextureType::TextureCube);
     std::array<TextureBinding, 4> wanted{};
     bool reusable = !cube;
+    draw_reads_known = !cube;
     vk::DescriptorSet texture_set{};
     if (cube) {
         texture_set = pipeline_cache.Acquire(DescriptorHeapType::Texture);
@@ -2481,6 +2597,7 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
                 Sampler& sampler = res_cache.GetSampler(texture.config, true);
                 surface.flags |= VideoCore::SurfaceFlagBits::ShadowSource;
                 bind(texture_index, surface.StorageView(), sampler.Handle());
+                reads(surface);
                 continue;
             }
             case TextureType::ShadowCube: {
@@ -2553,6 +2670,21 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
             texture_view = swapped_sample_view;
         } else if (surface_view != color_view) {
             texture_view = surface.ImageView();
+        } else if (((own_pixel_units >> texture_index) & 1) != 0) {
+            // The draw takes what it draws to, at the pixel each fragment is written to: its
+            // shader reads the framebuffer for this unit (FSConfig's own_pixel) and samples
+            // nothing, so nothing of the target is bound
+            CITRA_FRAME_DUMP("  vk tex{} is the colour target at the fragment's own pixel: read "
+                             "from the framebuffer",
+                             texture_index);
+            own_pixel |= 1u << texture_index;
+            if (instance.IsNullDescriptorSupported()) {
+                bind(texture_index, vk::ImageView{}, sampler.Handle());
+            } else {
+                Surface& null_surface = res_cache.GetSurface(VideoCore::NULL_SURFACE_ID);
+                bind(texture_index, null_surface.ImageView(), sampler.Handle());
+            }
+            continue;
         } else if (may_swap && surface.CanSwapForOverwrite()) {
             // The draw samples what it draws to and leaves nothing of it in the rectangle it
             // is confined to: a full-screen effect done in place. Instead of copying all of
@@ -2570,6 +2702,7 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
             texture_view = surface.CopyImageView();
         }
         bind(texture_index, texture_view, sampler.Handle());
+        reads(surface);
     }
 
     if ((pipeline_info.state.blending.rgb_blend_emulation ||
@@ -2621,6 +2754,10 @@ void RasterizerVulkan::SyncUtilityTextures(const Framebuffer* framebuffer) {
             Surface& null_surface = res_cache.GetSurface(VideoCore::NULL_SURFACE_ID);
             update_queue.AddStorageImage(utility_set, 0, null_surface.StorageView());
         }
+    }
+    if (own_pixel != 0) {
+        // The colour attachment, for a shader that reads the pixel it writes to
+        update_queue.AddInputAttachment(utility_set, 2, framebuffer->ImageView(SurfaceType::Color));
     }
 }
 
@@ -2800,6 +2937,22 @@ bool RasterizerVulkan::AccelerateDisplay(const Pica::FramebufferConfig& config,
     }
 
     Surface& src_surface = res_cache.GetSurface(src_surface_id);
+    if (const auto shown = runtime.ShownThroughBlit(src_surface, src_rect)) {
+        // The picture is still where it was rendered, and the copy of it into this buffer
+        // still waits: shown from there (TextureRuntime::ShownThroughBlit)
+        const auto& rect = shown->rect;
+        const f32 width = static_cast<f32>(shown->width);
+        const f32 height = static_cast<f32>(shown->height);
+        screen_info.texcoords = Common::Rectangle<f32>(
+            static_cast<f32>(rect.bottom) / height, static_cast<f32>(rect.left) / width,
+            static_cast<f32>(rect.top) / height, static_cast<f32>(rect.right) / width);
+        screen_info.image_view = shown->view;
+        screen_info.image_width = shown->width;
+        screen_info.image_height = shown->height;
+        screen_info.image = shown->image;
+        screen_info.format = shown->format;
+        return true;
+    }
     const u32 scaled_width = src_surface.GetScaledWidth();
     const u32 scaled_height = src_surface.GetScaledHeight();
 

@@ -534,6 +534,21 @@ enum Experiment5 : std::uint32_t {
     /// draws, as before, not by a worker with the draw left out meanwhile
     /// (Vulkan::ShaderDiskCache::UseProgrammableVertexShader)
     VertexSourcesWhileDrawing = 65536,
+    /// Vulkan: every render pass stores its depth and stencil, as before, also where the passes
+    /// before it in the same place left theirs unread (Vulkan::RenderManager::DepthUse)
+    LegacyDepthStores = 131072,
+    /// Vulkan: a draw that reads its own target at the pixel it writes moves the target to its
+    /// second image, as before, and does not read the pixel from the pass it is drawn in
+    /// (Vulkan::RasterizerVulkan::SyncTextureUnits)
+    LegacyOwnPixelSwaps = 262144,
+    /// Vulkan: a render pass ends where the game turns to another target, as before, also where
+    /// it comes back to it with nothing in between that has to do with it
+    /// (Vulkan::RenderManager::SuspendedPass)
+    LegacyPassOrder = 524288,
+    /// Vulkan: a screen is shown from the copy its display transfer makes, as before, not from
+    /// the image the transfer reads (Vulkan::Surface::HandOver,
+    /// Vulkan::TextureRuntime::ShownThroughBlit)
+    LegacyDisplayCopies = 1048576,
 };
 
 /// A hold-up of the emulation asked for through `debug.azahar.stall`, as

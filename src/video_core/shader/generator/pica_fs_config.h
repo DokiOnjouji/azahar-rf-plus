@@ -203,6 +203,12 @@ struct TextureConfig {
         /// Set by the renderer from the surface it binds, not from the registers; the shader
         /// turns t over for those units only.
         BitField<21, 3, u32> rows_from_top;
+        /// A bit for each texture unit whose texture is the colour buffer the draw goes into,
+        /// taken at the very pixel each fragment is written to (a filter over the picture done
+        /// in place). Set by the Vulkan renderer for draws it has told so of
+        /// (VideoCore::RasterizerInterface::NoteDrawReadsOwnPixel): the shader reads the pixel
+        /// from the framebuffer for those units and samples no texture.
+        BitField<24, 3, u32> own_pixel;
     };
     std::array<TextureBorder, 3> texture_border_color{};
     std::array<TevStageConfigRaw, 6> tev_stages{};
@@ -232,23 +238,22 @@ struct TextureConfig {
         constexpr u64 STRUCT_VERSION = 0;
 
         using T = TextureConfig;
-        return Common::HashCombine(STRUCT_VERSION,
+        return Common::HashCombine(
+            STRUCT_VERSION,
 
-                                   // layout
-                                   LAYOUT_HASH,
+            // layout
+            LAYOUT_HASH,
 
-                                   // fields
-                                   FIELD_HASH(texture0_type), FIELD_HASH(texture2_use_coord1),
-                                   FIELD_HASH(combiner_buffer_input), FIELD_HASH(fog_mode),
-                                   FIELD_HASH(fog_flip), FIELD_HASH(shadow_texture_orthographic),
-                                   FIELD_HASH(single_level), FIELD_HASH(hardware_lod),
-                                   FIELD_HASH(rows_from_top),
-                                   FIELD_HASH(texture_border_color), FIELD_HASH(tev_stages),
-                                   FIELD_HASH(requested_wrap),
+            // fields
+            FIELD_HASH(texture0_type), FIELD_HASH(texture2_use_coord1),
+            FIELD_HASH(combiner_buffer_input), FIELD_HASH(fog_mode), FIELD_HASH(fog_flip),
+            FIELD_HASH(shadow_texture_orthographic), FIELD_HASH(single_level),
+            FIELD_HASH(hardware_lod), FIELD_HASH(rows_from_top), FIELD_HASH(own_pixel),
+            FIELD_HASH(texture_border_color), FIELD_HASH(tev_stages), FIELD_HASH(requested_wrap),
 
-                                   // nested layout
-                                   TextureBorder::StructHash(), TevStageConfigRaw::StructHash(),
-                                   TextureWrap::StructHash());
+            // nested layout
+            TextureBorder::StructHash(), TevStageConfigRaw::StructHash(),
+            TextureWrap::StructHash());
     }
 };
 static_assert(std::has_unique_object_representations_v<TextureConfig>);

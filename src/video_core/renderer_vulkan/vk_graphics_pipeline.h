@@ -224,6 +224,10 @@ struct AttachmentInfo {
     VideoCore::PixelFormat color;
     VideoCore::PixelFormat depth;
     u8 sample_count;
+    /// The pipeline is for passes whose colour attachment is an input of their subpass as
+    /// well: every draw into a target that draws read at their own pixel, see
+    /// RenderManager::GetRenderpass
+    u8 color_input;
 
     static consteval u64 StructHash() {
         constexpr u64 STRUCT_VERSION = 0;
@@ -235,7 +239,8 @@ struct AttachmentInfo {
                                    LAYOUT_HASH,
 
                                    // fields
-                                   FIELD_HASH(color), FIELD_HASH(depth), FIELD_HASH(sample_count));
+                                   FIELD_HASH(color), FIELD_HASH(depth), FIELD_HASH(sample_count),
+                                   FIELD_HASH(color_input));
     }
 };
 static_assert(std::is_trivial_v<AttachmentInfo>);

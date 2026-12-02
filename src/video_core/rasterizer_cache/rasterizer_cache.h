@@ -1133,6 +1133,8 @@ FramebufferParams RasterizerCache<T>::WithCurrentImages(FramebufferParams fb_par
     if (fb_params.color_id) {
         const Surface& color_surface = slot_surfaces[fb_params.color_id];
         fb_params.color_swapped = color_surface.swapped;
+        fb_params.color_input = color_surface.read_in_place && !fb_params.shadow_rendering;
+        fb_params.color_slot = color_surface.image_slot;
         fb_params.color_generation = color_surface.image_generation;
     }
     if (fb_params.depth_id) {

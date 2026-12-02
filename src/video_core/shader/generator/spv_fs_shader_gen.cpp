@@ -1111,6 +1111,20 @@ void FragmentModule::DefineTexSampler(u32 texture_unit) {
         return;
     }
 
+    if (((config.texture.own_pixel >> texture_unit) & 1) != 0) {
+        // The texture is the colour buffer the draw goes into and the coordinates name the
+        // texel the fragment is written to: what the framebuffer holds there, with no texture
+        // sampled (the renderer has made sure of both)
+        relaxed = half_combiners;
+        const Id own{Marked(
+            vec_ids.Get(4),
+            OpImageRead(vec_ids.Get(4), OpLoad(own_color_type_id, own_color_id), ConstS32(0, 0)))};
+        relaxed = false;
+        OpReturnValue(own);
+        OpFunctionEnd();
+        return;
+    }
+
     const Id border_label{OpLabel()};
     const Id not_border_label{OpLabel()};
 
@@ -2012,6 +2026,14 @@ void FragmentModule::DefineInterface() {
     tex0_id = DefineUniformConst(TypeSampledImage(tex0_type), 1, 0);
     tex1_id = DefineUniformConst(TypeSampledImage(image2d_id), 1, 1);
     tex2_id = DefineUniformConst(TypeSampledImage(image2d_id), 1, 2);
+    if (config.texture.own_pixel != 0) {
+        // The colour attachment of the pass, read where the fragment is
+        AddCapability(spv::Capability::InputAttachment);
+        own_color_type_id =
+            TypeImage(f32_id, spv::Dim::SubpassData, 0, 0, 0, 2, spv::ImageFormat::Unknown);
+        own_color_id = DefineUniformConst(own_color_type_id, 2, 2);
+        Decorate(own_color_id, spv::Decoration::InputAttachmentIndex, 0u);
+    }
 
     // Define built-ins
     gl_frag_coord_id = DefineVar(vec_ids.Get(4), spv::StorageClass::Input);

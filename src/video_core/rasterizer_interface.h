@@ -100,6 +100,14 @@ public:
     /// all of its area. Said again, with none, after it.
     virtual void NoteDrawVertexDepth([[maybe_unused]] const std::optional<float>& depth) {}
 
+    /// A bit for each texture unit of the draw that comes next whose texture is the colour
+    /// buffer the draw goes into, as a 2D image of its size, with coordinates that take at every
+    /// pixel the texel that pixel is: a filter over the picture done in place. A renderer can
+    /// then read the pixel from the framebuffer where it would have to keep a second image of
+    /// the target to sample. None if any unit takes that buffer otherwise. Said again, with
+    /// none, after the draw.
+    virtual void NoteDrawReadsOwnPixel([[maybe_unused]] u32 units) {}
+
     /// Whether the two below do anything: a command list sent again unchanged then need not
     /// be drawn again (Pica::PicaCore::ProcessCmdList)
     virtual bool KeepsListResults() const {

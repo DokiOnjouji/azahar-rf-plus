@@ -43,6 +43,28 @@ void DescriptorUpdateQueue::AddStorageImage(vk::DescriptorSet target, u8 binding
     };
 }
 
+void DescriptorUpdateQueue::AddInputAttachment(vk::DescriptorSet target, u8 binding,
+                                               vk::ImageView image_view,
+                                               vk::ImageLayout image_layout) {
+    if (descriptor_write_end >= descriptor_write_max) [[unlikely]] {
+        Flush();
+    }
+
+    auto& image_info = descriptor_infos[descriptor_write_end].image_info;
+    image_info.sampler = VK_NULL_HANDLE;
+    image_info.imageView = image_view;
+    image_info.imageLayout = image_layout;
+
+    descriptor_writes[descriptor_write_end++] = vk::WriteDescriptorSet{
+        .dstSet = target,
+        .dstBinding = binding,
+        .dstArrayElement = 0,
+        .descriptorCount = 1,
+        .descriptorType = vk::DescriptorType::eInputAttachment,
+        .pImageInfo = &image_info,
+    };
+}
+
 void DescriptorUpdateQueue::AddImageSampler(vk::DescriptorSet target, u8 binding, u8 array_index,
                                             vk::ImageView image_view, vk::Sampler sampler,
                                             vk::ImageLayout image_layout) {

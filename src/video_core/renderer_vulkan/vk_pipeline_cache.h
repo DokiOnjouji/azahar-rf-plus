@@ -147,9 +147,13 @@ public:
     /// compute it (see Pica::Shader::FSConfig::KeepDepthOnly)
     /// rows_from_top: a bit for each texture unit whose bound texture has its rows from the top
     /// (an ETC1 texture kept in its blocks); the shader turns t over for those units only
+    /// own_pixel: a bit for each texture unit that reads the colour target at the fragment's own
+    /// pixel; the shader reads the framebuffer for those (the pass has to have its colour
+    /// attachment as an input, see RenderManager)
     void UseFragmentShader(const Pica::RegsInternal& regs, const Pica::Shader::UserConfig& user,
                            bool depth_from_viewport, bool host_scissor, bool color_unused,
-                           u32 rows_from_top, u32 flat_zero = 0, u32 flat_one = 0);
+                           u32 rows_from_top, u32 flat_zero = 0, u32 flat_one = 0,
+                           u32 own_pixel = 0);
 
     /// Queries which channels need min/max blend emulation in the fragment shader
     void QueryBlendEmulation(const Pica::RegsInternal& regs, bool& rgb_emulation,

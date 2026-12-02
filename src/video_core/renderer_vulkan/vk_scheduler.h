@@ -253,11 +253,36 @@ public:
     template <typename T>
     void Record(T&& command) {
         recorded_since_submit = true;
+        if (holding) [[unlikely]] {
+            if (!held.back()->Record(command)) {
+                held.push_back(TakeChunk());
+                (void)held.back()->Record(command);
+            }
+            return;
+        }
         if (chunk->Record(command)) {
             return;
         }
         DispatchWork();
         (void)chunk->Record(command);
+    }
+
+    /// What is recorded from now on is held back, in order, until ReleaseHeld puts it behind
+    /// everything that was recorded outside of it: for a render pass whose beginning is only
+    /// known when it ends (RenderManager), and one that goes on after others that have nothing
+    /// to do with it. PauseHolding goes back to recording at once, with what is held kept;
+    /// ResumeHolding takes it up again. Each of these leaves the pipeline and the dynamic state
+    /// to be set anew by the next draw: what precedes it in the command buffer is not what was
+    /// recorded before it.
+    void BeginHolding();
+    void PauseHolding();
+    void ResumeHolding();
+    void ReleaseHeld();
+    [[nodiscard]] bool IsHolding() const noexcept {
+        return holding;
+    }
+    [[nodiscard]] bool HasHeld() const noexcept {
+        return !held.empty();
     }
 
     /// Marks the provided state as non dirty
@@ -398,8 +423,14 @@ private:
                          const vk::Semaphore* late_wait = nullptr);
 
     void AcquireNewChunk();
+    /// A chunk to record into, from the reserve if it has one
+    std::unique_ptr<CommandChunk> TakeChunk();
 
 private:
+    /// Chunks of commands that are held back (BeginHolding), in order, and whether what is
+    /// recorded now goes there
+    std::vector<std::unique_ptr<CommandChunk>> held;
+    bool holding{};
     std::unique_ptr<MasterSemaphore> master_semaphore;
     CommandPool command_pool;
     GpuTimeMeter gpu_time;

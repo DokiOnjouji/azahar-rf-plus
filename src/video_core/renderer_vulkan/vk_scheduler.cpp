@@ -8,6 +8,7 @@
 #include <mutex>
 #include <string>
 #include <utility>
+#include "common/assert.h"
 #include "common/hitch_tracker.h"
 #include "common/logging/log.h"
 #include "common/microprofile.h"
@@ -547,6 +548,8 @@ void Scheduler::SubmitExecution(vk::Semaphore signal_semaphore, vk::Semaphore wa
     is_submitting = true;
     on_submit();
     is_submitting = false;
+    // (What was held back is let go by whoever held it, as its render pass is ended above)
+    ReleaseHeld();
     // Only now: the next command buffer has none of the state that was set in this one.
     // What the callbacks record still goes into this one, and it may be draws (those the
     // rasterizer held back are recorded when their pass ends, and a submission ends it:
@@ -582,14 +585,80 @@ void Scheduler::SubmitExecution(vk::Semaphore signal_semaphore, vk::Semaphore wa
 }
 
 void Scheduler::AcquireNewChunk() {
+    chunk = TakeChunk();
+}
+
+std::unique_ptr<Scheduler::CommandChunk> Scheduler::TakeChunk() {
     std::scoped_lock lock{reserve_mutex};
     if (chunk_reserve.empty()) {
-        chunk = std::make_unique<CommandChunk>();
+        return std::make_unique<CommandChunk>();
+    }
+    std::unique_ptr<CommandChunk> taken = std::move(chunk_reserve.back());
+    chunk_reserve.pop_back();
+    return taken;
+}
+
+void Scheduler::BeginHolding() {
+    ASSERT(!holding && held.empty());
+    held.push_back(TakeChunk());
+    holding = true;
+    state = StateFlags::AllDirty;
+}
+
+void Scheduler::PauseHolding() {
+    ASSERT(holding);
+    holding = false;
+    state = StateFlags::AllDirty;
+}
+
+void Scheduler::ResumeHolding() {
+    ASSERT(!holding && !held.empty());
+    holding = true;
+    state = StateFlags::AllDirty;
+}
+
+void Scheduler::ReleaseHeld() {
+    holding = false;
+    if (held.empty()) {
         return;
     }
-
-    chunk = std::move(chunk_reserve.back());
-    chunk_reserve.pop_back();
+    state = StateFlags::AllDirty;
+    if (!use_worker_thread) {
+        for (std::unique_ptr<CommandChunk>& part : held) {
+            part->ExecuteAll(current_cmdbuf);
+            std::scoped_lock lock{reserve_mutex};
+            chunk_reserve.emplace_back(std::move(part));
+        }
+        held.clear();
+        return;
+    }
+    // (What the held draws bind is written first, as for any chunk that is sent on)
+    on_dispatch();
+    {
+        std::scoped_lock ql{queue_mutex};
+        if (!chunk->Empty()) {
+            work_queue.push(std::move(chunk));
+        }
+        for (std::unique_ptr<CommandChunk>& part : held) {
+            if (!part->Empty()) {
+                work_queue.push(std::move(part));
+            }
+        }
+    }
+    {
+        // (those that came to nothing go back)
+        std::scoped_lock lock{reserve_mutex};
+        for (std::unique_ptr<CommandChunk>& part : held) {
+            if (part) {
+                chunk_reserve.emplace_back(std::move(part));
+            }
+        }
+    }
+    held.clear();
+    event_cv.notify_all();
+    if (!chunk) {
+        AcquireNewChunk();
+    }
 }
 
 } // namespace Vulkan

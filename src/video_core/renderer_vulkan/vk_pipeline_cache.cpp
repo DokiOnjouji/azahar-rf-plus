@@ -236,10 +236,12 @@ constexpr std::array<vk::DescriptorSetLayoutBinding, 4> TEXTURE_BINDINGS = {{
      vk::ShaderStageFlagBits::eFragment}, // tex_color
 }};
 
-constexpr std::array<vk::DescriptorSetLayoutBinding, 2> UTILITY_BINDINGS = {{
+constexpr std::array<vk::DescriptorSetLayoutBinding, 3> UTILITY_BINDINGS = {{
     {0, vk::DescriptorType::eStorageImage, 1, vk::ShaderStageFlagBits::eFragment}, // shadow_buffer
     {1, vk::DescriptorType::eCombinedImageSampler, 1,
      vk::ShaderStageFlagBits::eFragment}, // tex_normal
+    // own_color: the colour attachment of the pass, for a shader that reads the pixel it writes
+    {2, vk::DescriptorType::eInputAttachment, 1, vk::ShaderStageFlagBits::eFragment},
 }};
 
 PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
@@ -1067,11 +1069,11 @@ void PipelineCache::UseFragmentShader(const Pica::RegsInternal& regs,
                                       const Pica::Shader::UserConfig& user,
                                       bool depth_from_viewport, bool host_scissor,
                                       bool color_unused, u32 rows_from_top, u32 flat_zero,
-                                      u32 flat_one) {
+                                      u32 flat_one, u32 own_pixel) {
 
     auto res = curr_disk_cache->UseFragmentShader(regs, user, depth_from_viewport, host_scissor,
-                                                  color_unused, rows_from_top, flat_zero,
-                                                  flat_one);
+                                                  color_unused, rows_from_top, flat_zero, flat_one,
+                                                  own_pixel);
 
     if (res.has_value()) {
         current_shaders[ProgramType::FS] = (*res).second;

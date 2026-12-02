@@ -112,6 +112,17 @@ public:
     /// sampled, flip this when the two change places: what was made for one image of the
     /// surface, a framebuffer for one, is not for the other.
     bool swapped{};
+    /// A render target that draws into it take as a texture at the pixel each fragment is
+    /// written to. A renderer that has such a draw read the framebuffer has what it draws this
+    /// target with made for that (its render passes, the pipelines of all draws into it), from
+    /// the first such draw until none has come for a while (read_in_place_frame: the frame of
+    /// the last one).
+    bool read_in_place{};
+    u32 read_in_place_frame{};
+    /// Which of its images the surface is in, for a renderer that has a surface change images
+    /// (one that hands the image a picture was drawn into over to whoever shows it and goes on
+    /// in another): what was made for one of them, a framebuffer for one, is not for the others
+    u8 image_slot{};
     /// Counts the times the surface was given other images than the ones it was in: what was
     /// made for the old ones, which are destroyed as soon as the GPU is done with them, is not
     /// for these. A framebuffer for one, and that goes for either of its surfaces.

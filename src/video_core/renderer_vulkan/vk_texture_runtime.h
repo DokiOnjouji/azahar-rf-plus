@@ -6,9 +6,12 @@
 
 #include <algorithm>
 #include <functional>
+#include <memory>
+#include <optional>
 #include <span>
 #include <utility>
 #include <vector>
+#include <boost/container/static_vector.hpp>
 #include "video_core/rasterizer_cache/framebuffer_base.h"
 #include "video_core/rasterizer_cache/rasterizer_cache_base.h"
 #include "video_core/rasterizer_cache/surface_base.h"
@@ -45,6 +48,8 @@ enum ViewType {
     Storage,
     Depth,
     Stencil,
+    /// As Sample, with alpha given as one: see Surface::RawSampleView
+    Opaque,
     Max,
 };
 
@@ -107,6 +112,17 @@ struct Handle {
     u32 height{};
     u32 levels{};
     u32 layers{};
+};
+
+/// An image a surface was in and has left: to a blit that waits to read it, see
+/// Surface::HandOver. The surface takes it back for another turn once nothing needs it.
+struct HeldImage {
+    explicit HeldImage(const Instance& instance) : handle{instance} {}
+    Handle handle;
+    /// The blits that wait to read it and the parts of the surface that are still in it only
+    u32 users{};
+    /// See VideoCore::SurfaceBase::image_slot
+    u8 slot{};
 };
 
 /**
@@ -254,6 +270,26 @@ public:
     /// The image of the surface with this number is about to change: what waits to be read
     /// from it is carried out
     void CarryOutBlitsFrom(u64 serial);
+    /// The images the surface with this number handed over (Surface::HandOver) are about to be
+    /// let go of: the blits that wait to read them are carried out
+    void CarryOutHeldBlits(u64 serial);
+    /// What is shown for a rectangle of a surface that a blit waits to fill from pixels of the
+    /// same size: the blit's source, with no blit. A game copies each finished picture into the
+    /// buffer the screen shows, a copy of every pixel that at a resolution scale is as large
+    /// as the picture is (Monster Hunter 4 Ultimate at seven times: 8.5 million pixels a
+    /// frame for its two screens, converted to 16 bits on the way). That copy waits as any
+    /// blit that fills a surface does, and whoever shows the buffer is given what the copy
+    /// would have read instead: the rectangle of the image the picture was rendered into.
+    struct ShownSource {
+        vk::ImageView view;
+        vk::Image image;
+        u32 width;
+        u32 height;
+        vk::Format format;
+        Common::Rectangle<u32> rect;
+    };
+    std::optional<ShownSource> ShownThroughBlit(const Surface& surface,
+                                                const Common::Rectangle<u32>& rect) const;
     /// All of the surface with this number is about to be overwritten, or it is gone
     void DropBlitInto(u64 serial);
     /// The cache took the surface out of use: nothing reads it any more
@@ -266,6 +302,10 @@ public:
     /// same queue and with the same barriers as for a target that is drawn to again without
     /// having been given up. Not while a blit that waits has yet to read from it.
     bool MayTakeOverNow(const Surface& surface) const;
+    /// What the image of the surface holds is about to be read otherwise than by a render pass
+    /// that draws into it: depth and stencil that a pass did not store is then missed
+    /// (RenderManager::NoteDepthRead)
+    void NoteRead(const Surface& surface);
     u64 NewSurfaceSerial() noexcept {
         return ++last_surface_serial;
     }
@@ -317,8 +357,26 @@ private:
         vk::AccessFlags src_access;
         vk::AccessFlags dst_access;
         VideoCore::TextureBlit blit;
+        /// The source image as whoever shows the destination samples it (ShownThroughBlit)
+        vk::ImageView src_view{};
+        u32 src_width{};
+        u32 src_height{};
+        vk::Format src_format{};
+        /// Set once the source surface has left the image to this blit (Surface::HandOver):
+        /// what the surface does from then on no longer concerns it
+        std::shared_ptr<HeldImage> held{};
     };
     std::vector<PendingBlit> pending_blits;
+    /// A blit that waited is done with or given up: the image it held is free for its surface
+    void LetGoOf(std::shared_ptr<HeldImage>& held);
+    /// The pixels the largest blit moves that waits to read the image the surface with this
+    /// number is in, or 0 if none waits
+    u64 PixelsOfBlitsReading(u64 serial) const;
+    /// The surface has left that image: the blits that wait to read it keep it. Returns how many.
+    u32 HoldBlitsReading(u64 serial, const std::shared_ptr<HeldImage>& held);
+    /// Before a surface changes images to hand one over: everything else that waits to be read
+    /// from its image or put into it is carried out
+    void CarryOutForHandOver(u64 serial);
     /// The copies that wait, see CopyWhenUsed: held like the blits, by the surfaces' numbers
     /// and the images they were in
     struct PendingCopy {
@@ -369,10 +427,15 @@ public:
         if (serial.value != 0 && runtime.HasPendingBlits()) [[unlikely]] {
             runtime.CarryOutBlitsInto(serial.value);
         }
+        if (!lazy_parts.empty()) [[unlikely]] {
+            // (Whoever asks for the image may read any of it)
+            const_cast<Surface*>(this)->TakeLazyParts();
+        }
         return handles[type == Type::Current ? current : type].image;
     }
 
     /// The image the surface is in, without carrying out a blit that waits to be put there
+    /// and without the parts of the surface that are still in an image it left (HandOver)
     vk::Image RawImage() const noexcept {
         return handles[current].image;
     }
@@ -442,6 +505,10 @@ public:
             runtime.CarryOutBlitsFrom(serial.value);
             runtime.CarryOutBlitsInto(serial.value);
         }
+        if (!lazy_parts.empty()) [[unlikely]] {
+            // (What is written in part is there in full first)
+            TakeLazyParts(&rect);
+        }
         if (copy_differs_all) {
             return;
         }
@@ -466,8 +533,44 @@ public:
             runtime.CarryOutBlitsFrom(serial.value);
             runtime.CarryOutBlitsInto(serial.value);
         }
+        if (!lazy_parts.empty()) [[unlikely]] {
+            TakeLazyParts();
+        }
         copy_differs_all = true;
     }
+
+    /// Every pixel of the rectangle (in pixels of the surface's image) is about to be
+    /// overwritten, at once or in pieces that are each told of with NoteWritten: what of it is
+    /// still in an image the surface left need not be fetched, and if blits wait to read the
+    /// image the surface is in, the surface leaves it to them and goes on in another
+    /// (HandOver). Views and framebuffers obtained before are then for the image it left.
+    /// Returns whether it changed images.
+    bool NoteOverwritten(const Common::Rectangle<u32>& rect);
+
+    /// The surface leaves the image it is in to the blits that wait to read it, and goes on in
+    /// another one of its own, of which every pixel of the rectangle is about to be
+    /// overwritten. A game that copies each finished picture out of its render target (see
+    /// TextureRuntime::ShownThroughBlit) draws the next one into the same target, which is when
+    /// such a copy had to be carried out at the latest. Now the image stays as it is for
+    /// whoever shows the picture, for as long as the copy would have been what is shown, and
+    /// comes back to the surface for another turn when the copy is given up (the next picture
+    /// is copied over it). What the surface holds outside the rectangle stays behind in the
+    /// image it left and is fetched from there when it is first needed (LazyPart): read, drawn
+    /// to in part, or asked for by whoever takes the surface's image; never, where it is
+    /// overwritten first. False if it cannot (a surface of more than one level or sample, no
+    /// blit waiting, every image it has in use by one). Off with `debug.azahar.experiment5`
+    /// 1048576.
+    bool HandOver(const Common::Rectangle<u32>& rect);
+
+    /// Fetches the parts of the surface that are still in an image it left: those that touch
+    /// the rectangle, or all of them. Ends the render pass if there are any.
+    void TakeLazyParts(const Common::Rectangle<u32>* within = nullptr);
+
+    /// The sample view of the image the surface is in, as ImageView gives it, without carrying
+    /// out or fetching anything. With `opaque` one that gives alpha as one whatever the image
+    /// holds: for showing the image in place of a copy of it in a format without alpha
+    /// (TextureRuntime::ShownThroughBlit), which would have had alpha one throughout.
+    vk::ImageView RawSampleView(bool opaque = false);
     /// Whether it makes a difference how small the rectangle given to NoteWritten is: not
     /// while the second image differs everywhere, or is not there
     bool TracksWritten() const noexcept {
@@ -522,6 +625,15 @@ public:
     /// pass. Views and framebuffers obtained before are for the old images. Returns whether
     /// images changed.
     bool MakeStencilSampleable();
+
+    /// For a render target that draws into it read at their own pixel (VideoCore::SurfaceBase::
+    /// read_in_place): gives the surface images that can be an input of a render pass, with what
+    /// the ones it had held, if it has none such yet. Surfaces are not created that way, as
+    /// what a driver makes of the usage is not known for all of them and few targets are ever
+    /// read like this. Ends the render pass if images change; views and framebuffers obtained
+    /// before are then for the old images. False for a surface that cannot be read so (more
+    /// than one level or sample, no colour, not in its own image).
+    bool MakeReadInPlace();
 
     /// Returns the R32 image view used for atomic load/store.
     vk::ImageView StorageView() noexcept {
@@ -613,6 +725,28 @@ public:
     u32 differs_y0{};
     u32 differs_x1{};
     u32 differs_y1{};
+
+    /// The images the surface left (HandOver) and those it has taken back and is free to go on
+    /// in, no more than MAX_HELD_IMAGES
+    static constexpr std::size_t MAX_HELD_IMAGES = 6;
+    std::vector<std::shared_ptr<HeldImage>> held_images;
+    /// A part of the surface (in pixels of its image, x0 < x1, y0 < y1) that is not in the image
+    /// the surface is in yet but in one it left
+    struct LazyPart {
+        u32 x0;
+        u32 y0;
+        u32 x1;
+        u32 y1;
+        std::shared_ptr<HeldImage> from;
+    };
+    boost::container::static_vector<LazyPart, 8> lazy_parts;
+    u8 next_image_slot{1};
+    /// The slot of the second image, see SwapForOverwrite
+    u8 copy_slot{255};
+    /// Leaves out of the parts that wait what the rectangle covers of them
+    void CutLazyParts(u32 x0, u32 y0, u32 x1, u32 y1);
+    /// Lets go of every image the surface left or took back: before its images are made anew
+    void DropHeldImages();
 };
 
 class Framebuffer : public VideoCore::FramebufferParams {

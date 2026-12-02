@@ -373,6 +373,10 @@ private:
     Id tex0_id{};
     Id tex1_id{};
     Id tex2_id{};
+    /// The colour attachment as an input of the subpass, and its type, where a unit reads the
+    /// fragment's own pixel (TextureConfig::own_pixel)
+    Id own_color_id{};
+    Id own_color_type_id{};
     Id texture_buffer_lut_lf_id{};
     Id texture_buffer_lut_rg_id{};
     Id texture_buffer_lut_rgba_id{};

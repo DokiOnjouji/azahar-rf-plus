@@ -495,6 +495,11 @@ private:
     /// all of them and exactly 0 or 1. Only looks at draws of two triangles at the most, whose
     /// vertices are shaded here to find out.
     std::optional<float> VertexDepthOfDraw(bool is_indexed);
+    /// See VideoCore::RasterizerInterface::NoteDrawReadsOwnPixel: the units of the draw about to
+    /// be carried out that take its colour buffer at the pixel each fragment is written to.
+    /// Only looks at draws of two triangles at the most, whose vertices are shaded here to find
+    /// out, and only where a unit has that buffer for its texture.
+    u32 OwnPixelUnitsOfDraw(bool is_indexed);
     /// See VideoCore::DrawFacts::OutputHash
     bool SmallDrawOutputHash(bool is_indexed, u64& hash);
 

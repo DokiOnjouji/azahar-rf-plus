@@ -678,9 +678,9 @@ bool GraphicsPipeline::Build(bool fail_on_compile_required, bool for_waiting_dra
         .pColorBlendState = &color_blending,
         .pDynamicState = &dynamic_info,
         .layout = pipeline_layout,
-        .renderPass = renderpass_cache.GetRenderpass(info.state.attachments.color,
-                                                     info.state.attachments.depth, false,
-                                                     info.state.attachments.sample_count),
+        .renderPass = renderpass_cache.GetRenderpass(
+            info.state.attachments.color, info.state.attachments.depth, false,
+            info.state.attachments.sample_count, info.state.attachments.color_input != 0),
     };
 
     if (fail_on_compile_required) {
