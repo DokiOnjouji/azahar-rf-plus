@@ -452,6 +452,36 @@ private:
     u32 stand_in_not_ready{};
     u32 stand_in_not_known{};
     u64 stand_in_logged_frame{};
+    /// A draw can be left out for its vertex stage too: the source of its vertex shader is still
+    /// being written, or the driver is not done with that stage, which the stand-in's pipeline
+    /// needs as much as the draw's own. Such a draw has its vertices shaded on the CPU for
+    /// those frames and is drawn with the pass-through vertex shader and the stand-in, as far
+    /// as this many vertices a frame go (a vertex shaded here costs the thread that draws; a new
+    /// vertex shader in the middle of a game brings a few draws, a new scene more than it is
+    /// worth holding the frame for).
+    static constexpr u32 STAND_IN_CPU_VERTICES_A_FRAME = 12000;
+    /// Vertices shaded on the CPU that way in the frame so far, and draws since the last line of
+    /// the log
+    u32 stand_in_cpu_vertices{};
+    u32 stand_in_cpu_draws{};
+    /// For the log, since its last line: such draws and their vertices, the time each took from
+    /// being handed over for shading to the next of its batch or to the batch's drawing (the
+    /// shading), the longest of those, the most of one frame, the batches not drawn for want of
+    /// their pipeline, and the time of drawing the triangles
+    std::chrono::steady_clock::time_point stand_in_cpu_started{};
+    u32 stand_in_cpu_taken{};
+    u32 stand_in_cpu_logged_vertices{};
+    u32 stand_in_cpu_not_drawn{};
+    double stand_in_cpu_shading_ms{};
+    double stand_in_cpu_longest_ms{};
+    double stand_in_cpu_frame_ms{};
+    double stand_in_cpu_worst_frame_ms{};
+    double stand_in_cpu_drawing_ms{};
+    /// The shading of the draw last taken ends here
+    void EndStandInCpuShading();
+    /// The triangles being gathered are of such a draw: they are drawn with the stand-in if its
+    /// pipeline is there at once, and left out if not, never waited for
+    bool stand_in_cpu_draw{};
 
     /// The pipeline of the draw being put together with the stand-in in the place of its
     /// fragment shader, if the stand-in knows the draw and that pipeline is there at once;
@@ -459,6 +489,13 @@ private:
     /// the fragment shader chosen; the caller puts back `own` when the draw is recorded.
     GraphicsPipeline* FindStandIn(PipelineInfo& info, PipelineCache::Bindings& bindings,
                                   PipelineCache::ChosenShader& own);
+    /// What the stand-in reads for the draw being put together, shaded at `rate`; nothing if it
+    /// does not know the draw
+    StandInEntry* StandInEntryOfDraw(u32 rate);
+    /// Whether a draw of so many vertices that is about to be left out for its vertex stage is
+    /// shaded on the CPU and drawn with the stand-in instead (stand_in_cpu_draw is then set, and
+    /// the caller has the draw shaded here)
+    bool StandInOnCpu(u32 vertices);
     /// How coarsely the draw being put together is shaded if the stand-in draws it: by the
     /// scale and the samples of its target (StandInShaderId)
     u32 StandInRateOfDraw() const;

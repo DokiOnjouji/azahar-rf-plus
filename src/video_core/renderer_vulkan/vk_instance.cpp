@@ -2,6 +2,7 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#include <chrono>
 #include <span>
 #include <boost/container/static_vector.hpp>
 #include <fmt/ranges.h>
@@ -9,8 +10,10 @@
 #include "common/assert.h"
 #include "common/diagnostics.h"
 #include "common/settings.h"
+#include "common/trace_markers.h"
 #include "core/frontend/emu_window.h"
 #include "video_core/custom_textures/custom_format.h"
+#include "video_core/renderer_vulkan/vk_image_memory.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 
@@ -173,6 +176,7 @@ Instance::Instance(Frontend::EmuWindow& window, u32 physical_device_index)
 }
 
 Instance::~Instance() {
+    delete image_memory;
     vmaDestroyAllocator(allocator);
 }
 
@@ -456,6 +460,10 @@ bool Instance::CreateDevice() {
                 own_driver_version = own_driver_version * 10 + static_cast<u32>(digit - '0');
             }
         }
+        // (What that driver says after its version, from v47 on)
+        own_pixel_reads_by_primitive =
+            own_driver_version != 0 &&
+            info.find(" feedback-by-primitive") != std::string_view::npos;
     }
 
     features = feature_chain.get().features;
@@ -565,11 +573,11 @@ bool Instance::CreateDevice() {
     // A pipeline whose fragments shade more than a pixel each: for the stand-in fragment
     // shader, which is drawn with for a few frames and costs several times what the shader it
     // stands in for does (Vulkan::StandIn). So far only tried with Turnip.
-    const bool shading_rate_feature =
-        is_turnip && feature_chain.get<vk::PhysicalDeviceFragmentShadingRateFeaturesKHR>()
-                         .pipelineFragmentShadingRate;
     const bool has_fragment_shading_rate =
-        shading_rate_feature && add_extension(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME);
+        is_turnip &&
+        feature_chain.get<vk::PhysicalDeviceFragmentShadingRateFeaturesKHR>()
+            .pipelineFragmentShadingRate &&
+        add_extension(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME);
 #ifdef CITRA_ENABLE_TRACE_MARKERS
     // For the timing log of pipeline builds: what the driver spent on each shader stage
     pipeline_creation_feedback = add_extension(VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME);
@@ -757,17 +765,6 @@ bool Instance::CreateDevice() {
         max_shading_rate_log2 = two ? (four ? 2 : 1) : 0;
     } else {
         device_chain.unlink<vk::PhysicalDeviceFragmentShadingRateFeaturesKHR>();
-        // The app's own Turnip says the GPU has the feature and does not list the extension:
-        // it is built for the Android version of the oldest devices it runs on, and Mesa leaves
-        // out what that version did not know. It takes the rate a pipeline is made with all the
-        // same (the rate is part of the pipeline's state, read whatever is enabled), and its
-        // rates are those its source gives: four by four for one sample, two by two up to
-        // four. Only with that driver, whose source we know.
-        if (shading_rate_feature && own_driver_version != 0) {
-            max_shading_rate_log2 = 2;
-            LOG_INFO(Render_Vulkan, "The shading rate of a pipeline is used without its extension: "
-                                    "the app's own driver takes it");
-        }
     }
 
 #undef PROP_GET
@@ -808,10 +805,33 @@ bool Instance::CreateDevice() {
 #endif
 }
 
+namespace {
+
+/// The driver's vkAllocateMemory for the allocator, with the long ones in the log: the kernel
+/// hands memory over at a few hundred megabytes a second, on the thread that asks
+VKAPI_ATTR VkResult VKAPI_CALL TimedAllocateMemory(VkDevice device,
+                                                   const VkMemoryAllocateInfo* info,
+                                                   const VkAllocationCallbacks* callbacks,
+                                                   VkDeviceMemory* memory) {
+    const auto start = std::chrono::steady_clock::now();
+    const VkResult result =
+        VULKAN_HPP_DEFAULT_DISPATCHER.vkAllocateMemory(device, info, callbacks, memory);
+    const double ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    if (ms >= 5.0) {
+        LOG_INFO(Render_Vulkan, "Memory: {:.1f} MiB from the driver for the allocator in {:.1f} ms",
+                 static_cast<double>(info->allocationSize) / (1024.0 * 1024.0), ms);
+    }
+    return result;
+}
+
+} // Anonymous namespace
+
 void Instance::CreateAllocator() {
     const VmaVulkanFunctions functions = {
         .vkGetInstanceProcAddr = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr,
         .vkGetDeviceProcAddr = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr,
+        .vkAllocateMemory = TimedAllocateMemory,
     };
 
     const VmaAllocatorCreateInfo allocator_info = {
@@ -825,6 +845,10 @@ void Instance::CreateAllocator() {
     const VkResult result = vmaCreateAllocator(&allocator_info, &allocator);
     if (result != VK_SUCCESS) {
         UNREACHABLE_MSG("Failed to initialize VMA with error {}", result);
+    }
+
+    if ((Common::TraceMarkers::Experiments5() & Common::TraceMarkers::LegacyImageMemory) == 0) {
+        image_memory = new ImageMemory(*this);
     }
 }
 

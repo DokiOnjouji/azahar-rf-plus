@@ -157,6 +157,18 @@ enum class TextureSampling : u32 {
     Linear = 2,
 };
 
+/// What becomes of a draw whose shaders are still being compiled in the background (Vulkan)
+enum class StandInShaders : u32 {
+    /// It is left out until they are there
+    Off = 0,
+    /// It is drawn with a stand-in for them where the GPU can shade that coarsely for the frames
+    /// it is used, which then cost about what the game's own shaders do; left out elsewhere
+    Auto = 1,
+    /// It is drawn with the stand-in on any GPU that can have it at once. Shaded pixel by pixel
+    /// the stand-in takes several times as long as the shader it stands in for.
+    On = 2,
+};
+
 /// How the console's screens are brought to the size they are shown in
 enum class ScreenUpscaling : u32 {
     Filter = 0,
@@ -580,9 +592,10 @@ struct Values {
     SwitchableSetting<bool> spirv_shader_gen{true, Keys::spirv_shader_gen};
     SwitchableSetting<bool> disable_spirv_optimizer{true, Keys::disable_spirv_optimizer};
     SwitchableSetting<bool> async_shader_compilation{true, Keys::async_shader_compilation};
-    /// Vulkan: a draw whose shaders are still being compiled in the background is drawn with
-    /// a stand-in for them, not left out until they are there (Vulkan::StandIn)
-    SwitchableSetting<bool> stand_in_shaders{false, Keys::stand_in_shaders};
+    /// Vulkan: whether a draw whose shaders are still being compiled in the background is drawn
+    /// with a stand-in for them, not left out until they are there (Vulkan::StandIn)
+    SwitchableSetting<StandInShaders> stand_in_shaders{StandInShaders::Auto,
+                                                       Keys::stand_in_shaders};
     SwitchableSetting<bool> async_presentation{true, Keys::async_presentation};
     SwitchableSetting<bool> use_hw_shader{true, Keys::use_hw_shader};
     SwitchableSetting<bool> use_disk_shader_cache{true, Keys::use_disk_shader_cache};

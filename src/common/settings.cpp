@@ -94,7 +94,7 @@ void LogSettings() {
     log_setting("Renderer_UseGLES", values.use_gles.GetValue());
     log_setting("Renderer_GraphicsAPI", GetGraphicsAPIName(values.graphics_api.GetValue()));
     log_setting("Renderer_AsyncShaders", values.async_shader_compilation.GetValue());
-    log_setting("Renderer_StandInShaders", values.stand_in_shaders.GetValue());
+    log_setting("Renderer_StandInShaders", static_cast<u32>(values.stand_in_shaders.GetValue()));
     log_setting("Renderer_AsyncPresentation", values.async_presentation.GetValue());
     log_setting("Renderer_SpirvShaderGen", values.spirv_shader_gen.GetValue());
     log_setting("Renderer_DisableSpirvOptimizer", values.disable_spirv_optimizer.GetValue());

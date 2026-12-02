@@ -576,16 +576,30 @@ RasterizerVulkan::RasterizerVulkan(Memory::MemorySystem& memory, Pica::PicaCore&
              depth_first_by_default ? "yes" : "no",
              instance.OwnDriverVersion() != 0 ? fmt::format("v{}", instance.OwnDriverVersion())
                                               : std::string{"not in use"});
+    LOG_INFO(Render_Vulkan, "A target that draws read at their own pixel: {}",
+             instance.OwnPixelReadsByPrimitive()
+                 ? "always from its second image (the driver draws a pass that reads what it "
+                   "writes one primitive at a time)"
+                 : "from the framebuffer where its second image would have to copy");
     renderpass_cache.SetBeforePassEnds([this] { PassEnds(); });
 
-    // The stand-in fragment shader, where it is asked for. It is drawn with only where shaders
-    // are compiled in the background (waited for, there is nothing to stand in for) and where
-    // the driver puts a pipeline together from stages built one by one, asked whether it can
-    // without compiling: with any other a pipeline of the stand-in would be as long in coming
-    // as the draw's own.
+    // The stand-in fragment shader, where it is asked for: as it comes, where the GPU can shade
+    // it coarsely for the frames it is used, which then cost about what the game's own shaders
+    // do (shaded pixel by pixel it takes several times as long, and is for whoever asks). It
+    // is drawn with only where shaders are compiled in the background (waited for, there is
+    // nothing to stand in for) and where the driver puts a pipeline together from stages built
+    // one by one, asked whether it can without compiling: with any other a pipeline of the
+    // stand-in would be as long in coming as the draw's own.
+    const u32 stand_in_switches = Common::TraceMarkers::Experiments5();
+    const Settings::StandInShaders stand_in_setting =
+        (stand_in_switches & Common::TraceMarkers::NoStandInShaders) != 0
+            ? Settings::StandInShaders::Off
+        : (stand_in_switches & Common::TraceMarkers::StandInShaders) != 0
+            ? Settings::StandInShaders::On
+            : Settings::values.stand_in_shaders.GetValue();
     const bool stand_in_wanted =
-        Settings::values.stand_in_shaders.GetValue() ||
-        (Common::TraceMarkers::Experiments5() & Common::TraceMarkers::StandInShaders) != 0;
+        stand_in_setting == Settings::StandInShaders::On ||
+        (stand_in_setting == Settings::StandInShaders::Auto && instance.MaxShadingRateLog2() != 0);
     if (stand_in_wanted && async_shaders && instance.IsGraphicsPipelineLibrarySupported() &&
         instance.IsPipelineCreationCacheControlSupported()) {
         stand_in = std::make_unique<StandIn>(instance);
@@ -607,10 +621,12 @@ RasterizerVulkan::RasterizerVulkan(Memory::MemorySystem& memory, Pica::PicaCore&
         update_queue.AddTexelBuffer(stand_in_buffer_set, 4, *texture_rg_view);
         update_queue.AddTexelBuffer(stand_in_buffer_set, 5, *texture_rgba_view);
     }
-    LOG_INFO(Render_Vulkan, "Stand-in fragment shader: {}",
+    LOG_INFO(Render_Vulkan, "Stand-in fragment shader: {} (setting {}, the GPU shades up to {}x{})",
              stand_in          ? "in use"
              : stand_in_wanted ? "asked for, not possible here"
-                               : "off");
+                               : "off",
+             static_cast<u32>(stand_in_setting), 1u << instance.MaxShadingRateLog2(),
+             1u << instance.MaxShadingRateLog2());
 
     // Prepare the static buffer descriptor set.
     const auto buffer_set = pipeline_cache.Acquire(DescriptorHeapType::Buffer);
@@ -660,14 +676,32 @@ void RasterizerVulkan::TickFrame() {
     res_cache.TickFrame();
     runtime.FreeRetired();
     ++frame_count;
-    if (stand_in && (stand_in_draws | stand_in_not_ready | stand_in_not_known) != 0 &&
+    stand_in_cpu_vertices = 0;
+    stand_in_cpu_worst_frame_ms = std::max(stand_in_cpu_worst_frame_ms, stand_in_cpu_frame_ms);
+    stand_in_cpu_frame_ms = 0.0;
+    if (stand_in &&
+        (stand_in_draws | stand_in_not_ready | stand_in_not_known | stand_in_cpu_taken) != 0 &&
         frame_count - stand_in_logged_frame >= 30) {
-        LOG_INFO(Render_Vulkan,
-                 "Stand-in fragment shader, frames {} to {}: {} draws drawn with it, {} left out "
-                 "with its pipeline not there either, {} left out that it does not know",
-                 stand_in_logged_frame, frame_count, stand_in_draws, stand_in_not_ready,
-                 stand_in_not_known);
+        LOG_INFO(
+            Render_Vulkan,
+            "Stand-in fragment shader, frames {} to {}: {} draws drawn with it ({} of them "
+            "batches with their vertices shaded on the CPU: {} draws, {} vertices, {:.1f} ms of "
+            "shading, the longest draw {:.1f} ms, the most in a frame {:.1f} ms, {:.1f} ms of "
+            "drawing, {} batches not drawn), {} left out with its pipeline not there either, {} "
+            "left out that it does not know",
+            stand_in_logged_frame, frame_count, stand_in_draws, stand_in_cpu_draws,
+            stand_in_cpu_taken, stand_in_cpu_logged_vertices, stand_in_cpu_shading_ms,
+            stand_in_cpu_longest_ms, stand_in_cpu_worst_frame_ms, stand_in_cpu_drawing_ms,
+            stand_in_cpu_not_drawn, stand_in_not_ready, stand_in_not_known);
         stand_in_draws = 0;
+        stand_in_cpu_draws = 0;
+        stand_in_cpu_taken = 0;
+        stand_in_cpu_logged_vertices = 0;
+        stand_in_cpu_not_drawn = 0;
+        stand_in_cpu_shading_ms = 0.0;
+        stand_in_cpu_longest_ms = 0.0;
+        stand_in_cpu_worst_frame_ms = 0.0;
+        stand_in_cpu_drawing_ms = 0.0;
         stand_in_not_ready = 0;
         stand_in_not_known = 0;
         stand_in_logged_frame = frame_count;
@@ -1163,6 +1197,9 @@ bool RasterizerVulkan::AccelerateDrawBatchInternal(bool is_indexed) {
         // or, if it would be missed, shown with its vertices shaded on the CPU (the caller does
         // that when this fails)
         if (vertices > 6 || !SmallDrawMustShow(is_indexed)) {
+            if (StandInOnCpu(vertices)) {
+                return false;
+            }
             left_out_draw = LeftOutDraw{2, pipeline_info.Hash(), frame_count};
             return true;
         }
@@ -1190,6 +1227,12 @@ bool RasterizerVulkan::AccelerateDrawBatchInternal(bool is_indexed) {
     }
     if (!pipeline) {
         if (vertices > 6 || !SmallDrawMustShow(is_indexed)) {
+            // (The stand-in's pipeline was not there either: its vertex stage is not built. The
+            // draw was counted as left out for that, and is counted again where it is drawn.)
+            if (StandInOnCpu(vertices)) {
+                stand_in_not_ready--;
+                return false;
+            }
             left_out_draw = LeftOutDraw{1, pipeline_info.Hash(), frame_count};
             return true;
         }
@@ -1233,12 +1276,36 @@ bool RasterizerVulkan::AccelerateDrawBatchInternal(bool is_indexed) {
     return true;
 }
 
-GraphicsPipeline* RasterizerVulkan::FindStandIn(PipelineInfo& info,
-                                                PipelineCache::Bindings& bindings,
-                                                PipelineCache::ChosenShader& own) {
-    own = pipeline_cache.ChosenFor(ProgramType::FS);
+bool RasterizerVulkan::StandInOnCpu(u32 vertices) {
+    if (!stand_in ||
+        (Common::TraceMarkers::Experiments5() & Common::TraceMarkers::StandInNoCpuVertices) != 0 ||
+        stand_in_cpu_vertices + vertices > STAND_IN_CPU_VERTICES_A_FRAME ||
+        StandInEntryOfDraw(StandInRateOfDraw()) == nullptr) {
+        return false;
+    }
+    if (stand_in_cpu_draw) {
+        // (One of the same batch came before)
+        EndStandInCpuShading();
+    }
+    stand_in_cpu_vertices += vertices;
+    stand_in_cpu_logged_vertices += vertices;
+    stand_in_cpu_taken++;
+    stand_in_cpu_draw = true;
+    stand_in_cpu_started = std::chrono::steady_clock::now();
+    return true;
+}
+
+void RasterizerVulkan::EndStandInCpuShading() {
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
+                                                                stand_in_cpu_started)
+                          .count();
+    stand_in_cpu_shading_ms += ms;
+    stand_in_cpu_frame_ms += ms;
+    stand_in_cpu_longest_ms = std::max(stand_in_cpu_longest_ms, ms);
+}
+
+RasterizerVulkan::StandInEntry* RasterizerVulkan::StandInEntryOfDraw(u32 rate) {
     if (user_config.use_custom_normal) {
-        stand_in_not_known++;
         return nullptr;
     }
     if (stand_in_configs.size() >= 4096) {
@@ -1247,7 +1314,7 @@ GraphicsPipeline* RasterizerVulkan::FindStandIn(PipelineInfo& info,
     // (By the shader, by what unit 0 holds and by how coarsely the draw is shaded: draws whose
     // colour nobody reads share a shader whatever kind of texture is bound there, and the
     // stand-in has to declare that kind; and the configuration says the rate)
-    const u32 rate = StandInRateOfDraw();
+    const PipelineCache::ChosenShader own = pipeline_cache.ChosenFor(ProgramType::FS);
     const auto bound_to_unit_0 = regs.texturing.texture0.type.Value();
     const auto [it, is_new] = stand_in_configs.try_emplace(
         Common::HashCombine(own.hash, u64{static_cast<u32>(bound_to_unit_0)}, u64{rate}));
@@ -1276,10 +1343,20 @@ GraphicsPipeline* RasterizerVulkan::FindStandIn(PipelineInfo& info,
                      why ? why : "the procedural texture");
         }
     }
-    if (!entry.known) {
+    return entry.known ? &entry : nullptr;
+}
+
+GraphicsPipeline* RasterizerVulkan::FindStandIn(PipelineInfo& info,
+                                                PipelineCache::Bindings& bindings,
+                                                PipelineCache::ChosenShader& own) {
+    own = pipeline_cache.ChosenFor(ProgramType::FS);
+    const u32 rate = StandInRateOfDraw();
+    StandInEntry* const found = StandInEntryOfDraw(rate);
+    if (!found) {
         stand_in_not_known++;
         return nullptr;
     }
+    StandInEntry& entry = *found;
 
     pipeline_cache.RestoreShader(
         ProgramType::FS, {stand_in->ShaderOf(entry.variant), StandIn::IdOf(entry.variant, rate)});
@@ -1774,6 +1851,11 @@ void RasterizerVulkan::SetupIndexArray() {
 
 void RasterizerVulkan::DrawTriangles() {
     if (vertex_batch.empty()) {
+        if (stand_in_cpu_draw) {
+            // (Nothing of it was left to draw)
+            EndStandInCpuShading();
+            stand_in_cpu_draw = false;
+        }
         return;
     }
 
@@ -1784,6 +1866,7 @@ void RasterizerVulkan::DrawTriangles() {
     pipeline_cache.UseTrivialGeometryShader();
 
     Draw(false, false);
+    stand_in_cpu_draw = false;
 }
 
 void RasterizerVulkan::NoteDrawOverwrites(bool color, bool depth) {
@@ -2309,13 +2392,18 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
     // filters leave parts of the target to copy, 14.3 against 15.2). So a target is read in
     // place once changing places has had to copy at three of its last eight times
     // (Surface::SwapsCost).
+    // And never where the driver draws such a pass one primitive at a time whatever is drawn in
+    // it, which the app's own driver says of itself where it renders every pass direct on such
+    // a GPU (Instance::OwnPixelReadsByPrimitive; Monster Hunter 4 Ultimate at 7x on an Adreno
+    // 650 with that driver: 28 to 36 ms of GPU a VBlank read in place, 13 to 14 with the
+    // second image).
     u32 own_pixel_units = 0;
     if (framebuffer->color_id && !shadow_rendering) {
         Surface& color_target = res_cache.GetSurface(framebuffer->color_id);
         const u32 frame = static_cast<u32>(frame_count);
         const bool reads_own =
             draw_own_pixel_units != 0 && write_color_fb && framebuffer->Samples() == 1 &&
-            framebuffer->color_level == 0 &&
+            framebuffer->color_level == 0 && !instance.OwnPixelReadsByPrimitive() &&
             (Common::TraceMarkers::Experiments5() & Common::TraceMarkers::LegacyOwnPixelSwaps) == 0;
         // (As SyncTextureUnits takes the second image)
         const bool second_image_does =
@@ -2622,6 +2710,12 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
         std::memcpy(buffer, vertex_batch.data(), vertex_size);
         stream_buffer.Commit(vertex_size);
 
+        // (For the log: what shading a draw here for the stand-in took, and what drawing it takes)
+        if (stand_in_cpu_draw) {
+            EndStandInCpuShading();
+        }
+        const auto cpu_draw_start = std::chrono::steady_clock::now();
+
         HeldDraw draw{};
         // Such a draw waits for its pipeline. Where the stand-in is asked for it does not, if
         // the pipeline with that is there: its own is built behind it.
@@ -2635,8 +2729,15 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
                 stood_in = draw.pipeline != nullptr;
             }
         }
-        if (!draw.pipeline) {
+        // (A draw shaded here only so as not to be left out is not waited for: StandInOnCpu)
+        if (!draw.pipeline && !stand_in_cpu_draw) {
             draw.pipeline = pipeline_cache.FindPipeline(pipeline_info, true);
+        }
+        if (stand_in_cpu_draw && stood_in) {
+            stand_in_cpu_draws++;
+        } else if (stand_in_cpu_draw && !draw.pipeline) {
+            // (Neither its own pipeline, built meanwhile, nor the stand-in's is there)
+            stand_in_cpu_not_drawn++;
         }
         if (!stood_in) {
             draw.info = pipeline_info;
@@ -2651,6 +2752,11 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
         }
         if (stood_in) {
             pipeline_cache.RestoreShader(ProgramType::FS, own_shader);
+        }
+        if (stand_in_cpu_draw) {
+            stand_in_cpu_drawing_ms += std::chrono::duration<double, std::milli>(
+                                           std::chrono::steady_clock::now() - cpu_draw_start)
+                                           .count();
         }
     }
 

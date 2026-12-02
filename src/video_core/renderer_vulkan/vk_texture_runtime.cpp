@@ -391,11 +391,16 @@ void Handle::Create(u32 width, u32 height, u32 levels, TextureType type, vk::For
     VkImage unsafe_image{};
     VkImageCreateInfo unsafe_image_info = static_cast<VkImageCreateInfo>(image_info);
 
-    VkResult result = vmaCreateImage(instance.GetAllocator(), &unsafe_image_info, &alloc_info,
-                                     &unsafe_image, &allocation, nullptr);
-    if (result != VK_SUCCESS) [[unlikely]] {
-        LOG_CRITICAL(Render_Vulkan, "Failed allocating image with error {}", result);
-        UNREACHABLE();
+    // From the blocks asked for ahead where it can be, so that this thread does not wait for the
+    // kernel to hand memory over
+    ImageMemory* const blocks = instance.Images();
+    if (!blocks || !blocks->Create(unsafe_image_info, unsafe_image, place)) {
+        VkResult result = vmaCreateImage(instance.GetAllocator(), &unsafe_image_info, &alloc_info,
+                                         &unsafe_image, &allocation, nullptr);
+        if (result != VK_SUCCESS) [[unlikely]] {
+            LOG_CRITICAL(Render_Vulkan, "Failed allocating image with error {}", result);
+            UNREACHABLE();
+        }
     }
 
     image = vk::Image{unsafe_image};
@@ -455,7 +460,9 @@ void Handle::Destroy() {
         framebuffer = VK_NULL_HANDLE;
     }
 
-    if (allocation) {
+    if (place) {
+        instance.Images()->Destroy(image, place);
+    } else if (allocation) {
         vmaDestroyImage(instance.GetAllocator(), image, allocation);
     }
 

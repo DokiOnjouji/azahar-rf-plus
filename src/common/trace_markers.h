@@ -554,12 +554,23 @@ enum Experiment5 : std::uint32_t {
     /// the two and to see what the stand-in costs
     StandInForAll = 2097152,
     /// Vulkan: a draw whose pipeline is not built yet is drawn with the stand-in fragment
-    /// shader, as with the setting for it on (Vulkan::StandIn). Read when a game starts.
+    /// shader, as with the setting for it at "on" (Vulkan::StandIn). Read when a game starts.
     StandInShaders = 4194304,
     /// Vulkan, measuring aid: draws with the stand-in fragment shader are shaded pixel by
     /// pixel also where the GPU can shade them more coarsely (SetStandInShadingRate). Read
     /// when a game starts.
     StandInAtFullRate = 8388608,
+    /// Vulkan, measuring aid: no draw is drawn with the stand-in fragment shader, as with the
+    /// setting for it at "off". Read when a game starts.
+    NoStandInShaders = 16777216,
+    /// Vulkan, measuring aid: a draw left out for its vertex stage is left out, as before, also
+    /// where the stand-in fragment shader could draw it with its vertices shaded on the CPU
+    /// (Vulkan::RasterizerVulkan::StandInOnCpu)
+    StandInNoCpuVertices = 33554432,
+    /// Vulkan, measuring aid: the images of surfaces get their memory from the allocator, which
+    /// asks the driver for a block on the thread that makes the image that no longer fits, not
+    /// from blocks asked for ahead (Vulkan::ImageMemory). Read when a game starts.
+    LegacyImageMemory = 67108864,
 };
 
 /// A hold-up of the emulation asked for through `debug.azahar.stall`, as

@@ -349,6 +349,17 @@
         <item>2</item>
     </integer-array>
 
+    <string-array name="standInShadersNames">
+        <item>@string/off</item>
+        <item>@string/stand_in_shaders_auto</item>
+        <item>@string/stand_in_shaders_on</item>
+    </string-array>
+    <integer-array name="standInShadersValues">
+        <item>0</item>
+        <item>1</item>
+        <item>2</item>
+    </integer-array>
+
     <string-array name="textureSamplingNames">
         <item>@string/game_controlled</item>
         <item>@string/nearest_neighbor</item>

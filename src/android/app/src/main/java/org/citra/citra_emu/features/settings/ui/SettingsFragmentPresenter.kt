@@ -1165,13 +1165,15 @@ class SettingsFragmentPresenter(
                 )
             )
             add(
-                SwitchSetting(
+                SingleChoiceSetting(
                     editingSettings,
-                    BooleanSetting.STAND_IN_SHADERS,
+                    IntSetting.STAND_IN_SHADERS,
                     R.string.stand_in_shaders,
                     R.string.stand_in_shaders_description,
-                    BooleanSetting.STAND_IN_SHADERS.key,
-                    BooleanSetting.STAND_IN_SHADERS.defaultValue
+                    R.array.standInShadersNames,
+                    R.array.standInShadersValues,
+                    IntSetting.STAND_IN_SHADERS.key,
+                    IntSetting.STAND_IN_SHADERS.defaultValue
                 )
             )
             add(

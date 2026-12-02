@@ -22,6 +22,8 @@ VK_DEFINE_HANDLE(VmaAllocator)
 
 namespace Vulkan {
 
+class ImageMemory;
+
 struct FormatTraits {
     bool transfer_support = false;
     bool blit_support = false;
@@ -77,6 +79,11 @@ public:
     /// Returns the VMA allocator handle
     VmaAllocator GetAllocator() const {
         return allocator;
+    }
+
+    /// Where the images of surfaces get their memory, or null: from the allocator
+    ImageMemory* Images() const {
+        return image_memory;
     }
 
     /// Returns a list of the available physical devices
@@ -247,6 +254,14 @@ public:
         return own_driver_version;
     }
 
+    /// Whether the app's own driver says that it draws a pass that reads the target it writes
+    /// one primitive at a time, every draw of it (it renders every pass direct, on a GPU
+    /// without coherent caches for its framebuffer compression): draws then do not read their
+    /// own target in the pass
+    bool OwnPixelReadsByPrimitive() const {
+        return own_pixel_reads_by_primitive;
+    }
+
     /// Returns the current driver version provided in Vulkan-formatted version numbers.
     u32 GetDriverVersion() const {
         return properties.driverVersion;
@@ -374,10 +389,13 @@ protected:
     vk::PhysicalDeviceFeatures features;
     vk::DriverIdKHR driver_id;
     u32 own_driver_version{};
+    bool own_pixel_reads_by_primitive{};
     DebugCallback debug_callback;
     std::string vendor_name;
     std::string driver_info;
     VmaAllocator allocator{};
+    /// (Owned; a plain pointer for the constructor in this header)
+    ImageMemory* image_memory{};
     vk::Queue present_queue;
     vk::Queue graphics_queue;
     std::vector<vk::PhysicalDevice> physical_devices;

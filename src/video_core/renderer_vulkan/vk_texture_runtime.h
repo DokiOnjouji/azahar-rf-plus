@@ -17,6 +17,7 @@
 #include "video_core/rasterizer_cache/rasterizer_cache_base.h"
 #include "video_core/rasterizer_cache/surface_base.h"
 #include "video_core/renderer_vulkan/vk_blit_helper.h"
+#include "video_core/renderer_vulkan/vk_image_memory.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_stream_buffer.h"
 
@@ -65,7 +66,7 @@ struct Handle {
 
     Handle(Handle&& other) noexcept
         : instance(other.instance), allocation(std::exchange(other.allocation, VK_NULL_HANDLE)),
-          image(std::exchange(other.image, VK_NULL_HANDLE)),
+          place(std::exchange(other.place, {})), image(std::exchange(other.image, VK_NULL_HANDLE)),
           image_views(std::exchange(other.image_views, {})),
           framebuffer(std::exchange(other.framebuffer, VK_NULL_HANDLE)),
           width(std::exchange(other.width, 0)), height(std::exchange(other.height, 0)),
@@ -78,6 +79,7 @@ struct Handle {
             return *this;
 
         allocation = std::exchange(other.allocation, VK_NULL_HANDLE);
+        place = std::exchange(other.place, {});
         image = std::exchange(other.image, VK_NULL_HANDLE);
         image_views = std::exchange(other.image_views, {});
         framebuffer = std::exchange(other.framebuffer, VK_NULL_HANDLE);
@@ -100,12 +102,14 @@ struct Handle {
     void Destroy();
 
     operator bool() const {
-        return allocation;
+        return allocation || place;
     }
 
     const Instance& instance;
 
+    /// The image's memory: from the allocator, or (`place`) from the blocks asked for ahead
     VmaAllocation allocation{VK_NULL_HANDLE};
+    ImagePlace place{};
     vk::Image image{VK_NULL_HANDLE};
     std::array<vk::ImageView, ViewType::Max> image_views{};
     vk::Framebuffer framebuffer{VK_NULL_HANDLE};
