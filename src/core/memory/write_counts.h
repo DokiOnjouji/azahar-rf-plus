@@ -27,6 +27,13 @@ public:
         cpu_cells.resize(page_count);
     }
 
+    void Reset() {
+        std::fill(gpu_counts.begin(), gpu_counts.end(), u32{0});
+        std::fill(gpu_cells.begin(), gpu_cells.end(), u64{0});
+        std::fill(cpu_counts.begin(), cpu_counts.end(), u32{0});
+        std::fill(cpu_cells.begin(), cpu_cells.end(), u64{0});
+    }
+
     void NoteGpuWritten(PAddr addr, u32 size) {
         if (size == 0) {
             return;

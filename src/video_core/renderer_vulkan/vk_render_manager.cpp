@@ -1187,4 +1187,11 @@ vk::UniqueRenderPass RenderManager::CreateRenderPassMSAA(
     return instance.GetDevice().createRenderPass2Unique(renderpass_info);
 }
 
+void RenderManager::ResetForStateLoad() {
+    SetClearDeferral(false);
+    EndRendering();
+    depth_store_policy.Reset();
+    suspend_policy.Reset();
+}
+
 } // namespace Vulkan

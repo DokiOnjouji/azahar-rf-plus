@@ -67,6 +67,9 @@ public:
     };
 
     void Resize(std::size_t page_count);
+    /// Resets all reference tracking, volatile snapshots, and A3 check state in place
+    /// (called with the GPU decoder idle when reusing MemorySystem across save-state loads).
+    void Reset();
 
     void SetTrackReferences(bool track) {
         track_references.store(track);

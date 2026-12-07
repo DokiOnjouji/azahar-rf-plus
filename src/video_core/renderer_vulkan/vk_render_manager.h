@@ -108,6 +108,10 @@ public:
     /// Ends the render pass that is open and holds the clear back
     void DeferClear(DeferredClear&& clear);
 
+    /// Closes any open/suspended pass, flushes deferred clears, and resets depth/suspend tracking
+    /// before clearing all cached surfaces (e.g. when reusing the Vulkan renderer across state load).
+    void ResetForStateLoad();
+
     /// A draw is getting ready, into the target the draw before it went into or another. Should
     /// that end the pass that is open (a texture to bring up, a copy to make), a draw into the
     /// same target is what follows, and the pass that takes it loads what this one leaves.

@@ -49,6 +49,23 @@ public:
         edge_cells.assign(page_count, 0);
     }
 
+    /// Resets all surface, written, and edge coverage state in place (for save-state load reuse).
+    void Reset(std::mutex& guard_mutex) {
+        std::scoped_lock lock{guard_mutex};
+        std::fill(surface_cells.begin(), surface_cells.end(), u64{0});
+        std::fill(written_cells.begin(), written_cells.end(), u64{0});
+        std::fill(edge_cells.begin(), edge_cells.end(), u64{0});
+        if (edges != nullptr) {
+            for (std::size_t i = 0; i < EDGE_SLOTS; ++i) {
+                edges[i].key.store(0, std::memory_order_relaxed);
+                edges[i].covered.store(0, std::memory_order_relaxed);
+                edges[i].written.store(0, std::memory_order_relaxed);
+                edges[i].for_write.store(0, std::memory_order_relaxed);
+                edges[i].for_read.store(0, std::memory_order_relaxed);
+            }
+        }
+    }
+
     void AttachEdges(EdgeSlot* external_edges) {
         if (external_edges != nullptr) {
             edges = external_edges;

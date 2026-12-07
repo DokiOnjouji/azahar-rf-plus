@@ -2453,6 +2453,13 @@ void RasterizerCache<T>::ClearAll(bool flush) {
     if (flush) {
         WriteBack(0x0, 0xFFFFFFFF);
     }
+    // Unregister every cached surface cleanly so Vulkan images/framebuffers are released
+    // instead of leaking when the GPU/rasterizer is reused across save-state loads.
+    for (auto& [page, surfaces] : page_table) {
+        while (!surfaces.empty()) {
+            UnregisterSurface(surfaces.back());
+        }
+    }
     // Unmark all of the marked pages
     for (auto& pair : RangeFromInterval(cached_pages, flush_interval)) {
         const auto interval = pair.first & flush_interval;
@@ -2473,6 +2480,14 @@ void RasterizerCache<T>::ClearAll(bool flush) {
     cached_pages -= flush_interval;
     dirty_regions.clear();
     page_table.clear();
+    if (!flush) {
+        late_readback_policy.Reset();
+        late_readback_states = {};
+        downscaled_target_policy.Reset();
+        scale_policy.Reset();
+        runtime.Finish();
+        RunGarbageCollector(true);
+    }
 }
 
 template <class T>

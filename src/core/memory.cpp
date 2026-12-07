@@ -264,7 +264,7 @@ void PageTable::Pointers::SetReadOnly(std::size_t idx, u8* memory) {
     NoteChange(idx);
 }
 
-void PageTable::Pointers::ApplyToView(std::size_t first, std::size_t count) {
+void PageTable::Pointers::ApplyToView(std::size_t first, std::size_t count, bool skip_unmap) {
     if (!host_view) {
         return;
     }
@@ -276,7 +276,10 @@ void PageTable::Pointers::ApplyToView(std::size_t first, std::size_t count) {
                 mirror->Map(offset, backing_offset, length, writable);
             }
         },
-        [this](std::size_t offset, std::size_t length) {
+        [this, skip_unmap](std::size_t offset, std::size_t length) {
+            if (skip_unmap) {
+                return;
+            }
             host_view->Unmap(offset, length);
             if (mirror) [[unlikely]] {
                 mirror->Unmap(offset, length);
@@ -2326,6 +2329,30 @@ void MemorySystem::DisarmAll() {
         this,
     };
     impl->gpu_guard.DisarmAll(host);
+}
+
+void MemorySystem::ResetForStateLoad() {
+    {
+        std::scoped_lock mark_lock{impl->mark_mutex};
+        impl->page_table_list.clear();
+        impl->current_page_table.reset();
+        impl->cache_marker = {};
+        impl->readable_marker = {};
+        impl->watch_marker = {};
+        impl->armed_marker = {};
+        impl->shut_marker = {};
+    }
+    impl->holds_newer_pages.clear();
+    impl->unannounced_reads = 0;
+    impl->plugin_fb_address = 0;
+    impl->cell_marks.Reset(impl->write_guard_mutex);
+    impl->write_counts.Reset();
+    impl->late_writes.Reset(impl->write_guard_mutex);
+    impl->gpu_guard.Reset();
+    if (impl->write_guard) {
+        std::scoped_lock lock{impl->write_guard_mutex};
+        std::fill_n(impl->write_guard, WRITE_GUARD_PAGES * 2, ~u64{0});
+    }
 }
 
 void MemorySystem::InvalidatePhysicalRegion(PAddr addr, u32 size) {

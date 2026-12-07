@@ -29,6 +29,74 @@ void GpuGuard::Resize(std::size_t page_count) {
 #endif
 }
 
+void GpuGuard::Reset() {
+    track_references.store(false, std::memory_order_relaxed);
+    {
+        std::scoped_lock lock{reference_mutex};
+        new_references.clear();
+        new_transfer_references.clear();
+        new_written.clear();
+        new_written_stretches.clear();
+        unheld_pages.clear();
+        forgotten_pages.clear();
+    }
+    const std::size_t page_count = reference_state.size();
+    std::fill(reference_noted.begin(), reference_noted.end(), u8{0});
+    gpu_reader = 1;
+    std::fill(reference_kind.begin(), reference_kind.end(), u8{0});
+    std::fill(reference_cells.begin(), reference_cells.end(), u64{0});
+    std::fill(written_cells_noted.begin(), written_cells_noted.end(), u64{0});
+    written_bytes_noted.clear();
+    std::fill(reference_state.begin(), reference_state.end(), u8{0});
+    to_arm.clear();
+    to_arm_transfer.clear();
+    to_shut.clear();
+    std::fill(gpu_wrote.begin(), gpu_wrote.end(), u64{0});
+    note_written_anew.store(false, std::memory_order_relaxed);
+    next_note_written = 0;
+    gpu_written_figures = {};
+    gpu_written_pages.clear();
+    volatile_pages.clear();
+    for (std::size_t i = 0; i < page_count; ++i) {
+        volatile_flag[i].store(0, std::memory_order_relaxed);
+        snapshot_last_read[i].store(0, std::memory_order_relaxed);
+    }
+    volatile_count.store(0, std::memory_order_relaxed);
+    has_unheld.store(false, std::memory_order_relaxed);
+    unheld_reads.store(0, std::memory_order_relaxed);
+    for (auto& c : first_reads) {
+        c.store(0, std::memory_order_relaxed);
+    }
+    narrowed_out = 0;
+    policy.Reset();
+    snapshot_wanted.clear();
+    snapshot_bytes_copied = 0;
+    snapshot_pages = nullptr;
+    snapshot_bytes = nullptr;
+    std::fill(snapshot_slot.begin(), snapshot_slot.end(), u16{0});
+    snapshot_read.clear();
+    snapshot_given_sum.store(0, std::memory_order_relaxed);
+    snapshot_read_sum.store(0, std::memory_order_relaxed);
+    snapshot_turn.store(1, std::memory_order_relaxed);
+    stitched.clear();
+    std::fill(looks_taken.begin(), looks_taken.end(), u8{0});
+    std::fill(armed_again_at.begin(), armed_again_at.end(), u64{0});
+    armed_again_count = 0;
+    written_again_count = 0;
+    has_forgotten.store(false, std::memory_order_relaxed);
+    forgotten_count = 0;
+    noted_stretches.fill({});
+#ifdef AZAHAR_CHECKED
+    std::fill(checked_armed_hash.begin(), checked_armed_hash.end(), u64{0});
+    std::fill(checked_armed_valid.begin(), checked_armed_valid.end(), u8{0});
+    checked_armed_list.clear();
+    checked_armed_cursor = 0;
+    for (std::size_t i = 0; i < page_count; ++i) {
+        checked_gpu_touched[i].store(0, std::memory_order_relaxed);
+    }
+#endif
+}
+
 void GpuGuard::SetGpuReader(bool transfer) {
     CHECKED_GPU_SIDE("MemorySystem::SetGpuReader");
     gpu_reader = transfer ? 16 : 1;

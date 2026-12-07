@@ -179,6 +179,14 @@ public:
     /// Releases the renderer (for GL context destroy in libretro)
     void ReleaseRenderer();
 
+    /// Detaches GSP interrupt callbacks, unschedules VBlank timing, and clears transient decoder
+    /// queue state before reusing GPU (Vulkan + shader/pipeline cache) across a save-state load.
+    void PrepareForStateLoad();
+
+    /// Re-registers GPU::VBlankCallback after Core::Timing has been reset and re-enables GPU
+    /// reference tracking in MemorySystem.
+    void RebindTiming();
+
 private:
     void DecoderLoop();
     void StopDecoder();

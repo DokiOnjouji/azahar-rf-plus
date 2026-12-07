@@ -181,6 +181,12 @@ class EmulationActivity : AppCompatActivity() {
         if (launchUri != null && launchUri != Uri.EMPTY &&
             launchUri == GameHelper.getLaunchUri(this.intent)
         ) {
+            val requestedSlot = intent.getIntExtra("loadStateSlot", -1)
+            if (requestedSlot >= 0) {
+                Log.info("[EmulationActivity] Loading save state slot $requestedSlot on running game")
+                NativeLibrary.loadState(requestedSlot)
+                return
+            }
             Log.info("[EmulationActivity] Ignoring relaunch of the running game")
             return
         }

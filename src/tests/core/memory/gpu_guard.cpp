@@ -2,13 +2,17 @@
 // Licensed under GPLv2 or any later version
 // Refer to the misc/licenses/gplv2.txt file included.
 
+#include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <istream>
 #include <thread>
 #include <vector>
 #include <catch2/catch_test_macros.hpp>
 #include "common/checked.h"
+#include "common/zstd_compression.h"
 #include "core/core.h"
+#include "core/core_timing.h"
 #include "core/memory.h"
 #include "core/memory/cell_marks.h"
 #include "core/memory/guard_policy.h"
@@ -408,4 +412,90 @@ TEST_CASE("MemorySystem cross-page scalar Read/Write splits cleanly across page 
     CHECK(memory.Read64(vbase + Memory::CITRA_PAGE_SIZE - 4) == 0x0102030405060708ULL);
 
     memory.UnregisterPageTable(page_table);
+}
+
+TEST_CASE("ZstdIStreamBuf streams small and large direct-to-destination reads accurately",
+          "[common][savestate]") {
+    // 512 KiB pattern combining compressible runs and pseudo-random bytes (> 128 KiB OUT_BUF_SIZE)
+    constexpr std::size_t TOTAL = 512 * 1024 + 37;
+    std::vector<u8> original(TOTAL);
+    for (std::size_t i = 0; i < TOTAL; ++i) {
+        original[i] = (i & 0x3FF) < 768 ? static_cast<u8>((i >> 10) & 0xFF)
+                                        : static_cast<u8>((i * 2654435761u) >> 24);
+    }
+
+    const std::vector<u8> compressed = Common::Compression::CompressDataZSTDDefault(original);
+    REQUIRE_FALSE(compressed.empty());
+
+    // 1. Span constructor with mixed small + huge (> 128 KiB) + trailing reads
+    {
+        Common::Compression::ZstdIStreamBuf buf{std::span<const u8>{compressed}};
+        std::istream in{&buf};
+        std::vector<u8> out(TOTAL);
+        in.read(reinterpret_cast<char*>(out.data()), 13);
+        REQUIRE(in.gcount() == 13);
+        in.read(reinterpret_cast<char*>(out.data() + 13), 256 * 1024);
+        REQUIRE(in.gcount() == 256 * 1024);
+        in.read(reinterpret_cast<char*>(out.data() + 13 + 256 * 1024),
+                static_cast<std::streamsize>(TOTAL - 13 - 256 * 1024));
+        REQUIRE(in.gcount() == static_cast<std::streamsize>(TOTAL - 13 - 256 * 1024));
+        CHECK(out == original);
+    }
+
+    // 2. Chunked callback reader (simulating IOFile::ReadBytes with odd 4099-byte chunks)
+    {
+        std::size_t pos = 0;
+        Common::Compression::ZstdIStreamBuf buf{
+            [&](u8* dst, std::size_t max_len) -> std::size_t {
+                const std::size_t avail = compressed.size() - pos;
+                const std::size_t take = std::min<std::size_t>({avail, max_len, 4099});
+                if (take != 0) {
+                    std::memcpy(dst, compressed.data() + pos, take);
+                    pos += take;
+                }
+                return take;
+            }};
+        std::istream in{&buf};
+        std::vector<u8> out(TOTAL);
+        in.read(reinterpret_cast<char*>(out.data()), 7);
+        REQUIRE(in.gcount() == 7);
+        in.read(reinterpret_cast<char*>(out.data() + 7),
+                static_cast<std::streamsize>(TOTAL - 7));
+        REQUIRE(in.gcount() == static_cast<std::streamsize>(TOTAL - 7));
+        CHECK(out == original);
+    }
+}
+
+TEST_CASE("Timing::Reset and MemorySystem::ResetForStateLoad cleanly reinitialize state",
+          "[core][savestate]") {
+    Core::Timing timing{2, 100, 1000};
+    int fired = 0;
+    auto* ev = timing.RegisterEvent("test_ev", [&](u64, s64) { fired++; });
+    timing.ScheduleEvent(100, ev);
+    timing.SetProcessorClockMultiplier(3);
+
+    timing.Reset(4, 100, 2000);
+    CHECK(timing.GetTimer(3) != nullptr);
+    auto* ev2 = timing.RegisterEvent("test_ev", [&](u64, s64) { fired += 10; });
+    REQUIRE(ev2 != nullptr);
+    timing.ScheduleEvent(50, ev2);
+    CHECK(fired == 0);
+
+    Core::System system;
+    Memory::MemorySystem memory{system};
+    ScopedRole emu_role{Common::Checked::Role::Emulation};
+    Common::Checked::SetDecoderBusy(false);
+    memory.TrackGpuReferences(true);
+    const PAddr page = Memory::FCRAM_PADDR + 0x20000;
+    {
+        ScopedRole dec_role{Common::Checked::Role::Decoder};
+        memory.SetGpuReader(false);
+        memory.NoteGpuReference(page, 128, Memory::GpuReference::VertexData);
+    }
+    std::vector<u32> pages;
+    std::vector<u8> bytes;
+    memory.ArmGpuReferences(true, false, 1, 1, 0, 0, {}, false, pages, bytes);
+    memory.ResetForStateLoad();
+    CHECK(memory.GetCurrentPageTable() == nullptr);
+    CHECK(memory.GetPhysicalPointer(page) != nullptr);
 }

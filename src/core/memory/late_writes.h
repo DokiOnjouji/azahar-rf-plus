@@ -49,6 +49,19 @@ public:
         return vblank;
     }
 
+    void Reset(std::mutex& ranges_mutex) {
+        {
+            std::scoped_lock lock{ranges_mutex};
+            ranges.clear();
+        }
+        {
+            std::scoped_lock lock{mutex};
+            pending.clear();
+            has_pending.store(false, std::memory_order_relaxed);
+        }
+        vblank = 0;
+    }
+
     u64 AdvanceVBlank() {
         return ++vblank;
     }

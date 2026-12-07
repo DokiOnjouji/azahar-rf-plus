@@ -2182,11 +2182,63 @@ void GPU::ReleaseRenderer() {
     LOG_INFO(HW_GPU, "Renderer released for context destroy");
 }
 
+void GPU::PrepareForStateLoad() {
+    const IdleToken idle = WaitIdle();
+    if (impl->vblank_event) {
+        impl->timing.UnscheduleEvent(impl->vblank_event, 0);
+        impl->vblank_event = nullptr;
+    }
+    impl->signal_interrupt = nullptr;
+    impl->deliver_interrupt = nullptr;
+    impl->pica.SetInterruptHandler(impl->signal_interrupt);
+    impl->next_vblank_ticks = 0;
+    impl->vblank_count = 0;
+    impl->refresh_multiplier = 1;
+    impl->present_every = 1;
+    impl->presents_queued = 0;
+    impl->presents_done.store(0);
+    impl->frame_ordinal = 0;
+    impl->list_scan = {};
+    impl->list_scan_draws_known = false;
+    {
+        std::scoped_lock lock{impl->decoder_mutex};
+        impl->raised.clear();
+        impl->has_raised.store(false);
+        impl->working_raised.clear();
+        for (auto& k : impl->early_known) {
+            k.clear();
+        }
+        for (auto& a : impl->early_at) {
+            a.kind = ~u32{0};
+            a.raised.clear();
+        }
+    }
+    FinishHeldTransfer(idle);
+}
+
+void GPU::RebindTiming() {
+    impl->vblank_event = impl->timing.RegisterEvent(
+        "GPU::VBlankCallback",
+        [this](uintptr_t user_data, s64 cycles_late) { VBlankCallback(user_data, cycles_late); });
+    impl->timing.ScheduleEvent(FRAME_TICKS, impl->vblank_event);
+    if (impl->early_completion) {
+        impl->memory.TrackGpuReferences(true);
+    }
+}
+
 template <class Archive>
 void GPU::serialize(Archive& ar, const u32 file_version) {
     const IdleToken idle = WaitIdle();
     ar & impl->pica;
     if constexpr (Archive::is_loading::value) {
+        impl->pica.dirty_regs.SetAllDirty();
+        impl->pica.vs_setup.uniforms_dirty = true;
+        impl->pica.vs_setup.cached_shader = nullptr;
+        impl->pica.gs_setup.uniforms_dirty = true;
+        impl->pica.gs_setup.cached_shader = nullptr;
+        impl->pica.lighting.lut_dirty = impl->pica.lighting.LutAllDirty;
+        impl->pica.fog.lut_dirty = true;
+        impl->pica.proctex.table_dirty = impl->pica.proctex.TableAllDirty;
         ResetHeuristics(ResetReason::StateLoad, idle);
     }
 }

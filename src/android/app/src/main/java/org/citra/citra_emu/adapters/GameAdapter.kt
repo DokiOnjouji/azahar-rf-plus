@@ -535,8 +535,53 @@ class GameAdapter(
         GameIconUtils.loadGameIcon(activity, game, bottomSheetView.findViewById(R.id.game_icon))
 
         bottomSheetView.findViewById<MaterialButton>(R.id.about_game_play).setOnClickListener {
+            bottomSheetDialog.dismiss()
             val action = HomeNavigationDirections.actionGlobalEmulationActivity(holder.game)
             view.findNavController().navigate(action)
+        }
+
+        val loadStateButton = bottomSheetView.findViewById<MaterialButton>(R.id.load_state)
+        val savestates = if (game.titleId != 0L) {
+            NativeLibrary.getSavestateInfoForTitle(game.titleId)?.sortedBy { it.slot }
+        } else {
+            null
+        }
+        if (savestates.isNullOrEmpty()) {
+            loadStateButton.alpha = 0.38f
+            loadStateButton.setOnClickListener {
+                Toast.makeText(context, R.string.no_savestates, Toast.LENGTH_SHORT).show()
+            }
+        } else {
+            loadStateButton.setOnClickListener {
+                val labels = savestates.map { info ->
+                    if (info.slot == NativeLibrary.QUICKSAVE_SLOT) {
+                        context.getString(R.string.emulation_occupied_quicksave_slot, info.time)
+                    } else {
+                        context.getString(
+                            R.string.emulation_occupied_state_slot,
+                            info.slot,
+                            info.time
+                        )
+                    }
+                }.toTypedArray()
+
+                MaterialAlertDialogBuilder(context)
+                    .setTitle(R.string.emulation_load_state)
+                    .setItems(labels) { _, which ->
+                        val chosen = savestates[which]
+                        preferences.edit()
+                            .putLong(holder.game.keyLastPlayedTime, System.currentTimeMillis())
+                            .apply()
+                        bottomSheetDialog.dismiss()
+                        val action = HomeNavigationDirections.actionGlobalEmulationActivity(
+                            holder.game,
+                            chosen.slot
+                        )
+                        view.findNavController().navigate(action)
+                    }
+                    .setNegativeButton(android.R.string.cancel, null)
+                    .show()
+            }
         }
 
         bottomSheetView.findViewById<TextView>(R.id.about_game_playtime).text =

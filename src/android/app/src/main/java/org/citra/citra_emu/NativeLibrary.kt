@@ -722,6 +722,10 @@ object NativeLibrary {
 
     external fun getSavestateInfo(): Array<SaveStateInfo>?
 
+    external fun getSavestateInfoForTitle(titleId: Long): Array<SaveStateInfo>?
+
+    external fun setStartupLoadStateSlot(slot: Int)
+
     external fun saveState(slot: Int)
 
     fun loadStateIfAvailable(slot: Int): Boolean {

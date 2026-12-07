@@ -118,6 +118,8 @@ class EmulationFragment :
     // Only used if a game is passed through intent on google play variant
     private var gameFd: Int? = null
 
+    private var pendingStartupLoadNotice: Boolean = false
+
     override fun onAttach(context: Context) {
         super.onAttach(context)
         if (context is EmulationActivity) {
@@ -165,7 +167,13 @@ class EmulationFragment :
 
         // So this fragment doesn't restart on configuration changes; i.e. rotation.
         retainInstance = true
-        emulationState = EmulationState(launchPath)
+        val initialLoadStateSlot = if (args.loadStateSlot >= 0) {
+            args.loadStateSlot
+        } else {
+            requireActivity().intent.getIntExtra("loadStateSlot", -1)
+        }
+        pendingStartupLoadNotice = initialLoadStateSlot >= 0
+        emulationState = EmulationState(launchPath, initialLoadStateSlot)
         screenAdjustmentUtil =
             ScreenAdjustmentUtil(
                 requireContext(),
@@ -203,6 +211,10 @@ class EmulationFragment :
         super.onViewCreated(view, savedInstanceState)
         if (requireActivity().isFinishing) {
             return
+        }
+        if (pendingStartupLoadNotice) {
+            pendingStartupLoadNotice = false
+            scheduleBundledModNoticeCheck()
         }
         binding.surfaceEmulation.holder.addCallback(this)
         binding.doneControlConfig.setOnClickListener {
@@ -710,8 +722,7 @@ class EmulationFragment :
      * (a state of another version of the game, or one without the memory the mod needs): the
      * load happens on the emulation thread, so the notice is looked for once it is likely done
      */
-    private fun loadStateAndTell(slot: Int) {
-        NativeLibrary.loadState(slot)
+    private fun scheduleBundledModNoticeCheck() {
         for (delay in longArrayOf(3000L, 8000L)) {
             binding.root.postDelayed({
                 if (!isAdded) {
@@ -723,6 +734,11 @@ class EmulationFragment :
                 }
             }, delay)
         }
+    }
+
+    private fun loadStateAndTell(slot: Int) {
+        NativeLibrary.loadState(slot)
+        scheduleBundledModNoticeCheck()
     }
 
     private fun showLoadStateSubmenu() {
@@ -1838,7 +1854,10 @@ class EmulationFragment :
         ViewCompat.setOnApplyWindowInsetsListener(binding.inGameMenu, applyCutoutInsets)
     }
 
-    private class EmulationState(private val gamePath: String) {
+    private class EmulationState(
+        private val gamePath: String,
+        private var startupLoadStateSlot: Int = -1
+    ) {
         private var state: State
         private var surface: Surface? = null
 
@@ -1954,8 +1973,11 @@ class EmulationFragment :
             when (state) {
                 State.STOPPED -> {
                     TurboHelper.setTurboEnabled(false, false)
+                    val slotToLoad = startupLoadStateSlot
+                    startupLoadStateSlot = -1
                     Thread({
                         Log.debug("[EmulationFragment] Starting emulation thread.")
+                        NativeLibrary.setStartupLoadStateSlot(slotToLoad)
                         NativeLibrary.run(gamePath)
                     }, "NativeEmulation").start()
                 }

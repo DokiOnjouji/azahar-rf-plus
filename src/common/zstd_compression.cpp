@@ -8,9 +8,11 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <ctime>
 #include <mutex>
 #include <sstream>
+#include <stdexcept>
 #include <zstd.h>
 #include <zstd_seekable.h>
 
@@ -85,6 +87,136 @@ std::vector<u8> DecompressDataZSTD(std::span<const u8> compressed) {
     }
 
     return decompressed;
+}
+
+struct ZstdIStreamBuf::Impl {
+    static constexpr std::size_t IN_BUF_SIZE = 128 * 1024;
+    static constexpr std::size_t OUT_BUF_SIZE = 128 * 1024;
+
+    ZSTD_DStream* dstream{};
+    std::function<std::size_t(u8*, std::size_t)> reader;
+    std::vector<u8> in_buf;
+    std::vector<char> out_buf;
+    ZSTD_inBuffer in{};
+    bool eof_in{false};
+
+    explicit Impl(std::span<const u8> compressed)
+        : dstream{ZSTD_createDStream()}, out_buf(OUT_BUF_SIZE),
+          in{compressed.data(), compressed.size(), 0}, eof_in{true} {
+        if (!dstream) {
+            throw std::runtime_error("Failed to create ZSTD_DStream");
+        }
+        const std::size_t init_res = ZSTD_initDStream(dstream);
+        if (ZSTD_isError(init_res)) {
+            ZSTD_freeDStream(dstream);
+            dstream = nullptr;
+            throw std::runtime_error(std::string("ZSTD_initDStream failed: ") +
+                                     ZSTD_getErrorName(init_res));
+        }
+    }
+
+    explicit Impl(std::function<std::size_t(u8*, std::size_t)> reader_)
+        : dstream{ZSTD_createDStream()}, reader{std::move(reader_)}, in_buf(IN_BUF_SIZE),
+          out_buf(OUT_BUF_SIZE), in{in_buf.data(), 0, 0} {
+        if (!dstream) {
+            throw std::runtime_error("Failed to create ZSTD_DStream");
+        }
+        const std::size_t init_res = ZSTD_initDStream(dstream);
+        if (ZSTD_isError(init_res)) {
+            ZSTD_freeDStream(dstream);
+            dstream = nullptr;
+            throw std::runtime_error(std::string("ZSTD_initDStream failed: ") +
+                                     ZSTD_getErrorName(init_res));
+        }
+    }
+
+    ~Impl() {
+        if (dstream) {
+            ZSTD_freeDStream(dstream);
+        }
+    }
+
+    std::size_t DecompressInto(void* dst, std::size_t max_bytes) {
+        ZSTD_outBuffer out{dst, max_bytes, 0};
+        while (out.pos < out.size) {
+            if (in.pos == in.size) {
+                if (eof_in || !reader) {
+                    break;
+                }
+                const std::size_t read = reader(in_buf.data(), in_buf.size());
+                in.src = in_buf.data();
+                in.size = read;
+                in.pos = 0;
+                if (read == 0) {
+                    eof_in = true;
+                    break;
+                }
+            }
+            const std::size_t ret = ZSTD_decompressStream(dstream, &out, &in);
+            if (ZSTD_isError(ret)) {
+                throw std::runtime_error(std::string("ZSTD_decompressStream failed: ") +
+                                         ZSTD_getErrorName(ret));
+            }
+            if (ret == 0 && out.pos > 0) {
+                // Frame finished and we produced bytes; return them (if another frame exists or
+                // EOF follows, the next call will handle it cleanly).
+                break;
+            }
+        }
+        return out.pos;
+    }
+};
+
+ZstdIStreamBuf::ZstdIStreamBuf(std::span<const u8> compressed)
+    : impl{std::make_unique<Impl>(compressed)} {
+    setg(impl->out_buf.data(), impl->out_buf.data(), impl->out_buf.data());
+}
+
+ZstdIStreamBuf::ZstdIStreamBuf(std::function<std::size_t(u8*, std::size_t)> reader)
+    : impl{std::make_unique<Impl>(std::move(reader))} {
+    setg(impl->out_buf.data(), impl->out_buf.data(), impl->out_buf.data());
+}
+
+ZstdIStreamBuf::~ZstdIStreamBuf() = default;
+
+std::streambuf::int_type ZstdIStreamBuf::underflow() {
+    if (gptr() < egptr()) {
+        return traits_type::to_int_type(*gptr());
+    }
+    const std::size_t produced = impl->DecompressInto(impl->out_buf.data(), impl->out_buf.size());
+    if (produced == 0) {
+        return traits_type::eof();
+    }
+    setg(impl->out_buf.data(), impl->out_buf.data(), impl->out_buf.data() + produced);
+    return traits_type::to_int_type(*gptr());
+}
+
+std::streamsize ZstdIStreamBuf::xsgetn(char* dst, std::streamsize count) {
+    std::streamsize total = 0;
+    while (total < count) {
+        const std::streamsize avail = egptr() - gptr();
+        if (avail > 0) {
+            const std::streamsize take = std::min(avail, count - total);
+            std::memcpy(dst + total, gptr(), static_cast<std::size_t>(take));
+            gbump(static_cast<int>(take));
+            total += take;
+            continue;
+        }
+        const std::size_t remaining = static_cast<std::size_t>(count - total);
+        if (remaining >= Impl::OUT_BUF_SIZE) {
+            // Decompress large blocks (e.g. 256 MiB FCRAM) straight into caller's buffer.
+            const std::size_t produced = impl->DecompressInto(dst + total, remaining);
+            if (produced == 0) {
+                break;
+            }
+            total += static_cast<std::streamsize>(produced);
+            continue;
+        }
+        if (underflow() == traits_type::eof()) {
+            break;
+        }
+    }
+    return total;
 }
 
 } // namespace Common::Compression

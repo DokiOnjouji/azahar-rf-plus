@@ -169,7 +169,7 @@ struct PageTable {
 
     private:
         void NoteChange(std::size_t idx);
-        void ApplyToView(std::size_t first, std::size_t count);
+        void ApplyToView(std::size_t first, std::size_t count, bool skip_unmap = false);
         /// The view's content for these pages, in runs: map(offset, backing_offset, length,
         /// writable) and unmap(offset, length)
         template <typename MapFn, typename UnmapFn>
@@ -230,7 +230,9 @@ private:
         }
         if (Archive::is_loading::value) {
             pointers.read_only.clear();
-            pointers.ApplyToView(0, PAGE_TABLE_NUM_ENTRIES);
+            // Fresh PageTable's AddressSpaceView is already PROT_NONE across the entire 4 GiB
+            // range, so only map populated runs instead of unmapping empty gaps.
+            pointers.ApplyToView(0, PAGE_TABLE_NUM_ENTRIES, true);
         }
     }
     friend class boost::serialization::access;
@@ -996,6 +998,10 @@ public:
     /// the decoder idle: before the emulated system's state is written out, page tables and
     /// all.
     void DisarmAll();
+
+    /// Resets page tables, markers, cell/guard state, and late writes in place while keeping
+    /// the shared host backing (FCRAM/VRAM/N3DS/DSP) alive for fast save-state loads.
+    void ResetForStateLoad();
 
     /// Announces a host-side write to a physical FCRAM/VRAM range before raw backing memory is
     /// modified (e.g. kernel allocation zeroing, AAC PCM writeback, Luma physical alias).

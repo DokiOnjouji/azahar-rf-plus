@@ -206,42 +206,47 @@ void System::LoadState(u32 slot) {
         throw std::runtime_error("Unable to load while connected to multiplayer");
     }
 
+    const auto t0 = std::chrono::steady_clock::now();
     const u64 movie_id = movie.GetCurrentMovieID();
     const auto path = GetSaveStatePath(title_id, movie_id, slot);
 
-    std::vector<u8> decompressed;
-    {
-        std::vector<u8> buffer(FileUtil::GetSize(path) - sizeof(CSTHeader));
-
-        FileUtil::IOFile file(path, "rb");
-
-        // load header
-        CSTHeader header;
-        if (file.ReadBytes(&header, sizeof(header)) != sizeof(header)) {
-            throw std::runtime_error("Could not read from file at " + path);
-        }
-
-        // validate header
-        SaveStateInfo info;
-        info.slot = slot;
-        if (!ValidateSaveState(header, info, title_id, movie_id) ||
-            info.status == SaveStateInfo::ValidationStatus::BuildMismatch) {
-            throw std::runtime_error("Invalid savestate");
-        }
-
-        if (file.ReadBytes(buffer.data(), buffer.size()) != buffer.size()) {
-            throw std::runtime_error("Could not read from file at " + path);
-        }
-        decompressed = Common::Compression::DecompressDataZSTD(buffer);
+    FileUtil::IOFile file(path, "rb");
+    if (!file) {
+        throw std::runtime_error("Could not open file at " + path);
     }
-    std::istringstream sstream{
-        std::string{reinterpret_cast<char*>(decompressed.data()), decompressed.size()},
-        std::ios_base::binary};
-    decompressed.clear();
 
-    // Deserialize
+    // load header
+    CSTHeader header;
+    if (file.ReadBytes(&header, sizeof(header)) != sizeof(header)) {
+        throw std::runtime_error("Could not read from file at " + path);
+    }
+
+    // validate header
+    SaveStateInfo info;
+    info.slot = slot;
+    if (!ValidateSaveState(header, info, title_id, movie_id) ||
+        info.status == SaveStateInfo::ValidationStatus::BuildMismatch) {
+        throw std::runtime_error("Invalid savestate");
+    }
+
+    const auto t_header = std::chrono::steady_clock::now();
+    Common::Compression::ZstdIStreamBuf zstd_buf{
+        [&file](u8* dst, std::size_t len) -> std::size_t { return file.ReadBytes(dst, len); }};
+    std::istream sstream{&zstd_buf};
+
+    // Deserialize directly from streaming ZSTD decompression (zero full-state RAM copies)
     iarchive ia{sstream};
     ia&* this;
+
+    const auto t_done = std::chrono::steady_clock::now();
+    const auto total_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(t_done - t0).count();
+    const auto header_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(t_header - t0).count();
+    const auto deser_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(t_done - t_header).count();
+    LOG_INFO(Core, "LoadState slot {} finished in {} ms (header {} ms, stream+restore {} ms)", slot,
+             total_ms, header_ms, deser_ms);
 }
 
 std::vector<u8> System::SaveStateBuffer() const {
@@ -307,13 +312,10 @@ bool System::LoadStateBuffer(std::vector<u8> buffer) {
         return false;
     }
 
-    std::vector<u8> state(buffer.begin() + sizeof(CSTHeader), buffer.end());
-    auto decompressed = Common::Compression::DecompressDataZSTD(state);
-
-    std::istringstream sstream{
-        std::string{reinterpret_cast<char*>(decompressed.data()), decompressed.size()},
-        std::ios_base::binary};
-    decompressed.clear();
+    const std::span<const u8> compressed{buffer.data() + sizeof(CSTHeader),
+                                         buffer.size() - sizeof(CSTHeader)};
+    Common::Compression::ZstdIStreamBuf zstd_buf{compressed};
+    std::istream sstream{&zstd_buf};
 
     // Deserialize
     iarchive ia{sstream};

@@ -2231,6 +2231,7 @@ void RasterizerVulkan::FlushAndInvalidateRegion(PAddr addr, u32 size) {
 
 void RasterizerVulkan::ClearAll(bool flush) {
     CHECKED_GPU_SIDE("RasterizerVulkan::ClearAll");
+    renderpass_cache.ResetForStateLoad();
     bound_target.valid = false;
     res_cache.ClearAll(flush);
     in_place_data.Reset();
