@@ -21,7 +21,16 @@ namespace Vulkan {
 using Pica::Shader::Generator::ProgramType;
 
 bool RasterizerVulkan::StandInOnCpu(u32 vertices) {
-    if ((Common::TraceMarkers::Experiments5() & Common::TraceMarkers::StandInNoCpuVertices) != 0 ||
+    if ((Common::TraceMarkers::Experiments5() & Common::TraceMarkers::StandInNoCpuVertices) != 0) {
+        return false;
+    }
+    const double current_draw_ms =
+        stand_in_cpu_draw
+            ? std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
+                                                        stand_in_cpu_started)
+                  .count()
+            : 0.0;
+    if (stand_in_cpu_frame_ms + current_draw_ms >= STAND_IN_CPU_MS_A_FRAME ||
         stand_in_cpu_vertices + vertices > STAND_IN_CPU_VERTICES_A_FRAME) {
         return false;
     }
@@ -75,19 +84,16 @@ void RasterizerVulkan::EndStandInCpuShading() {
 }
 
 RasterizerVulkan::StandInEntry* RasterizerVulkan::StandInEntryOfDraw(u32 rate) {
-    if (user_config.use_custom_normal) {
-        return nullptr;
-    }
     if (stand_in_configs.size() >= 4096) {
         stand_in_configs.clear();
     }
-    // (By the shader, by what unit 0 holds and by how coarsely the draw is shaded: draws whose
-    // colour nobody reads share a shader whatever kind of texture is bound there, and the
-    // stand-in has to declare that kind; and the configuration says the rate)
+    // (By the shader, by what unit 0 holds, by how coarsely the draw is shaded, and by
+    // user_config: draws whose colour nobody reads share a shader whatever kind of texture is
+    // bound there, and the stand-in has to declare that kind; and the configuration says the rate)
     const PipelineCache::ChosenShader own = pipeline_cache.ChosenFor(ProgramType::FS);
     const auto bound_to_unit_0 = regs.texturing.texture0.type.Value();
-    const auto [it, is_new] = stand_in_configs.try_emplace(
-        Common::HashCombine(own.hash, u64{static_cast<u32>(bound_to_unit_0)}, u64{rate}));
+    const auto [it, is_new] = stand_in_configs.try_emplace(Common::HashCombine(
+        own.hash, u64{static_cast<u32>(bound_to_unit_0)}, u64{rate}, u64{user_config.raw}));
     StandInEntry& entry = it->second;
     if (is_new) {
         // The configuration the draw's own shader is made of (ShaderDiskCache::UseFragmentShader)
@@ -110,7 +116,7 @@ RasterizerVulkan::StandInEntry* RasterizerVulkan::StandInEntryOfDraw(u32 rate) {
         if (!entry.known) {
             const char* const why = StandIn::WhyNotKnown(fs, user_config, bound_to_unit_0);
             LOG_INFO(Render_Vulkan, "Stand-in fragment shader: a draw it does not know ({})",
-                     why ? why : "the procedural texture");
+                     why ? why : "unknown");
         }
     }
     return entry.known ? &entry : nullptr;
@@ -182,43 +188,60 @@ void RasterizerVulkan::RefreshStandIn() {
     // (Its parts are asked for anew in the shader cache of another title)
     if (stand_in_warmed_for != pipeline_cache.DiskCacheIdentity()) {
         stand_in_warmed_for = pipeline_cache.DiskCacheIdentity();
-        stand_in_warmed_rates = 0;
+        stand_in_warmed.clear();
     }
     const u32 rate = StandInRateOfDraw();
-    if (((stand_in_warmed_rates >> rate) & 1) != 0) {
+    const bool wide = pica.DrawsWide();
+    const u64 key = Common::HashCombine(Common::ComputeStructHash64(pipeline_info.state.attachments),
+                                        u64{rate}, u64{wide ? 1u : 0u});
+    if (stand_in_warmed.contains(key)) {
         return;
     }
-    const bool first = stand_in_warmed_rates == 0;
-    stand_in_warmed_rates |= 1u << rate;
-    LOG_INFO(Render_Vulkan,
-             "Stand-in fragment shader: one fragment for {0}x{0} pixels in targets at {1}x (the "
-             "GPU does up to {2}x{2})",
-             1u << rate, draw_framebuffer->Scale().Steps() / Common::ResolutionScale::STEPS,
-             1u << instance.MaxShadingRateLog2());
-    WarmStandIn(rate, first);
+    if (stand_in_warmed.size() >= 64) {
+        return;
+    }
+    const bool first = stand_in_warmed.empty();
+    stand_in_warmed.insert(key);
+    if (first) {
+        LOG_INFO(Render_Vulkan,
+                 "Stand-in fragment shader: one fragment for {0}x{0} pixels in targets at {1}x "
+                 "(the GPU does up to {2}x{2})",
+                 1u << rate, draw_framebuffer->Scale().Steps() / Common::ResolutionScale::STEPS,
+                 1u << instance.MaxShadingRateLog2());
+    }
+    WarmStandIn(rate, wide);
 }
 
-void RasterizerVulkan::WarmStandIn(u32 rate, bool shadow_map_variants) {
-    // A pipeline of each variant with the pass-through vertex shader, for the kind of target
-    // games draw their scenes into: built in the background, it leaves the stand-in's fragment
-    // stage built, which is the part a draw could not wait for (the driver takes some tenths of
-    // a second over it). For targets of another kind the driver has the shader by then.
+void RasterizerVulkan::WarmStandIn(u32 rate, bool wide) {
+    // Pre-build stand-in fragment GPL parts for the actual attachment tuple and pass-through VS
+    // (narrow or 16:9 wide) of the draw being prepared, so targets with RGB8/RGB565, no depth,
+    // own-pixel input attachment, or shadow maps do not miss the stand-in on their first cold draw.
     const PipelineCache::ChosenShader vs = pipeline_cache.ChosenFor(ProgramType::VS);
     const PipelineCache::ChosenShader gs = pipeline_cache.ChosenFor(ProgramType::GS);
     const PipelineCache::ChosenShader fs = pipeline_cache.ChosenFor(ProgramType::FS);
     PipelineInfo info = pipeline_info;
     info.state.vertex_layout = software_layout;
     info.state.rasterization.topology.Assign(Pica::PipelineRegs::TriangleTopology::List);
-    info.state.attachments.color = VideoCore::PixelFormat::RGBA8;
-    info.state.attachments.depth = VideoCore::PixelFormat::D24S8;
-    info.state.attachments.color_input = 0;
-    pipeline_cache.UseTrivialVertexShader(false);
+    pipeline_cache.UseTrivialVertexShader(wide);
     pipeline_cache.UseTrivialGeometryShader();
-    const u32 variants = shadow_map_variants ? StandIn::NUM_VARIANTS : STAND_IN_PLAIN_VARIANTS;
-    for (u32 variant = 0; variant < variants; variant++) {
-        pipeline_cache.RestoreShader(ProgramType::FS,
-                                     {stand_in->ShaderOf(variant), StandIn::IdOf(variant, rate)});
+    const auto warm = [&](u32 variant, u32 variant_rate) {
+        pipeline_cache.RestoreShader(
+            ProgramType::FS, {stand_in->ShaderOf(variant), StandIn::IdOf(variant, variant_rate)});
         pipeline_cache.FindPipeline(info, false, false);
+    };
+    const auto& att = info.state.attachments;
+    if (att.color == VideoCore::PixelFormat::Invalid &&
+        att.depth == VideoCore::PixelFormat::Invalid) {
+        for (u32 v = STAND_IN_SHADOW_BASE; v < STAND_IN_SHADOW_BASE + 3; v++) {
+            warm(v, 0);
+        }
+    } else {
+        for (u32 v = 0; v < STAND_IN_PLAIN_VARIANTS; v++) {
+            warm(v, rate);
+        }
+        if (att.color_input != 0) {
+            warm(STAND_IN_OWN_PIXEL_FAST_VARIANT, 0);
+        }
     }
     pipeline_cache.RestoreShader(ProgramType::VS, vs);
     pipeline_cache.RestoreShader(ProgramType::GS, gs);

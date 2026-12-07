@@ -7,6 +7,7 @@
 #include <memory>
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 #include "video_core/rasterizer_accelerated.h"
 #include "video_core/renderer_vulkan/vk_descriptor_update_queue.h"
 #include "video_core/renderer_vulkan/vk_draw_reuse_policy.h"
@@ -390,9 +391,9 @@ private:
     /// stand-in reads it (StandInUniformData)
     vk::DescriptorSet stand_in_buffer_set{};
     u32 uniform_size_aligned_stand_in{};
-    /// The rates the stand-in's parts were asked for at, a bit for each, in the shader cache
-    /// they were asked for in
-    u32 stand_in_warmed_rates{};
+    /// The (attachments, rate, wide) keys whose stand-in pipeline parts have been warmed in
+    /// the current shader cache
+    std::unordered_set<u64> stand_in_warmed;
     /// The shader cache the stand-in's pipeline parts were asked for in
     const void* stand_in_warmed_for{};
     /// For the log: draws drawn with the stand-in, draws left out because its pipeline was
@@ -404,11 +405,12 @@ private:
     /// A draw can be left out for its vertex stage too: the source of its vertex shader is still
     /// being written, or the driver is not done with that stage, which the stand-in's pipeline
     /// needs as much as the draw's own. Such a draw has its vertices shaded on the CPU for
-    /// those frames and is drawn with the pass-through vertex shader and the stand-in, as far
-    /// as this many vertices a frame go (a vertex shaded here costs the thread that draws; a new
-    /// vertex shader in the middle of a game brings a few draws, a new scene more than it is
-    /// worth holding the frame for).
-    static constexpr u32 STAND_IN_CPU_VERTICES_A_FRAME = 12000;
+    /// those frames and is drawn with the pass-through vertex shader and the stand-in, within a
+    /// per-frame CPU-time budget (8 ms, keeping fast CPUs covering cold bursts like Kirby: Planet
+    /// Robobot frames 8-17 while protecting frame pacing on slower CPUs) and a 32,000-vertex
+    /// ceiling so a single huge mesh never stalls a frame.
+    static constexpr u32 STAND_IN_CPU_VERTICES_A_FRAME = 32000;
+    static constexpr double STAND_IN_CPU_MS_A_FRAME = 8.0;
     /// Vertices shaded on the CPU that way in the frame so far, and draws since the last line of
     /// the log
     u32 stand_in_cpu_vertices{};
@@ -455,9 +457,9 @@ private:
     /// How coarsely the draw being put together is shaded if the stand-in draws it: by the
     /// scale and the samples of its target (StandInShaderId)
     u32 StandInRateOfDraw() const;
-    /// Has the parts of pipelines with the stand-in built at a rate, in the shader cache now in
-    /// use: of the plain variants, and of those for shadow maps too if asked
-    void WarmStandIn(u32 rate, bool shadow_map_variants);
+    /// Has the parts of pipelines with the stand-in built for the current target's attachments,
+    /// shading rate, and wide-screen pass-through VS, in the shader cache now in use.
+    void WarmStandIn(u32 rate, bool wide);
     /// Before a draw may be drawn with the stand-in: has WarmStandIn done where it is due, for
     /// the rate the draw would have
     void RefreshStandIn();

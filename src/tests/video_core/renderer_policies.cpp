@@ -2,7 +2,10 @@
 // Licensed under GPLv2 or any later version
 // Refer to the misc/licenses/gplv2.txt file included.
 
+#include <cstdlib>
+#include <fstream>
 #include <catch2/catch_test_macros.hpp>
+#include <nihstro/shader_bytecode.h>
 #include "video_core/heuristics/downscaled_target_policy.h"
 #include "video_core/heuristics/late_readback_policy.h"
 #include "video_core/heuristics/pacing_policy.h"
@@ -10,10 +13,15 @@
 #include "video_core/heuristics/scale_policy.h"
 #include "video_core/liveness/column_use.h"
 #include "video_core/liveness/memory_ranges.h"
+#include "video_core/pica/shader_setup.h"
 #include "video_core/renderer_vulkan/vk_clear_substitution.h"
 #include "video_core/renderer_vulkan/vk_depth_first_policy.h"
 #include "video_core/renderer_vulkan/vk_in_place_policy.h"
 #include "video_core/renderer_vulkan/vk_render_pass_policy.h"
+#include "video_core/renderer_vulkan/vk_stand_in_config.h"
+#include "video_core/shader/generator/glsl_shader_gen.h"
+#include "video_core/shader/generator/shader_gen.h"
+#include "video_core/shader/generator/spv_vs_shader_gen.h"
 
 namespace {
 
@@ -571,6 +579,400 @@ TEST_CASE("Vulkan::InPlaceData: calm trial promotion, write invalidation, and GP
     CHECK(watch_off == 1);
     CHECK(in_place.Generation() == gen_before + 1);
     CHECK_FALSE(in_place.Use(VERT_ADDR, VERT_SIZE, /*tick=*/51));
+}
+
+TEST_CASE("Vulkan::StandIn::Configure covers Gas, LogicOp, ProcTex, OwnPixel, BlendEmul, CustomNormal",
+          "[video_core]") {
+    using TextureType = Pica::TexturingRegs::TextureConfig::TextureType;
+    using LogicOp = Pica::FramebufferRegs::LogicOp;
+    using BlendEq = Pica::FramebufferRegs::BlendEquation;
+    using BlendFactor = Pica::FramebufferRegs::BlendFactor;
+    using Source = Pica::TexturingRegs::TevStageConfig::Source;
+
+    Pica::RegsInternal regs{};
+    regs.lighting.disable.Assign(1);
+    regs.framebuffer.output_merger.alphablend_enable.Assign(1);
+    regs.texturing.tev_stage0.color_op.Assign(Pica::TexturingRegs::TevStageConfig::Operation::Replace);
+    regs.texturing.tev_stage0.color_source1.Assign(Source::PrimaryColor);
+
+    const auto make_fs = [&] {
+        Pica::Shader::FSConfig fs{regs};
+        fs.framebuffer.depth_from_viewport.Assign(1);
+        return fs;
+    };
+
+    Vulkan::StandInConfig cfg{};
+    u32 variant = 0;
+    Pica::Shader::UserConfig user{};
+
+    SECTION("Plain unlit + Gas fog + LogicOp emulation stay in hot plain variants") {
+        auto fs = make_fs();
+        fs.texture.fog_mode.Assign(Pica::TexturingRegs::FogMode::Gas);
+        fs.framebuffer.logic_op.Assign(LogicOp::CopyInverted);
+        REQUIRE(Vulkan::StandInConfigure(fs, user, TextureType::Texture2D, 2, cfg, variant));
+        CHECK(variant == Vulkan::STAND_IN_LIT_VARIANTS);
+        CHECK(cfg.frame.w == 3);
+        CHECK(cfg.stage_count.y == 2);
+        CHECK(cfg.stage_count.z == 3);
+        CHECK(Vulkan::StandInShadingRateOf(Vulkan::StandInShaderId(variant, 2)) == 2);
+    }
+
+    SECTION("ProcTex selects dedicated unlit/lit ProcTex variants with coarse shading") {
+        auto pt_regs = regs;
+        pt_regs.texturing.tev_stage0.color_source1.Assign(Source::Texture3);
+        Pica::Shader::FSConfig fs{pt_regs};
+        fs.framebuffer.depth_from_viewport.Assign(1);
+        fs.proctex.enable.Assign(1);
+        fs.proctex.lut_width = 128;
+        fs.proctex.noise_enable.Assign(1);
+        fs.proctex.separate_alpha.Assign(1);
+        REQUIRE(Vulkan::StandInConfigure(fs, user, TextureType::Texture2D, 2, cfg, variant));
+        CHECK(variant == Vulkan::STAND_IN_PROCTEX_UNLIT_VARIANT);
+        CHECK((cfg.proctex_0.x & 1) == 1);
+        CHECK((cfg.proctex_0.x & 8) == 8);
+        CHECK((cfg.proctex_0.x & 16) == 16);
+        CHECK(cfg.proctex_0.w == 128);
+        CHECK(cfg.stage_count.y == 2);
+
+        fs.lighting.enable.Assign(1);
+        REQUIRE(Vulkan::StandInConfigure(fs, user, TextureType::Shadow2D, 2, cfg, variant));
+        CHECK(variant == Vulkan::STAND_IN_PROCTEX_LIT_BASE + 1);
+        CHECK(Vulkan::StandInShadingRateOf(Vulkan::StandInShaderId(variant, 2)) == 2);
+
+        // Shadow target with ProcTex also covered (at forced 1x1 rate).
+        fs.framebuffer.shadow_rendering.Assign(1);
+        REQUIRE(Vulkan::StandInConfigure(fs, user, TextureType::Texture2D, 2, cfg, variant));
+        CHECK(variant == Vulkan::STAND_IN_SHADOW_BASE);
+        CHECK(cfg.stage_count.y == 0);
+        CHECK(Vulkan::StandInShadingRateOf(Vulkan::StandInShaderId(variant, 2)) == 0);
+    }
+
+    SECTION("OwnPixel and BlendEmul select fast unlit vs full variants and force 1x1 rate") {
+        auto fs = make_fs();
+        fs.texture.own_pixel.Assign(1);
+        REQUIRE(Vulkan::StandInConfigure(fs, user, TextureType::Texture2D, 2, cfg, variant));
+        CHECK(variant == Vulkan::STAND_IN_OWN_PIXEL_FAST_VARIANT);
+        CHECK(cfg.stage_count.w == 1);
+        CHECK(cfg.stage_count.y == 0);
+        CHECK(Vulkan::StandInShadingRateOf(Vulkan::StandInShaderId(variant, 2)) == 0);
+
+        fs.lighting.enable.Assign(1);
+        REQUIRE(Vulkan::StandInConfigure(fs, user, TextureType::Texture2D, 2, cfg, variant));
+        CHECK(variant == Vulkan::STAND_IN_OWN_PIXEL_FULL_VARIANT);
+        CHECK(cfg.stage_count.y == 0);
+
+        auto fs_blend = make_fs();
+        fs_blend.framebuffer.requested_rgb_blend.eq = BlendEq::Min;
+        fs_blend.framebuffer.requested_rgb_blend.src_factor = BlendFactor::SourceAlpha;
+        fs_blend.framebuffer.requested_rgb_blend.dst_factor = BlendFactor::One;
+        REQUIRE(Vulkan::StandInConfigure(fs_blend, user, TextureType::Texture2D, 2, cfg, variant));
+        CHECK(variant == Vulkan::STAND_IN_BLEND_FAST_VARIANT);
+        CHECK(cfg.blend.x == 1);
+        CHECK((cfg.blend.y & 255) == static_cast<s32>(BlendFactor::SourceAlpha));
+        CHECK((cfg.blend.y >> 8) == static_cast<s32>(BlendFactor::One));
+        CHECK(cfg.stage_count.y == 0);
+        CHECK(Vulkan::StandInShadingRateOf(Vulkan::StandInShaderId(variant, 2)) == 0);
+    }
+
+    SECTION("CustomNormal and ShadowCube refusal") {
+        auto fs = make_fs();
+        fs.lighting.enable.Assign(1);
+        user.use_custom_normal.Assign(1);
+        REQUIRE(Vulkan::StandInConfigure(fs, user, TextureType::Texture2D, 2, cfg, variant));
+        CHECK(variant == Vulkan::STAND_IN_CUSTOM_NORMAL_VARIANT);
+        CHECK(cfg.lighting.y == 3);
+        CHECK(cfg.stage_count.y == 2);
+
+        user.raw = 0;
+        CHECK_FALSE(Vulkan::StandInConfigure(fs, user, TextureType::ShadowCube, 2, cfg, variant));
+        CHECK(Vulkan::StandInWhyNotKnown(fs, user, TextureType::ShadowCube) != nullptr);
+    }
+}
+
+TEST_CASE("SPIRV::GenerateVertexShader emits valid SPIR-V 1.3 across all PICA VS ops and control flow",
+          "[video_core]") {
+    using namespace Pica::Shader::Generator;
+    using nihstro::Instruction;
+    using nihstro::OpCode;
+
+    const auto make_swizzle = [](u32 dest_mask, u32 s1x = 0, u32 s1y = 1, u32 s1z = 2, u32 s1w = 3,
+                                 bool neg1 = false, u32 s2x = 0, u32 s2y = 1, u32 s2z = 2,
+                                 u32 s2w = 3, bool neg2 = false, u32 s3x = 0, u32 s3y = 1,
+                                 u32 s3z = 2, u32 s3w = 3, bool neg3 = false) -> u32 {
+        const u32 s1 = (s1x << 6) | (s1y << 4) | (s1z << 2) | s1w;
+        const u32 s2 = (s2x << 6) | (s2y << 4) | (s2z << 2) | s2w;
+        const u32 s3 = (s3x << 6) | (s3y << 4) | (s3z << 2) | s3w;
+        return (dest_mask & 0xFu) | (neg1 ? (1u << 4) : 0u) | (s1 << 5) |
+               (neg2 ? (1u << 13) : 0u) | (s2 << 14) | (neg3 ? (1u << 22) : 0u) | (s3 << 23);
+    };
+
+    const auto arith = [](OpCode::Id op, u32 dest, u32 src1, u32 src2, u32 swz, u32 addr = 0) -> u32 {
+        Instruction ins{};
+        ins.opcode.Assign(op);
+        ins.common.dest.Assign(dest);
+        ins.common.src1.Assign(src1);
+        ins.common.src2.Assign(src2);
+        ins.common.operand_desc_id.Assign(swz);
+        ins.common.address_register_index.Assign(addr);
+        return ins.hex;
+    };
+
+    const auto mad_op = [](OpCode::Id op, u32 dest, u32 src1, u32 src2, u32 src3, u32 swz,
+                           u32 addr = 0) -> u32 {
+        Instruction ins{};
+        ins.opcode.Assign(op);
+        ins.mad.dest.Assign(dest);
+        ins.mad.src1.Assign(src1);
+        ins.mad.src2.Assign(src2);
+        ins.mad.src3.Assign(src3);
+        ins.mad.operand_desc_id.Assign(swz);
+        ins.mad.address_register_index.Assign(addr);
+        return ins.hex;
+    };
+
+    const auto flow = [](OpCode::Id op, u32 dest, u32 num, u32 uniform_id = 0,
+                         Instruction::FlowControlType::Op cop =
+                             Instruction::FlowControlType::Op::JustX,
+                         u32 refx = 1, u32 refy = 1) -> u32 {
+        Instruction ins{};
+        ins.opcode.Assign(op);
+        ins.flow_control.dest_offset.Assign(dest);
+        ins.flow_control.num_instructions.Assign(num);
+        ins.flow_control.bool_uniform_id.Assign(uniform_id);
+        ins.flow_control.op.Assign(cop);
+        ins.flow_control.refx.Assign(refx);
+        ins.flow_control.refy.Assign(refy);
+        return ins.hex;
+    };
+
+    const auto check_spv = [](const char* tag, const Pica::ShaderSetup& setup,
+                              const PicaVSConfig& cfg, const ExtraVSConfig& extra) {
+        const auto spv = SPIRV::GenerateVertexShader(setup, cfg, extra);
+        REQUIRE(spv.size() >= 10);
+        CHECK(spv[0] == 0x07230203u); // SPIR-V magic
+        CHECK(spv[1] == 0x00010300u); // SPIR-V 1.3
+        if (const char* dump_dir = std::getenv("AZAHAR_DUMP_TEST_SPV"); dump_dir && *dump_dir) {
+            const std::string spv_path = std::string(dump_dir) + "/" + tag + ".spv";
+            std::ofstream out(spv_path, std::ios::binary);
+            out.write(reinterpret_cast<const char*>(spv.data()),
+                      static_cast<std::streamsize>(spv.size() * sizeof(u32)));
+            const std::string glsl = GLSL::GenerateVertexShader(setup, cfg, extra);
+            if (!glsl.empty()) {
+                const std::string glsl_path = std::string(dump_dir) + "/" + tag + ".vert";
+                std::ofstream gout(glsl_path);
+                gout << "#version 450\n#define VULKAN 1\n" << glsl;
+            }
+        }
+        return spv;
+    };
+
+    const auto make_base_config = [](Pica::RegsInternal& regs, Pica::ShaderSetup& setup,
+                                     bool wide = false) {
+        regs.rasterizer.vs_output_total.Assign(3);
+        regs.vs.output_mask.Assign(0x7);
+        regs.rasterizer.vs_output_attributes[0].map_x.Assign(
+            Pica::RasterizerRegs::VSOutputAttributes::POSITION_X);
+        regs.rasterizer.vs_output_attributes[0].map_y.Assign(
+            Pica::RasterizerRegs::VSOutputAttributes::POSITION_Y);
+        regs.rasterizer.vs_output_attributes[0].map_z.Assign(
+            Pica::RasterizerRegs::VSOutputAttributes::POSITION_Z);
+        regs.rasterizer.vs_output_attributes[0].map_w.Assign(
+            Pica::RasterizerRegs::VSOutputAttributes::POSITION_W);
+        regs.rasterizer.vs_output_attributes[1].map_x.Assign(
+            Pica::RasterizerRegs::VSOutputAttributes::COLOR_R);
+        regs.rasterizer.vs_output_attributes[1].map_y.Assign(
+            Pica::RasterizerRegs::VSOutputAttributes::COLOR_G);
+        regs.rasterizer.vs_output_attributes[1].map_z.Assign(
+            Pica::RasterizerRegs::VSOutputAttributes::COLOR_B);
+        regs.rasterizer.vs_output_attributes[1].map_w.Assign(
+            Pica::RasterizerRegs::VSOutputAttributes::COLOR_A);
+        regs.rasterizer.vs_output_attributes[2].map_x.Assign(
+            Pica::RasterizerRegs::VSOutputAttributes::TEXCOORD0_U);
+        regs.rasterizer.vs_output_attributes[2].map_y.Assign(
+            Pica::RasterizerRegs::VSOutputAttributes::TEXCOORD0_V);
+        PicaVSConfig cfg{regs, setup};
+        cfg.state.wide_top_screen = wide ? 1 : 0;
+        return cfg;
+    };
+
+    const auto make_extra = [](bool sanitize_mul, bool use_gs, bool clip_planes) {
+        ExtraVSConfig extra{};
+        extra.use_clip_planes = clip_planes ? 1 : 0;
+        extra.use_geometry_shader = use_gs ? 1 : 0;
+        extra.sanitize_mul = sanitize_mul ? 1 : 0;
+        extra.separable_shader = 1;
+        extra.load_flags.fill(AttribLoadFlags::Float);
+        extra.load_flags[1] = AttribLoadFlags::Sint | AttribLoadFlags::ZeroW;
+        extra.load_flags[2] = AttribLoadFlags::Uint;
+        return extra;
+    };
+
+    SECTION("Full arithmetic, swizzles, partial masks, sanitize_mul, wide, clip, GS passthrough") {
+        Pica::RegsInternal regs{};
+        Pica::ShaderSetup setup{};
+        Pica::SwizzleData swz{};
+        swz[0] = make_swizzle(0xF);                                // xyzw, identity
+        swz[1] = make_swizzle(0x8, 3, 2, 1, 0, true);              // .x only, negated wzyx
+        swz[2] = make_swizzle(0xE, 0, 1, 2, 3, false, 1, 1, 1, 1); // .xyz (3 comps)
+        swz[3] = make_swizzle(0x3, 0, 1, 2, 3, false, 0, 1, 2, 3, true); // .zw (2 comps)
+        setup.UpdateSwizzleData(swz, 4);
+
+        Pica::ProgramCode code{};
+        u32 pc = 0;
+        code[pc++] = arith(OpCode::Id::MOV, 0x10, 0x00, 0x00, 0);          // r0 = v0
+        code[pc++] = arith(OpCode::Id::ADD, 0x11, 0x01, 0x20, 0);          // r1 = v1 + c0
+        code[pc++] = arith(OpCode::Id::MUL, 0x12, 0x10, 0x11, 0);          // r2 = r0 * r1
+        code[pc++] = arith(OpCode::Id::FLR, 0x12, 0x12, 0x00, 2);          // r2.xyz = floor(r2)
+        code[pc++] = arith(OpCode::Id::MAX, 0x12, 0x12, 0x02, 3);          // r2.zw = max(r2, -v2)
+        code[pc++] = arith(OpCode::Id::MIN, 0x12, 0x12, 0x21, 0);          // r2 = min(r2, c1)
+        code[pc++] = arith(OpCode::Id::DP3, 0x13, 0x10, 0x22, 1);          // r3.x = dp3
+        code[pc++] = arith(OpCode::Id::DP4, 0x13, 0x10, 0x23, 2);          // r3.xyz = dp4
+        code[pc++] = arith(OpCode::Id::DPH, 0x13, 0x10, 0x24, 3);          // r3.zw = dph
+        code[pc++] = arith(OpCode::Id::RCP, 0x14, 0x13, 0x00, 1);          // r4.x = 1/r3.x
+        code[pc++] = arith(OpCode::Id::RSQ, 0x14, 0x13, 0x00, 2);          // r4.xyz = rsq
+        code[pc++] = arith(OpCode::Id::EX2, 0x15, 0x14, 0x00, 1);          // r5.x = exp2
+        code[pc++] = arith(OpCode::Id::LG2, 0x15, 0x15, 0x00, 3);          // r5.zw = log2
+        code[pc++] = arith(OpCode::Id::SGE, 0x16, 0x10, 0x11, 0);          // r6 = sge
+        code[pc++] = arith(OpCode::Id::SLT, 0x16, 0x16, 0x12, 2);          // r6.xyz = slt
+        code[pc++] = mad_op(OpCode::Id::MAD, 0x00, 0x10, 0x11, 0x25, 0);   // o0 = r0*r1 + c5
+        code[pc++] = mad_op(OpCode::Id::MADI, 0x01, 0x12, 0x26, 0x16, 2);  // o1.xyz = mad inv
+        code[pc++] = arith(OpCode::Id::MOV, 0x02, 0x15, 0x00, 3);          // o2.zw = r5
+        code[pc++] = flow(OpCode::Id::END, 0, 0);
+        setup.UpdateProgramCode(code, pc);
+
+        const auto cfg = make_base_config(regs, setup, true);
+        check_spv("vs_arith_fast", setup, cfg, make_extra(false, false, true));
+        check_spv("vs_arith_sane", setup, cfg, make_extra(true, false, true));
+        check_spv("vs_arith_gs", setup, cfg, make_extra(false, true, false));
+    }
+
+    SECTION("MOVA, relative uniform addressing, LOOP, CMP, IFC/IFU, CALL, forward & backward JMP") {
+        Pica::RegsInternal regs{};
+        Pica::ShaderSetup setup{};
+        Pica::SwizzleData swz{};
+        swz[0] = make_swizzle(0xF);
+        swz[1] = make_swizzle(0xC); // .xy for MOVA
+        setup.UpdateSwizzleData(swz, 2);
+
+        // Program 1: MOVA + LOOP + CMP + IFC/IFU + CALL + forward JMP (straight_jumps = true)
+        Pica::ProgramCode code{};
+        u32 pc = 0;
+        code[pc++] = arith(OpCode::Id::MOVA, 0x00, 0x00, 0x00, 1); // addr.xy = ivec2(v0)
+        code[pc++] = arith(OpCode::Id::MOV, 0x10, 0x20, 0x00, 0, 1); // r0 = c[0 + a0.x]
+        code[pc++] = arith(OpCode::Id::ADD, 0x10, 0x10, 0x21, 0, 2); // r0 += c[1 + a0.y]
+        // LOOP i0 from pc+1 (4) to dest_offset (5) inclusive
+        code[pc++] = flow(OpCode::Id::LOOP, 5, 0, 0);
+        code[pc++] = arith(OpCode::Id::ADD, 0x10, 0x10, 0x22, 0, 3); // r0 += c[2 + aL]
+        code[pc++] = arith(OpCode::Id::NOP, 0, 0, 0, 0);
+        // CMP with different x/y ops
+        {
+            Instruction cmp{};
+            cmp.opcode.Assign(OpCode::Id::CMP);
+            cmp.common.src1.Assign(0x10);
+            cmp.common.src2.Assign(0x23);
+            cmp.common.operand_desc_id.Assign(0);
+            cmp.common.compare_op.x.Assign(Instruction::Common::CompareOpType::Op::LessThan);
+            cmp.common.compare_op.y.Assign(Instruction::Common::CompareOpType::Op::GreaterEqual);
+            code[pc++] = cmp.hex;
+        }
+        // IFC (pc=7): if=[8..9), else=[9..10)
+        code[pc++] = flow(OpCode::Id::IFC, 9, 1, 0, Instruction::FlowControlType::Op::And, 1, 0);
+        code[pc++] = arith(OpCode::Id::ADD, 0x10, 0x10, 0x24, 0); // pc=8
+        code[pc++] = arith(OpCode::Id::MUL, 0x10, 0x10, 0x25, 0); // pc=9
+        // CALLU b1 -> sub at [15..17)
+        code[pc++] = flow(OpCode::Id::CALLU, 15, 2, 1); // pc=10
+        // Forward JMPC -> pc=13
+        code[pc++] = flow(OpCode::Id::JMPC, 13, 0, 0, Instruction::FlowControlType::Op::JustX, 1, 1);
+        code[pc++] = arith(OpCode::Id::ADD, 0x10, 0x10, 0x26, 0); // pc=12
+        code[pc++] = arith(OpCode::Id::MOV, 0x00, 0x10, 0x00, 0); // pc=13
+        code[pc++] = flow(OpCode::Id::END, 0, 0);                 // pc=14
+        // Subroutine [15..17)
+        code[pc++] = arith(OpCode::Id::ADD, 0x10, 0x10, 0x27, 0); // pc=15
+        code[pc++] = arith(OpCode::Id::MOV, 0x01, 0x10, 0x00, 0); // pc=16
+        setup.UpdateProgramCode(code, pc);
+
+        auto cfg = make_base_config(regs, setup, false);
+        check_spv("vs_flow_forward", setup, cfg, make_extra(false, false, true));
+        // Also test bool specialization resolving CALLU
+        cfg.state.bool_uniform_mask = 0x2;
+        cfg.state.bool_uniform_values = 0x2;
+        check_spv("vs_flow_spec", setup, cfg, make_extra(true, false, false));
+
+        // Program 2: Backward jump (straight_jumps = false -> OpSwitch inside loop)
+        Pica::ProgramCode back_code{};
+        u32 bpc = 0;
+        back_code[bpc++] = arith(OpCode::Id::MOV, 0x10, 0x00, 0x00, 0); // pc=0
+        // pc=1: loop target
+        back_code[bpc++] = arith(OpCode::Id::ADD, 0x10, 0x10, 0x20, 0); // pc=1
+        back_code[bpc++] = flow(OpCode::Id::JMPU, 1, 0, 0);             // pc=2: if b0 jump back to 1
+        back_code[bpc++] = arith(OpCode::Id::MOV, 0x00, 0x10, 0x00, 0); // pc=3
+        back_code[bpc++] = flow(OpCode::Id::END, 0, 0);                 // pc=4
+        Pica::ShaderSetup back_setup{};
+        back_setup.UpdateSwizzleData(swz, 2);
+        back_setup.UpdateProgramCode(back_code, bpc);
+        const auto back_cfg = make_base_config(regs, back_setup, false);
+        check_spv("vs_flow_backward", back_setup, back_cfg, make_extra(false, false, false));
+
+        // Program 3: Non-ending program cleanly returns empty vector
+        Pica::ProgramCode bad_code{};
+        bad_code[0] = arith(OpCode::Id::MOV, 0x00, 0x00, 0x00, 0);
+        Pica::ShaderSetup bad_setup{};
+        bad_setup.UpdateSwizzleData(swz, 2);
+        bad_setup.UpdateProgramCode(bad_code, 1);
+        const auto bad_cfg = make_base_config(regs, bad_setup, false);
+        CHECK(SPIRV::GenerateVertexShader(bad_setup, bad_cfg, make_extra(false, false, false))
+                  .empty());
+    }
+
+    SECTION("TrivialVertexShader (narrow/wide, clip on/off) and FixedGeometryShader (clip on/off)") {
+        const auto check_blob = [](const char* tag, const std::vector<u32>& spv,
+                                   const std::string& glsl, const char* ext) {
+            REQUIRE(spv.size() >= 10);
+            CHECK(spv[0] == 0x07230203u); // SPIR-V magic
+            CHECK(spv[1] == 0x00010300u); // SPIR-V 1.3
+            if (const char* dump_dir = std::getenv("AZAHAR_DUMP_TEST_SPV");
+                dump_dir && *dump_dir) {
+                const std::string spv_path = std::string(dump_dir) + "/" + tag + ".spv";
+                std::ofstream out(spv_path, std::ios::binary);
+                out.write(reinterpret_cast<const char*>(spv.data()),
+                          static_cast<std::streamsize>(spv.size() * sizeof(u32)));
+                if (!glsl.empty()) {
+                    const std::string glsl_path = std::string(dump_dir) + "/" + tag + ext;
+                    std::ofstream gout(glsl_path);
+                    gout << "#version 450\n#define VULKAN 1\n" << glsl;
+                }
+            }
+        };
+
+        check_blob("vs_trivial_narrow_clip", SPIRV::GenerateTrivialVertexShader(true, false),
+                   GLSL::GenerateTrivialVertexShader(true, true, false), ".vert");
+        check_blob("vs_trivial_wide_clip", SPIRV::GenerateTrivialVertexShader(true, true),
+                   GLSL::GenerateTrivialVertexShader(true, true, true), ".vert");
+        check_blob("vs_trivial_narrow_noclip", SPIRV::GenerateTrivialVertexShader(false, false),
+                   GLSL::GenerateTrivialVertexShader(false, true, false), ".vert");
+
+        Pica::RegsInternal gs_regs{};
+        Pica::ShaderSetup gs_setup{};
+        make_base_config(gs_regs, gs_setup, false);
+        gs_regs.rasterizer.vs_output_total.Assign(4);
+        gs_regs.vs.output_mask.Assign(0xF);
+        gs_regs.rasterizer.vs_output_attributes[3].map_x.Assign(
+            Pica::RasterizerRegs::VSOutputAttributes::QUATERNION_X);
+        gs_regs.rasterizer.vs_output_attributes[3].map_y.Assign(
+            Pica::RasterizerRegs::VSOutputAttributes::QUATERNION_Y);
+        gs_regs.rasterizer.vs_output_attributes[3].map_z.Assign(
+            Pica::RasterizerRegs::VSOutputAttributes::QUATERNION_Z);
+        gs_regs.rasterizer.vs_output_attributes[3].map_w.Assign(
+            Pica::RasterizerRegs::VSOutputAttributes::QUATERNION_W);
+        const PicaFixedGSConfig gs_cfg{gs_regs};
+        const ExtraFixedGSConfig gs_clip{1, 1};
+        const ExtraFixedGSConfig gs_noclip{0, 1};
+
+        check_blob("gs_fixed_clip", SPIRV::GenerateFixedGeometryShader(gs_cfg, gs_clip),
+                   GLSL::GenerateFixedGeometryShader(gs_cfg, gs_clip), ".geom");
+        check_blob("gs_fixed_noclip", SPIRV::GenerateFixedGeometryShader(gs_cfg, gs_noclip),
+                   GLSL::GenerateFixedGeometryShader(gs_cfg, gs_noclip), ".geom");
+    }
 }
 
 } // namespace

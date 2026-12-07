@@ -82,6 +82,11 @@ Shader::Shader(const Instance& instance, vk::ShaderStageFlagBits stage, std::str
     MarkDone();
 }
 
+Shader::Shader(const Instance& instance, std::span<const u32> spirv) : Shader{instance} {
+    module = CompileSPV(spirv, instance.GetDevice());
+    MarkDone();
+}
+
 Shader::~Shader() {
     if (device && module) {
         device.destroyShaderModule(module);
@@ -807,10 +812,18 @@ bool GraphicsPipeline::Build(bool fail_on_compile_required, bool for_waiting_dra
                     part_info.flags |=
                         vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequiredEXT;
                 }
-                // (The stand-in's fragment stage goes into the cache kept for it)
+                // The stand-in's fragment stage and the pass-through vertex shaders (narrow/wide,
+                // TRIVIAL_VERTEX_SHADER=0 / WIDE_TRIVIAL_VERTEX_SHADER=1 without a geometry shader)
+                // are identical across every title: keeping both in the shared stand-in driver
+                // cache lets WarmStandIn and StandInOnCpu hit the driver cache synchronously on
+                // frame 0 of a cold title.
                 vk::PipelineCache part_cache = pipeline_cache;
-                if (subset == Subset::eFragmentShader &&
-                    IsStandInShader(info.state.shader_ids[1])) {
+                const bool is_shared_trivial_vs =
+                    subset == Subset::ePreRasterizationShaders && info.state.shader_ids[0] <= 1 &&
+                    info.state.shader_ids[2] == 0;
+                if ((subset == Subset::eFragmentShader &&
+                     IsStandInShader(info.state.shader_ids[1])) ||
+                    is_shared_trivial_vs) {
                     if (const VkPipelineCache own =
                             stand_in_driver_cache.load(std::memory_order_acquire)) {
                         part_cache = vk::PipelineCache{own};
