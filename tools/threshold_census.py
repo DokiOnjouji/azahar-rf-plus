@@ -7,6 +7,7 @@ import re
 import sys
 
 DEFAULT_PATHS = [
+    "src/core/heuristics/clock_governor_policy.h",
     "src/core/memory/guard_policy.h",
     "src/core/memory/gpu_guard.h",
     "src/core/memory/late_writes.h",
@@ -14,9 +15,15 @@ DEFAULT_PATHS = [
     "src/video_core/work_rules/repeated_eye_rule.h",
     "src/video_core/work_rules/repeated_run_rule.h",
     "src/video_core/work_rules/twin_pass_rule.h",
+    "src/video_core/heuristics/downscaled_target_policy.h",
+    "src/video_core/heuristics/late_readback_policy.h",
     "src/video_core/heuristics/pacing_policy.h",
+    "src/video_core/heuristics/resolution_policy.h",
+    "src/video_core/heuristics/scale_policy.h",
     "src/video_core/liveness/column_use.h",
+    "src/video_core/liveness/frame_graph.h",
     "src/video_core/liveness/memory_ranges.h",
+    "src/video_core/liveness/trust_policy.h",
     "src/video_core/frame_liveness.h",
     "src/video_core/frame_liveness.cpp",
     "src/video_core/pica/pica_core_internal.h",
@@ -27,6 +34,7 @@ DEFAULT_PATHS = [
     "src/video_core/pica/list_handover.h",
     "src/video_core/renderer_vulkan/vk_depth_first_policy.h",
     "src/video_core/renderer_vulkan/vk_draw_reuse_policy.h",
+    "src/video_core/renderer_vulkan/vk_render_pass_policy.h",
     "src/video_core/renderer_vulkan/vk_rasterizer_stand_in.cpp",
     "src/video_core/gpu.cpp",
 ]

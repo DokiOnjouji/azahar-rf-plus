@@ -54,11 +54,8 @@ constexpr vk::BufferUsageFlags BUFFER_USAGE =
 /// How many states of draws are kept (DrawSite), each in the one slot its hash comes to.
 constexpr u32 DRAW_SITE_BITS = DrawSite::SITE_BITS;
 
-/// The emulated memory for the host GPU to use where it is, if that is asked for
+/// The emulated memory for the host GPU to use where it is
 [[nodiscard]] std::span<u8> PoolForGpu(Memory::MemorySystem& memory) {
-    if ((Common::TraceMarkers::Experiments2() & Common::TraceMarkers::LegacyVertexCopies) != 0) {
-        return {};
-    }
     return memory.GetHostPool();
 }
 
@@ -255,10 +252,6 @@ void RasterizerVulkan::TickFrame() {
     // for here. With LibRetro the frontend owns the device and that progress is not known.
 #ifdef HAVE_LIBRETRO
     scheduler.WaitWorker();
-#else
-    if (Common::TraceMarkers::Experiments() & Common::TraceMarkers::LegacyFrameHandoff) {
-        scheduler.WaitWorker();
-    }
 #endif
     res_cache.TickFrame();
     runtime.FreeRetired();
@@ -613,9 +606,6 @@ void RasterizerVulkan::SetupFixedAttribs() {
 void RasterizerVulkan::LookUpDrawSite() {
     site = nullptr;
     site_matches = false;
-    if ((Common::TraceMarkers::Experiments2() & Common::TraceMarkers::LegacyDrawResolve) != 0) {
-        return;
-    }
     if (draw_sites.empty()) {
         draw_sites.resize(std::size_t{1} << DRAW_SITE_BITS);
     }
@@ -900,23 +890,16 @@ bool RasterizerVulkan::AccelerateDrawBatchInternal(bool is_indexed) {
             left_out_draw = LeftOutDraw{1, pipeline_info.Hash(), frame_count};
             return true;
         }
-        if ((Common::TraceMarkers::Experiments2() & Common::TraceMarkers::LegacySmallDrawWait) ==
-            0) {
-            LogWaitingDraw("its pipeline", "small, shaded on the CPU and waited for");
-            waiting_cpu_batch = true;
-            // It has to be drawn now, but not with this pipeline: its vertex shader can take
-            // the driver tens of milliseconds, and the render thread would stand still for
-            // them. The caller shades the few vertices on the CPU when this fails and draws
-            // them with the pass-through vertex shader, which is always there. What is left to
-            // wait for is the fragment shader, a few milliseconds, if that is new as well. The
-            // pipeline asked for here is built in the background for the frames to come.
-            LOG_SHADER_TIMING("Small draw shown with its vertices shaded on the CPU");
-            return false;
-        }
-        pipeline = pipeline_cache.FindPipeline(pipeline_info, true);
-        if (!pipeline) {
-            return true;
-        }
+        LogWaitingDraw("its pipeline", "small, shaded on the CPU and waited for");
+        waiting_cpu_batch = true;
+        // It has to be drawn now, but not with this pipeline: its vertex shader can take
+        // the driver tens of milliseconds, and the render thread would stand still for
+        // them. The caller shades the few vertices on the CPU when this fails and draws
+        // them with the pass-through vertex shader, which is always there. What is left to
+        // wait for is the fragment shader, a few milliseconds, if that is new as well. The
+        // pipeline asked for here is built in the background for the frames to come.
+        LOG_SHADER_TIMING("Small draw shown with its vertices shaded on the CPU");
+        return false;
     }
 
     if (stood_in && !own_there) {
@@ -1130,9 +1113,8 @@ void RasterizerVulkan::NoteTexelSteppedUnits(u32 units) {
 }
 
 bool RasterizerVulkan::WantsDepthResets(bool stencil_too) const {
-    return (stencil_too || stencil_tested_frame == 0 ||
-            frame_count - stencil_tested_frame > STENCIL_FORGOTTEN_AFTER) &&
-           (Common::TraceMarkers::Experiments5() & Common::TraceMarkers::LegacyBackdropDepth) == 0;
+    return stencil_too || stencil_tested_frame == 0 ||
+           frame_count - stencil_tested_frame > STENCIL_FORGOTTEN_AFTER;
 }
 
 bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed, const VideoCore::DrawHints& hints) {
@@ -1173,8 +1155,7 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed, const VideoCore::D
         bound_target.valid && !shadow_rendering && bound_target.color_addr == target.color_addr &&
         bound_target.depth_addr == target.depth_addr && bound_target.width == target.width &&
         bound_target.height == target.height && bound_target.color_format == target.color_format &&
-        bound_target.depth_format == target.depth_format &&
-        !(Common::TraceMarkers::Experiments() & Common::TraceMarkers::LegacyAttachments);
+        bound_target.depth_format == target.depth_format;
     const bool using_color_fb = needs_color_fb || (same_target && bound_target.color);
     const bool using_depth_fb = needs_depth_fb || (same_target && bound_target.depth);
     if (!same_target || target_use_frame != frame_count) {
@@ -1286,8 +1267,7 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed, const VideoCore::D
         framebuffer->depth_level == 0 && framebuffer->depth_id &&
         framebuffer->Format(SurfaceType::Depth) != VideoCore::PixelFormat::Invalid &&
         renderpass_cache.OpenFramebuffer() !=
-            reinterpret_cast<uintptr_t>(static_cast<VkFramebuffer>(framebuffer->Handle())) &&
-        (Common::TraceMarkers::Experiments5() & Common::TraceMarkers::LegacyDepthQuadClears) == 0) {
+            reinterpret_cast<uintptr_t>(static_cast<VkFramebuffer>(framebuffer->Handle()))) {
         using CompareFunc = Pica::FramebufferRegs::CompareFunc;
         const auto& merger = regs.framebuffer.output_merger;
         const auto& stencil = merger.stencil_test;
@@ -1354,8 +1334,7 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed, const VideoCore::D
     // shader, pipeline and textures (ConstantDrawColour says when that holds).
     if (hints.overwrites_color && needs_color_fb && !shadow_rendering &&
         framebuffer->Samples() == 1 && framebuffer->color_level == 0 &&
-        framebuffer->Format(SurfaceType::Color) != VideoCore::PixelFormat::Invalid &&
-        (Common::TraceMarkers::Experiments4() & Common::TraceMarkers::LegacyQuadClears) == 0) {
+        framebuffer->Format(SurfaceType::Color) != VideoCore::PixelFormat::Invalid) {
         u32 why = 0;
         const auto colour = ConstantDrawColour(regs, hints.vertex_colour, &why);
         Common::Hitches::NoteFullAreaDraw(why);
@@ -1432,14 +1411,12 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed, const VideoCore::D
         const u32 frame = static_cast<u32>(frame_count);
         const bool reads_own =
             hints.own_pixel_units != 0 && write_color_fb && framebuffer->Samples() == 1 &&
-            framebuffer->color_level == 0 && !instance.OwnPixelReadsByPrimitive() &&
-            (Common::TraceMarkers::Experiments5() & Common::TraceMarkers::LegacyOwnPixelSwaps) == 0;
+            framebuffer->color_level == 0 && !instance.OwnPixelReadsByPrimitive();
         // (As SyncTextureUnits takes the second image)
         const bool second_image_does =
             reads_own && !color_target.read_in_place && hints.overwrites_color &&
             !pipeline_info.state.blending.rgb_blend_emulation &&
             !pipeline_info.state.blending.alpha_blend_emulation &&
-            (Common::TraceMarkers::Experiments() & Common::TraceMarkers::LegacyAttachments) == 0 &&
             color_target.CanSwapForOverwrite() && !color_target.SwapsCost();
         if (reads_own && !second_image_does && color_target.MakeReadInPlace()) {
             if (!color_target.read_in_place) {
@@ -1511,14 +1488,10 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed, const VideoCore::D
 
     // Sync and bind the shader. With Z-buffering the viewport applies the PICA depth range, so
     // the shader does not write depth and the host GPU can reject hidden fragments early.
-    const auto depth_range =
-        (Common::TraceMarkers::Experiments() & Common::TraceMarkers::LegacyDepthWrite)
-            ? std::nullopt
-            : Pica::Shader::GetViewportDepthRange(regs.rasterizer);
+    const auto depth_range = Pica::Shader::GetViewportDepthRange(regs.rasterizer);
     // A scissor that keeps the inside of a rectangle is done with the scissor of the draw
     const bool host_scissor =
-        regs.rasterizer.scissor_test.mode == Pica::RasterizerRegs::ScissorMode::Include &&
-        (Common::TraceMarkers::Experiments() & Common::TraceMarkers::LegacyScissor) == 0;
+        regs.rasterizer.scissor_test.mode == Pica::RasterizerRegs::ScissorMode::Include;
     // A draw that writes no colour (a stencil mask, depth-only geometry) still has the scene's
     // lighting and combiner state set. Unless the alpha test can drop fragments by it, or the
     // shader writes a shadow map itself, what that state computes goes nowhere: such a draw
@@ -1528,13 +1501,10 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed, const VideoCore::D
     const auto& alpha_test = regs.framebuffer.output_merger.alpha_test;
     const bool color_unused =
         !write_color_fb && !shadow_rendering &&
-        (alpha_test.enable == 0 || alpha_test.func == Pica::FramebufferRegs::CompareFunc::Always) &&
-        (Common::TraceMarkers::Experiments() & Common::TraceMarkers::LegacyColourlessShader) == 0;
+        (alpha_test.enable == 0 || alpha_test.func == Pica::FramebufferRegs::CompareFunc::Always);
     // The lighting tables first: those that hold 0 or 1 throughout are put in the shader
     SyncAndUploadLUTsLF();
-    const bool fold_tables =
-        !regs.lighting.disable &&
-        (Common::TraceMarkers::Experiments4() & Common::TraceMarkers::LegacyFlatTables) == 0;
+    const bool fold_tables = !regs.lighting.disable;
     const u64 flat_tables =
         fold_tables ? u64{lut_flat_zero} | (u64{lut_flat_one} << 32) : u64{0};
     stand_in_draw = StandInDraw{
@@ -1817,8 +1787,7 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed, const VideoCore::D
     // draw came back from the CPU was shown without its glow, a quarter darker (with a cold
     // shader cache 8 to 16 frames in the first ten seconds of a battle; as before with
     // debug.azahar.experiment6 1024).
-    if (!draw_recorded && (Common::TraceMarkers::Experiments6() &
-                           Common::TraceMarkers::LegacyUndrawnTargetWrites) == 0) {
+    if (!draw_recorded) {
         fb_helper.SetWrittenAttachments(false, false);
     }
     // (Taken and not drawn, and not coming back from the CPU either: the target lacks it)
@@ -1843,8 +1812,7 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
     const bool may_swap =
         overwrites_color && framebuffer->Samples() == 1 && framebuffer->color_level == 0 &&
         !pipeline_info.state.blending.rgb_blend_emulation &&
-        !pipeline_info.state.blending.alpha_blend_emulation &&
-        (Common::TraceMarkers::Experiments() & Common::TraceMarkers::LegacyAttachments) == 0;
+        !pipeline_info.state.blending.alpha_blend_emulation;
 
     const auto pica_textures = regs.texturing.GetTextures();
     rows_from_top = 0;
@@ -2092,8 +2060,7 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
         const u64 tick = scheduler.CurrentTick();
         const bool same =
             reusable && last_texture_set.valid && last_texture_set.tick == tick &&
-            last_texture_set.bindings == wanted &&
-            (Common::TraceMarkers::Experiments2() & Common::TraceMarkers::LegacyTextureSets) == 0;
+            last_texture_set.bindings == wanted;
         if (!same) {
             texture_set = pipeline_cache.Acquire(DescriptorHeapType::Texture);
             for (u32 binding = 0; binding < 3; binding++) {
@@ -2191,8 +2158,7 @@ void RasterizerVulkan::SubmitPendingWork() {
     // in the render pass that is open. A submission ends the pass, and the one after it has to
     // load all that was stored. A game that draws its scene with a dozen command lists and more,
     // one after the other, paid that for each of them.
-    if ((Common::TraceMarkers::Experiments4() & Common::TraceMarkers::LegacyListSubmits) == 0 &&
-        (!scheduler.HasUnsentWork() || !scheduler.IsGpuRunningOut())) {
+    if (!scheduler.HasUnsentWork() || !scheduler.IsGpuRunningOut()) {
         return;
     }
     scheduler.Flush();
@@ -2207,10 +2173,7 @@ void RasterizerVulkan::FlushRegion(PAddr addr, u32 size) {
             res_cache.HoldsNewer(addr, size)) [[unlikely]] {
             Common::Hitches::NoteGpuCall(Common::Hitches::GpuCall::MemoryReadNewer);
         }
-        if ((Common::TraceMarkers::Experiments2() & Common::TraceMarkers::LegacyCachedPageReads) ==
-            0) {
-            res_cache.NoteCpuRead(addr, size);
-        }
+        res_cache.NoteCpuRead(addr, size);
         res_cache.NoteReadbackForGame(addr, size);
         CITRA_FRAME_DUMP(
             "game reads {:08X}+{}: the GPU holds newer there {}, on its page {}", addr, size,
@@ -2466,9 +2429,7 @@ void RasterizerVulkan::CountLightingLookups(u64 pixels) {
     const auto& regs = pica.regs.internal.lighting;
     // The lookups the shader makes: what flat tables leave of them too
     Pica::Shader::LightConfig lighting{regs};
-    if ((Common::TraceMarkers::Experiments4() & Common::TraceMarkers::LegacyFlatTables) == 0) {
-        lighting.FoldFlatTables(lut_flat_zero, lut_flat_one);
-    }
+    lighting.FoldFlatTables(lut_flat_zero, lut_flat_one);
     using LutConfig = Pica::Shader::LutConfig;
     const auto supported = [&](Sampler sampler) {
         return Pica::LightingRegs::IsLightingSamplerSupported(lighting.config, sampler);

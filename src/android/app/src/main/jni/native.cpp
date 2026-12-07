@@ -1430,22 +1430,6 @@ jboolean Java_org_citra_citra_1emu_NativeLibrary_nativeFileExists(JNIEnv* env, j
     return FileUtil::Exists(path);
 }
 
-void Java_org_citra_citra_1emu_NativeLibrary_deleteOpenGLShaderCache(JNIEnv* env, jobject obj,
-                                                                     jlong title_id) {
-    for (const std::string_view cache_type : {"separable", "conventional"}) {
-        const std::string path =
-            fmt::format("{}opengl/precompiled/{}/{:016X}.bin",
-                        FileUtil::GetUserPath(FileUtil::UserPath::ShaderDir), cache_type, title_id);
-        LOG_INFO(Frontend, "Deleting shader file: {}", path);
-        FileUtil::Delete(path);
-    }
-    const std::string path =
-        fmt::format("{}opengl/transferable/{:016X}.bin",
-                    FileUtil::GetUserPath(FileUtil::UserPath::ShaderDir), title_id);
-    LOG_INFO(Frontend, "Deleting shader file: {}", path);
-    FileUtil::Delete(path);
-}
-
 void Java_org_citra_citra_1emu_NativeLibrary_deleteVulkanShaderCache(JNIEnv* env, jobject obj,
                                                                      jlong title_id) {
     for (const std::string_view cache_type : {"vs", "fs", "gs", "pl"}) {

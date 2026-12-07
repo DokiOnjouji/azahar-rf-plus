@@ -261,9 +261,7 @@ void PlaceBuildWorker(bool background, [[maybe_unused]] int normal_nice) {
     constexpr int BELOW_OTHERS = 10;
     WorkerPlace* const place = OwnPlace();
     const Placement wanted =
-        (Common::TraceMarkers::Experiments5() & Common::TraceMarkers::LegacyBuildPlacement)
-            ? Placement::AsMade
-        : background && place && background_builds_throttled.load(std::memory_order_relaxed)
+        background && place && background_builds_throttled.load(std::memory_order_relaxed)
             ? Placement::HeldBack
             : Placement::AllCores;
     static thread_local cpu_set_t made_cores;
@@ -401,10 +399,6 @@ bool GraphicsPipeline::TryBuild(bool wait_built, bool for_draw) {
     // milliseconds later (Monster Hunter 4 Ultimate after a save state: 474 ms median).
     const bool shaders_pending = std::any_of(
         stages.begin(), stages.end(), [](Shader* shader) { return shader && !shader->IsDone(); });
-    if (!wait_built && shaders_pending &&
-        (Common::TraceMarkers::Experiments2() & Common::TraceMarkers::LegacyPipelineQueueing)) {
-        return false;
-    }
 
     // Ask the driver if it can give us the pipeline quickly.
     if (!shaders_pending && instance.IsPipelineCreationCacheControlSupported()) {
@@ -571,8 +565,7 @@ bool GraphicsPipeline::Build(bool fail_on_compile_required, bool for_waiting_dra
     const bool blend_copies_source =
         color_op == vk::BlendOp::eAdd && alpha_op == vk::BlendOp::eAdd &&
         src_color_factor == vk::BlendFactor::eOne && dst_color_factor == vk::BlendFactor::eZero &&
-        src_alpha_factor == vk::BlendFactor::eOne && dst_alpha_factor == vk::BlendFactor::eZero &&
-        (Common::TraceMarkers::Experiments() & Common::TraceMarkers::LegacyOpaqueBlend) == 0;
+        src_alpha_factor == vk::BlendFactor::eOne && dst_alpha_factor == vk::BlendFactor::eZero;
 
     const vk::PipelineColorBlendAttachmentState colorblend_attachment = {
         .blendEnable = blending.blend_enable && !blend_copies_source,

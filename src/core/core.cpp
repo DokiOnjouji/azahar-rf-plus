@@ -780,9 +780,6 @@ PerfStats::Results System::GetLastPerfStats() {
 }
 
 double System::GetStableFrameTimeScale() {
-    if (Common::TraceMarkers::Experiments() & Common::TraceMarkers::LegacyAudioOutput) {
-        return perf_stats->GetStableFrameTimeScale();
-    }
     // From the speed over the last second or so rather than the length of the last two frames,
     // which swings with every frame a game does more of its work in.
     //
@@ -891,9 +888,7 @@ System::ResultStatus System::Init(Frontend::EmuWindow& emu_window,
         }
         const bool translate_ahead =
             keep_code && memory->UsesHostMmu() &&
-            (Common::TraceMarkers::Experiments4() &
-             (Common::TraceMarkers::LegacyTranslation |
-              Common::TraceMarkers::NoAheadTranslation)) == 0;
+            (Common::TraceMarkers::Experiments4() & Common::TraceMarkers::NoAheadTranslation) == 0;
         if (!translate_ahead) {
             ahead_translation.reset();
         } else if (!ahead_translation || ahead_translation->GetProgramId() != program_id) {

@@ -283,7 +283,7 @@ void RestoreGlobalState(bool is_powered_on) {
 /// Gets the graphics API that should be used; not necessarily one set in settings
 Settings::GraphicsAPI GetWorkingGraphicsAPI() {
     auto graphics_api = Settings::values.graphics_api.GetValue();
-#if defined(ANDROID) && !defined(HAVE_LIBRETRO)
+#if defined(ANDROID) && !defined(HAVE_LIBRETRO) && defined(ENABLE_OPENGL)
     if (AndroidUtils::IsUsingAngleForOpenGL()) {
         graphics_api = Settings::GraphicsAPI::Vulkan;
     }

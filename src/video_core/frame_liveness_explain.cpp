@@ -23,8 +23,7 @@ void FrameLiveness::Explain() const {
     static constexpr std::array<const char*, static_cast<std::size_t>(Kind::Count)> names{
         "draw", "copy", "transfer", "fill", "read by the game"};
     const std::size_t total = previous.size() + current.size();
-    const bool lines_replace = (Common::TraceMarkers::Experiments5() &
-                                Common::TraceMarkers::LegacyGappedCopies) == 0;
+    constexpr bool lines_replace = true;
     const auto describe = [this](std::size_t index) {
         const Step& step = StepAt(index);
         std::string text = fmt::format("#{} {}", index, names[static_cast<std::size_t>(step.kind)]);
@@ -42,7 +41,7 @@ void FrameLiveness::Explain() const {
     MemoryRanges live;
     std::vector<Wanted> who;
     std::vector<std::string> lines;
-    for (int round = 0; round < MAX_ROUNDS; round++) {
+    for (int round = 0; round < LivenessGraphSolver::Thresholds::MAX_ROUNDS; round++) {
         const MemoryRanges at_end = live;
         lines.clear();
         std::vector<u64> told;
@@ -64,10 +63,12 @@ void FrameLiveness::Explain() const {
             u32 last = 0;
             MemoryRanges reads;
             if (step.last_row != 0) {
-                found = step.kind == Kind::Transfer ? TransferRows(step, live, false, first, last)
-                                                    : NeededRows(step, live, first, last);
+                found = step.kind == Kind::Transfer
+                            ? LivenessGraphSolver::TransferRows(step, live, shown_places, false,
+                                                                first, last)
+                            : LivenessGraphSolver::NeededRows(step, live, first, last);
                 if (found) {
-                    AddReadsFor(step, first, last, reads);
+                    LivenessGraphSolver::AddReadsFor(step, first, last, reads);
                 }
             } else {
                 const bool in_lines = lines_replace && step.lines.line != 0;
@@ -162,6 +163,7 @@ void FrameLiveness::NoteDifference() {
 }
 
 void FrameLiveness::LogOutline() const {
+    const auto& needed = solver.LastNeeded();
     const std::size_t offset = previous.size();
     if (needed.size() != offset + current.size()) {
         return;
@@ -199,9 +201,7 @@ void FrameLiveness::LogOutline() const {
             i = end;
             continue;
         }
-        const auto verdict = verdicts.find(step.key);
-        const bool out =
-            verdict != verdicts.end() && verdict->second.unneeded_streak >= REQUIRED_UNNEEDED;
+        const bool out = trust_policy.HasReachedUnneeded(step.key);
         const MemoryRange read = step.reads.empty() ? MemoryRange{} : step.reads[0];
         LOG_INFO(HW_GPU, "Unseen work, outline: {} from {:08X}-{:08X} to {:08X}-{:08X}: {}{}",
                  names[index(step.kind)], read.start, read.end, step.writes[0].start,

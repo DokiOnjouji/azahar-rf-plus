@@ -23,6 +23,8 @@ struct MemoryFillConfig;
 
 namespace VideoCore {
 
+class FrameLiveness;
+
 enum class LoadCallbackStage {
     Prepare,
     Preload,
@@ -99,6 +101,9 @@ public:
     /// Resets learned renderer heuristics (depth-first trials, target-use history, draw sites)
     /// when loading state, switching titles, or recreating the renderer (Phase 2 A-2).
     virtual void ResetHeuristics() {}
+
+    /// Binds the active FrameLiveness instance so FlushRegion reports guest reads without globals.
+    virtual void SetFrameLiveness(FrameLiveness*) {}
 
     /// Hands what has been drawn so far to the host GPU, for it to start on, where the
     /// rasterizer would otherwise keep it until the frame is composed

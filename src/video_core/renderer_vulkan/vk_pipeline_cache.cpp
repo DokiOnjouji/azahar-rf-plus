@@ -847,8 +847,7 @@ GraphicsPipeline* PipelineCache::FindPipeline(PipelineInfo& info, bool wait_buil
     const bool same_as_before =
         current_pipeline != nullptr && current_pipeline_cache == curr_disk_cache.get() &&
         current_pipeline->IsDone() &&
-        std::memcmp(&info.state, &current_info.state, sizeof(info.state)) == 0 &&
-        (Common::TraceMarkers::Experiments2() & Common::TraceMarkers::LegacyPipelineLookup) == 0;
+        std::memcmp(&info.state, &current_info.state, sizeof(info.state)) == 0;
     GraphicsPipeline* const pipeline =
         same_as_before ? current_pipeline : curr_disk_cache->GetPipeline(info);
     SaveDriverPipelineDiskCacheWhenDue();

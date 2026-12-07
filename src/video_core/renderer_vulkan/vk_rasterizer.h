@@ -64,6 +64,9 @@ public:
     void FlushAndInvalidateRegion(PAddr addr, u32 size) override;
     void ClearAll(bool flush) override;
     void ResetHeuristics() override;
+    void SetFrameLiveness(VideoCore::FrameLiveness* liveness) override {
+        res_cache.SetFrameLiveness(liveness);
+    }
     void SubmitPendingWork() override;
     bool AccelerateDisplayTransfer(const Pica::DisplayTransferConfig& config) override;
     bool AccelerateTextureCopy(const Pica::DisplayTransferConfig& config) override;

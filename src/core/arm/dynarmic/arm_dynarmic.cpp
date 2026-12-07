@@ -708,9 +708,7 @@ void ARM_Dynarmic::SetPageTable(const std::shared_ptr<Memory::PageTable>& page_t
     // The table that is set already means the same recompiler with the registers it has:
     // nothing to save, look up and load back. This is called at every switch between the
     // emulated cores, which mostly run threads of one process.
-    if (jit != nullptr && current_page_table == page_table &&
-        (Common::TraceMarkers::Experiments2() & Common::TraceMarkers::LegacyEmulationOverheads) ==
-            0) {
+    if (jit != nullptr && current_page_table == page_table) {
         return;
     }
     current_page_table = page_table;
@@ -767,11 +765,7 @@ std::unique_ptr<Dynarmic::A32::Jit> ARM_Dynarmic::MakeJit() {
     config.coprocessors[15] = std::make_shared<DynarmicCP15>(cp15_state);
     config.define_unpredictable_behaviour = true;
 
-    // The recompiler's dispatcher looks in its own table of recent blocks before it calls out
-    // for one; a profiling switch has it call out every time, as it used to
-    if (Common::TraceMarkers::Experiments2() & Common::TraceMarkers::LegacyDispatcher) {
-        config.optimizations &= ~Dynarmic::OptimizationFlag::FastDispatch;
-    }
+    // FastDispatch stays enabled in the recompiler's dispatcher.
 
     // Where the guest's registers are while its code runs: in the host's, unless the
     // profiling switch asks for the state in memory as it used to be
@@ -794,10 +788,8 @@ std::unique_ptr<Dynarmic::A32::Jit> ARM_Dynarmic::MakeJit() {
     config.conditional_instructions_in_blocks =
         (Common::TraceMarkers::Experiments3() &
          Common::TraceMarkers::ConditionalInstructionsSplitBlocks) == 0;
-    // Loads of constants next to the code are made as constants, unless the profiling switch
-    // asks for them as loads
-    fold_read_only_loads =
-        (Common::TraceMarkers::Experiments3() & Common::TraceMarkers::LegacyLiteralLoads) == 0;
+    // Loads of constants next to the code are folded as constants.
+    fold_read_only_loads = true;
     config.fold_read_only_loads = fold_read_only_loads;
     config.share_host_addresses =
         (Common::TraceMarkers::Experiments3() & Common::TraceMarkers::ShareHostAddresses) != 0;
@@ -815,8 +807,7 @@ std::unique_ptr<Dynarmic::A32::Jit> ARM_Dynarmic::MakeJit() {
 #endif
 
 #if CITRA_ARCH(arm64) && defined(__linux__)
-    config.translate_directly =
-        (Common::TraceMarkers::Experiments4() & Common::TraceMarkers::LegacyTranslation) == 0;
+    config.translate_directly = true;
     config.direct_translation_without =
         (Common::TraceMarkers::Experiments4() & Common::TraceMarkers::TranslationWithout) / 256;
     if (AheadTranslation* const ahead = system.GetAheadTranslation();

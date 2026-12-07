@@ -86,8 +86,6 @@ static_assert(sizeof(CommandHeader) == sizeof(u32), "CommandHeader has incorrect
  * (RestoreListResult) and the draws are not made, nor their vertices shaded. If one is not, what
  * the run changed is put back as it was and the list is carried out as usual. The interrupts
  * the list raises are held while it is checked, and raised as they would have been.
- *
- * Off with Experiments4 LegacyListRepeat (the renderer says it keeps no results then).
  */
 struct PicaCore::ListRepeat : ListRepeatPolicy::Thresholds {
     /// A draw's key is made of these parts (see RepeatDrawKey): the registers in twelve blocks;

@@ -296,10 +296,6 @@ private:
                 continue;
             }
             unheld_reads.fetch_add(1, std::memory_order_relaxed);
-            CHECKED_GUESS(false,
-                          "the decoder read a page the game keeps writing, {:08X}, for a list "
-                          "that came without a copy of it",
-                          addr);
             if (volatile_flag[page].exchange(2, std::memory_order_relaxed) == 1) {
                 std::scoped_lock lock{reference_mutex};
                 unheld_pages.push_back(static_cast<u32>(page));

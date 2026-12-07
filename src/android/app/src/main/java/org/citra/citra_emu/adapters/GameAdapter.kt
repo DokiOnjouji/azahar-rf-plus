@@ -698,14 +698,8 @@ class GameAdapter(
         }
 
         bottomSheetView.findViewById<MaterialButton>(R.id.delete_cache).setOnClickListener {
-            val options =
-                arrayOf(context.getString(R.string.vulkan), context.getString(R.string.opengles))
-            var selectedIndex = -1
-            val dialog = MaterialAlertDialogBuilder(context)
-                .setTitle(R.string.delete_cache_select_backend)
-                .setSingleChoiceItems(options, -1) { dialog, which ->
-                    selectedIndex = which
-                }
+            MaterialAlertDialogBuilder(context)
+                .setTitle(R.string.delete_shader_cache)
                 .setPositiveButton(android.R.string.ok) { _, _ ->
                     val progToast = Toast.makeText(
                         CitraApplication.appContext,
@@ -715,15 +709,7 @@ class GameAdapter(
                     progToast.show()
 
                     activity.lifecycleScope.launch(Dispatchers.IO) {
-                        when (selectedIndex) {
-                            0 -> {
-                                NativeLibrary.deleteVulkanShaderCache(game.titleId)
-                            }
-
-                            1 -> {
-                                NativeLibrary.deleteOpenGLShaderCache(game.titleId)
-                            }
-                        }
+                        NativeLibrary.deleteVulkanShaderCache(game.titleId)
 
                         activity.runOnUiThread {
                             progToast.cancel()
@@ -738,21 +724,7 @@ class GameAdapter(
                 .setNegativeButton(android.R.string.cancel) { dialog, _ ->
                     dialog.dismiss()
                 }
-                .create()
-
-            dialog.setOnShowListener {
-                val positiveButton = dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE)
-
-                positiveButton.isEnabled = false
-
-                val listView = dialog.listView
-                listView.setOnItemClickListener { _, _, position, _ ->
-                    selectedIndex = position
-                    positiveButton.isEnabled = true
-                }
-            }
-
-            dialog.show()
+                .show()
         }
 
         val bottomSheetBehavior = bottomSheetDialog.getBehavior()

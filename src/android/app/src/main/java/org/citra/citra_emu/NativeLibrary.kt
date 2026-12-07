@@ -312,7 +312,6 @@ object NativeLibrary {
 
     external fun nativeFileExists(path: String): Boolean
 
-    external fun deleteOpenGLShaderCache(titleId: Long)
     external fun deleteVulkanShaderCache(titleId: Long)
 
     external fun addDefaultSetting(key: String, value: String)

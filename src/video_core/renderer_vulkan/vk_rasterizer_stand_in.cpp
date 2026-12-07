@@ -32,10 +32,7 @@ bool RasterizerVulkan::StandInOnCpu(u32 vertices) {
     // the two are put together without the driver compiling anything). A GPU the stand-in is
     // not used on, one that cannot shade coarsely, left every such draw out.
     const bool stand_in_draws = stand_in && StandInEntryOfDraw(StandInRateOfDraw()) != nullptr;
-    if (!stand_in_draws &&
-        ((Common::TraceMarkers::Experiments6() &
-          Common::TraceMarkers::LegacyCoverWithStandInOnly) != 0 ||
-         !OwnPipelineForCpuVertices())) {
+    if (!stand_in_draws && !OwnPipelineForCpuVertices()) {
         return false;
     }
     if (stand_in_cpu_draw) {
@@ -229,9 +226,6 @@ void RasterizerVulkan::WarmStandIn(u32 rate, bool shadow_map_variants) {
 }
 
 bool RasterizerVulkan::SmallDrawMustShow(bool is_indexed) {
-    if (Common::TraceMarkers::Experiments2() & Common::TraceMarkers::LegacySmallDrawWait) {
-        return true;
-    }
     // What is drawn once has to be drawn: nothing would bring it back
     if (!target_redrawn) {
         LOG_SHADER_TIMING("Small draw waits for its pipeline: its target is not drawn anew");

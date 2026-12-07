@@ -17,7 +17,7 @@
 namespace Vulkan {
 
 bool RasterizerVulkan::KeepsListResults() const {
-    return (Common::TraceMarkers::Experiments4() & Common::TraceMarkers::LegacyListRepeat) == 0;
+    return true;
 }
 
 void RasterizerVulkan::RetireListImage(std::unique_ptr<Surface>& image) {

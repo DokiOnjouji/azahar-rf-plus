@@ -22,41 +22,15 @@ namespace VideoCore {
 
 namespace {
 
-/// Frames to render everything for after a wrong guess, doubled with each one that follows
-/// closely on the one before (see Mispredicted). What a wrong guess costs on the screen is one
-/// image made from what its buffer held before, mostly the frame before; what this time costs
-/// is the right eye drawn for all of it. On an Adreno 610 Kid Icarus: Uprising ran at 95% of
-/// its speed with the right eye left out and at 75% with it drawn, and with 600 frames here
-/// that doubled every time, four wrong guesses in ten minutes (the game's start and three
-/// changes of scene) had it drawn for 180 of 500 seconds.
-constexpr u32 DISTRUST_FRAMES = 150;
-/// Maximum doublings of DISTRUST_FRAMES on back-to-back wrong guesses (150 * 2^5 = 4800 frames).
-constexpr u32 MAX_DISTRUST_DOUBLINGS = 5;
 /// A frame with more steps than this is not looked at
 constexpr std::size_t MAX_STEPS = 4096;
-/// Frames after which work and framebuffers that did not come up again are forgotten
-constexpr u32 FORGET_AFTER = 600;
 /// Cap on distinct display-target addresses retained in FrameLiveness's shown-places table.
 constexpr std::size_t MAX_SHOWN_PLACES = 16;
 /// Times the same copy, transfer or fill is told apart between two images put up for display
 constexpr u32 MAX_OCCURRENCES = 255;
-/// Rows are kept in memory eight at a time, in tiles
-constexpr u32 TILE_ROWS = 8;
-/// Pixels of the smaller of the two screens
-constexpr u32 SCREEN_PIXELS = 240 * 320;
-/// Frames in which work is left out, or none is, by which they have to outnumber the others
-/// for that to be written to the log: a game may go from one to the other within frames
-constexpr u32 CHANGE_HELD_FOR = 60;
-/// What a row worked out from texture coordinates may be off by, in rows
-constexpr f32 ROW_SLACK = 1.f / 32.f;
-
-/// The one tracker there is, for the reads that reach it from the surface cache
-FrameLiveness* instance = nullptr;
 
 constexpr u64 Mix(u64 hash, u64 value) {
-    hash ^= value + 0x9E3779B97F4A7C15ULL + (hash << 12) + (hash >> 4);
-    hash *= 0xBF58476D1CE4E5B9ULL;
-    return hash ^ (hash >> 31);
+    return LivenessGraphSolver::MixHash(hash, value);
 }
 
 /// Bits a pixel of a texture takes
@@ -88,15 +62,9 @@ u32 TextureBitsPerPixel(Pica::TexturingRegs::TextureFormat format) {
 
 } // Anonymous namespace
 
-FrameLiveness::FrameLiveness(GPU& gpu_) : gpu{gpu_} {
-    instance = this;
-}
+FrameLiveness::FrameLiveness(GPU& gpu_) : gpu{gpu_} {}
 
-FrameLiveness::~FrameLiveness() {
-    if (instance == this) {
-        instance = nullptr;
-    }
-}
+FrameLiveness::~FrameLiveness() = default;
 
 void FrameLiveness::UpdateActive() {
     // Only with one eye on display is there an image nobody sees for certain. The setting is
@@ -104,9 +72,8 @@ void FrameLiveness::UpdateActive() {
     const bool stereo_shown =
         Settings::values.render_3d.GetValue() != Settings::StereoRenderOption::Off &&
         Settings::values.render_3d_which_display.GetValue() != Settings::StereoWhichDisplay::None;
-    const bool wanted =
-        allowed && Settings::values.disable_right_eye_render.GetValue() && !stereo_shown &&
-        (Common::TraceMarkers::Experiments() & Common::TraceMarkers::LegacyRightEyeSkip) == 0;
+    const bool wanted = allowed && Settings::values.disable_right_eye_render.GetValue() &&
+                        !stereo_shown;
     if (wanted != active) {
         active = wanted;
         Forget();
@@ -125,7 +92,7 @@ void FrameLiveness::Forget() {
     stretch = 0;
     stretch_began_in_frame = false;
     occurrences.clear();
-    verdicts.clear();
+    trust_policy.Forget();
     written.Clear();
     written_coarse.fill(0);
     stale.Clear();
@@ -135,16 +102,11 @@ void FrameLiveness::Forget() {
     depth_use_tracker.Clear();
     events++;
     draw_memo = DrawMemo{};
-    for (KeptLook& kept : kept_looks) {
-        kept.valid = false;
-    }
+    solver.Reset();
     previous_hash = 0;
     seen.fill(0);
     left_out.fill(0);
     kept_for_later.fill(0);
-    leaving_out = false;
-    leaving_out_changing = 0;
-    distrust = 0;
 }
 
 bool FrameLiveness::IsShown(const MemoryRange& range) const {
@@ -181,228 +143,8 @@ void FrameLiveness::AddRead(Step& step, const MemoryRange& range, const Link& li
     step.links.push_back(link);
 }
 
-MemoryRange FrameLiveness::RowsOf(const Step& step, u32 buffer, u32 first, u32 last) {
-    return {step.buffer_start[buffer] + first * step.row_bytes[buffer],
-            step.buffer_start[buffer] + last * step.row_bytes[buffer], step.buffer_layout[buffer]};
-}
-
-bool FrameLiveness::NeededRows(const Step& step, const MemoryRanges& live, u32& first, u32& last) {
-    if (step.shown) {
-        first = step.first_row;
-        last = step.last_row;
-        return true;
-    }
-    first = std::numeric_limits<u32>::max();
-    last = 0;
-    for (u32 buffer = 0; buffer < 2; buffer++) {
-        const MemoryRange hull = live.Hull(step.writes[buffer]);
-        if (hull.Empty()) {
-            continue;
-        }
-        const u32 bytes = step.row_bytes[buffer];
-        first = std::min(first, (hull.start - step.buffer_start[buffer]) / bytes);
-        last = std::max(last, (hull.end - step.buffer_start[buffer] + bytes - 1) / bytes);
-    }
-    if (last <= first) {
-        return false;
-    }
-    first = std::max(Common::AlignDown(first, TILE_ROWS), step.first_row);
-    last = std::min(Common::AlignUp(last, TILE_ROWS), step.last_row);
-    return last > first;
-}
-
 bool FrameLiveness::FollowsRowsOfTransfers() {
-    return (Common::TraceMarkers::Experiments6() & Common::TraceMarkers::LegacyWholeTransfers) == 0;
-}
-
-bool FrameLiveness::TransferRows(const Step& step, const MemoryRanges& live, bool images,
-                                 u32& first, u32& last) const {
-    // An image looked for as such is one whole, and so is one that is on display where the
-    // steps that go into an image are asked for. Otherwise what is wanted of it is the rows
-    // that lie in a place on display, and those that something needed reads.
-    if (images && step.is_image) {
-        first = step.first_row;
-        last = step.last_row;
-        return true;
-    }
-    MemoryRange wanted = live.Hull(step.writes[0]);
-    if (!images && step.shown) {
-        for (const ShownPlace& place : shown_places) {
-            if (!place.range.Overlaps(step.writes[0])) {
-                continue;
-            }
-            const PAddr start = std::max(place.range.start, step.writes[0].start);
-            const PAddr end = std::min(place.range.end, step.writes[0].end);
-            if (wanted.Empty()) {
-                wanted = MemoryRange{start, end};
-            } else {
-                wanted.start = std::min(wanted.start, start);
-                wanted.end = std::max(wanted.end, end);
-            }
-        }
-    }
-    if (wanted.Empty()) {
-        return false;
-    }
-    const u32 bytes = step.row_bytes[0];
-    first = std::max(Common::AlignDown((wanted.start - step.buffer_start[0]) / bytes, TILE_ROWS),
-                     step.first_row);
-    last = std::min(
-        Common::AlignUp((wanted.end - step.buffer_start[0] + bytes - 1) / bytes, TILE_ROWS),
-        step.last_row);
-    return last > first;
-}
-
-void FrameLiveness::AddReadsFor(const Step& step, u32 first, u32 last, MemoryRanges& live) {
-    for (std::size_t index = 0; index < step.reads.size(); index++) {
-        const MemoryRange& read = step.reads[index];
-        const Link link = index < step.links.size() ? step.links[index] : Link{};
-        switch (link.how) {
-        case Link::How::Rows:
-            live.Add(RowsOf(step, link.buffer, first, last));
-            break;
-        case Link::How::Mapped: {
-            // From the edge of the first row to the edge of the last: what a filter takes
-            // in beyond that is not followed
-            const f32 one_end = link.scale * static_cast<f32>(first) + link.offset;
-            const f32 other_end = link.scale * static_cast<f32>(last) + link.offset;
-            const f32 rows = static_cast<f32>(link.rows);
-            const f32 low = std::min(one_end, other_end) + ROW_SLACK;
-            const f32 high = std::max(one_end, other_end) - ROW_SLACK;
-            const auto add = [&live, &read, &link, rows](f32 from, f32 to) {
-                const u32 low_row = Common::AlignDown(
-                    static_cast<u32>(std::floor(std::clamp(from, 0.f, rows))), TILE_ROWS);
-                const u32 high_row = std::min(
-                    link.rows,
-                    Common::AlignUp(static_cast<u32>(std::ceil(std::clamp(to, 0.f, rows))),
-                                    TILE_ROWS));
-                if (high_row > low_row) {
-                    live.Add(
-                        MemoryRange{read.start + low_row * link.row_bytes,
-                                    std::min(read.end, read.start + high_row * link.row_bytes),
-                                    read.layout});
-                }
-            };
-            if (link.edge == Link::Edge::Stops) {
-                // Past the texture's edge the row at the edge is taken (or none): also where
-                // all of these rows lie past it
-                add(std::min(low, rows - 1.f), std::max(high, 1.f));
-                break;
-            }
-            // Or the rows come round again
-            if (link.PastEdge(first, last)) {
-                if (low < -rows || high > 2.f * rows) {
-                    // (More than once round: any of it)
-                    live.Add(read);
-                    break;
-                }
-                const bool mirrors = link.edge == Link::Edge::Mirrors;
-                if (low < 0.f) {
-                    mirrors ? add(0.f, -low) : add(rows + low, rows);
-                }
-                if (high > rows) {
-                    mirrors ? add(2.f * rows - high, rows) : add(0.f, high - rows);
-                }
-            }
-            add(low, high);
-            break;
-        }
-        default:
-            live.Add(read);
-            break;
-        }
-    }
-}
-
-bool FrameLiveness::StaleRows(const Step& step, u32& first, u32& last,
-                              const MemoryRange*& stale_read) const {
-    first = std::numeric_limits<u32>::max();
-    last = 0;
-    for (std::size_t index = 0; index < step.reads.size(); index++) {
-        const MemoryRange& read = step.reads[index];
-        const MemoryRange hull = stale.Hull(read);
-        if (hull.Empty()) {
-            continue;
-        }
-        const Link link = index < step.links.size() ? step.links[index] : Link{};
-        u32 from = step.first_row;
-        u32 to = step.last_row;
-        if (link.how == Link::How::Rows) {
-            const u32 bytes = step.row_bytes[link.buffer];
-            const PAddr start = step.buffer_start[link.buffer];
-            from = Common::AlignDown((hull.start - start) / bytes, TILE_ROWS);
-            to = Common::AlignUp((hull.end - start + bytes - 1) / bytes, TILE_ROWS);
-        } else if (link.how == Link::How::Mapped) {
-            // The rows of the target that take from the stale rows of the texture
-            const f32 rows = static_cast<f32>(link.rows);
-            const f32 texture_from = static_cast<f32>((hull.start - read.start) / link.row_bytes);
-            const f32 texture_to =
-                static_cast<f32>((hull.end - read.start + link.row_bytes - 1) / link.row_bytes);
-            const f32 most = static_cast<f32>(step.last_row);
-            from = step.last_row;
-            to = step.first_row;
-            const auto take = [&link, &step, &from, &to, most](f32 from_row, f32 to_row) {
-                const f32 one_end = (from_row - link.offset) / link.scale;
-                const f32 other_end = (to_row - link.offset) / link.scale;
-                const f32 low = std::clamp(std::min(one_end, other_end) + ROW_SLACK, 0.f, most);
-                const f32 high = std::clamp(std::max(one_end, other_end) - ROW_SLACK, 0.f, most);
-                const u32 low_row =
-                    std::max(Common::AlignDown(static_cast<u32>(std::floor(low)), TILE_ROWS),
-                             step.first_row);
-                const u32 high_row =
-                    std::min(Common::AlignUp(static_cast<u32>(std::ceil(high)), TILE_ROWS),
-                             step.last_row);
-                if (high_row > low_row) {
-                    from = std::min(from, low_row);
-                    to = std::max(to, high_row);
-                }
-            };
-            if (link.edge == Link::Edge::Stops) {
-                // The row at the texture's edge is also what the rows of the target past that
-                // edge take
-                constexpr f32 FAR_AWAY = 1e9f;
-                take(texture_from <= 0.f ? -FAR_AWAY : texture_from,
-                     texture_to >= rows ? FAR_AWAY : texture_to);
-            } else if (!link.PastEdge(step.first_row, step.last_row)) {
-                take(texture_from, texture_to);
-            } else {
-                // The rows come round again past the texture's edge: the rows of the target
-                // that take from the stale rows there as well
-                const f32 one_end = link.scale * static_cast<f32>(step.first_row) + link.offset;
-                const f32 other_end = link.scale * static_cast<f32>(step.last_row) + link.offset;
-                if (std::min(one_end, other_end) < -rows ||
-                    std::max(one_end, other_end) > 2.f * rows) {
-                    // (More than once round: any row of the target)
-                    from = step.first_row;
-                    to = step.last_row;
-                } else {
-                    // (As with what is needed: only the rows of the target more than a row
-                    // past the edge count as taking from where the rows come round to)
-                    const bool mirrors = link.edge == Link::Edge::Mirrors;
-                    const f32 below_from = mirrors ? -texture_to : texture_from - rows;
-                    const f32 below_to = mirrors ? -texture_from : texture_to - rows;
-                    const f32 above_from = mirrors ? 2.f * rows - texture_to : texture_from + rows;
-                    const f32 above_to = mirrors ? 2.f * rows - texture_from : texture_to + rows;
-                    take(texture_from, texture_to);
-                    if (below_from < -1.f) {
-                        take(below_from, std::min(below_to, -1.f));
-                    }
-                    if (above_to > rows + 1.f) {
-                        take(std::max(above_from, rows + 1.f), above_to);
-                    }
-                }
-            }
-        }
-        from = std::max(from, step.first_row);
-        to = std::min(to, step.last_row);
-        if (to <= from) {
-            continue;
-        }
-        first = std::min(first, from);
-        last = std::max(last, to);
-        stale_read = &read;
-    }
-    return last > first;
+    return true;
 }
 
 u64 FrameLiveness::NextOccurrence(u64 base) {
@@ -481,8 +223,7 @@ bool FrameLiveness::MayReplaceTarget(const Pica::RegsInternal& regs) const {
 
 bool FrameLiveness::WantsTextureRows(const Pica::RegsInternal& regs) const {
     using Pica::TexturingRegs;
-    if (!active || regs.pipeline.num_vertices > 6 ||
-        (Common::TraceMarkers::Experiments2() & Common::TraceMarkers::LegacyWholeTargetWork)) {
+    if (!active || regs.pipeline.num_vertices > 6) {
         return false;
     }
     const auto textures = regs.texturing.GetTextures();
@@ -760,8 +501,7 @@ bool FrameLiveness::ShouldAllowDraw(const Pica::RegsInternal& regs, bool replace
     const u32 height = framebuffer.GetHeight();
     const bool shadow = regs.framebuffer.IsShadowRendering();
     const bool stencil = regs.framebuffer.HasStencil() && merger.stencil_test.enable;
-    const bool by_rows =
-        (Common::TraceMarkers::Experiments2() & Common::TraceMarkers::LegacyWholeTargetWork) == 0;
+    constexpr bool by_rows = true;
 
     // The draw before once more, as far as anything here goes (see DrawMemo): the same answer
     const DrawSignature signature = SignatureOf(regs, replaces_target, may_leave_out,
@@ -814,8 +554,7 @@ bool FrameLiveness::ShouldAllowDraw(const Pica::RegsInternal& regs, bool replace
     // any step carried out over stale memory (CarryOut). As before with
     // debug.azahar.experiment6 4096.
     step.always_carried_out = !may_leave_out;
-    step.shown = !may_leave_out && (Common::TraceMarkers::Experiments6() &
-                                    Common::TraceMarkers::LegacyForcedDrawsShown) != 0;
+    step.shown = false;
 
     // The rows the viewport and the scissor confine the draw to. They are counted from the
     // bottom, and the bottom row is the last one in memory.
@@ -855,8 +594,9 @@ bool FrameLiveness::ShouldAllowDraw(const Pica::RegsInternal& regs, bool replace
         if (top > bottom) {
             const u32 first = height - static_cast<u32>(top);
             const u32 last = height - static_cast<u32>(bottom);
-            step.first_row = Common::AlignDown(first, TILE_ROWS);
-            step.last_row = std::min(height, Common::AlignUp(last, TILE_ROWS));
+            step.first_row = Common::AlignDown(first, LivenessGraphSolver::Thresholds::TILE_ROWS);
+            step.last_row =
+                std::min(height, Common::AlignUp(last, LivenessGraphSolver::Thresholds::TILE_ROWS));
             rows_exact = whole_viewport && step.first_row == first && step.last_row == last &&
                          viewport_bottom >= 0.f && viewport_top <= static_cast<f32>(height) &&
                          viewport_bottom == std::floor(viewport_bottom) &&
@@ -877,7 +617,7 @@ bool FrameLiveness::ShouldAllowDraw(const Pica::RegsInternal& regs, bool replace
         step.row_bytes[0] = width * bytes_per_pixel;
         step.buffer_layout[0] =
             MemoryLayout::Make(MemoryLayout::Colour, width, bytes_per_pixel * 8);
-        colour_range = RowsOf(step, 0, step.first_row, step.last_row);
+        colour_range = LivenessGraphSolver::RowsOf(step, 0, step.first_row, step.last_row);
         step.writes[0] = colour_range;
         step.replaces = replaces_target || overwrites_colour;
         step.renews = step.replaces;
@@ -894,7 +634,7 @@ bool FrameLiveness::ShouldAllowDraw(const Pica::RegsInternal& regs, bool replace
         step.buffer_start[1] = depth;
         step.row_bytes[1] = width * bytes_per_pixel;
         step.buffer_layout[1] = MemoryLayout::Make(MemoryLayout::Depth, width, bytes_per_pixel * 8);
-        depth_range = RowsOf(step, 1, step.first_row, step.last_row);
+        depth_range = LivenessGraphSolver::RowsOf(step, 1, step.first_row, step.last_row);
         if (writes_depth) {
             step.writes[1] = depth_range;
             NoteWritten(MemoryRange{depth_range.start, depth_range.end});
@@ -986,9 +726,7 @@ bool FrameLiveness::ShouldAllowDraw(const Pica::RegsInternal& regs, bool replace
                 // (Not past the edge with the two ways that do one thing at one edge and
                 // another at the other)
                 const bool inside_only =
-                    wrap == Config::ClampToEdge2 || wrap == Config::ClampToBorder2 ||
-                    (Common::TraceMarkers::Experiments6() &
-                     Common::TraceMarkers::LegacyRowsInsideTexture) != 0;
+                    wrap == Config::ClampToEdge2 || wrap == Config::ClampToBorder2;
                 const bool past_edge = mapped.PastEdge(step.first_row, step.last_row);
                 if (std::abs(scale) > 1.f / 64.f && !(inside_only && past_edge)) {
                     link = mapped;
@@ -1198,12 +936,10 @@ bool FrameLiveness::Submit(Step& step) {
 
     bool leave_out = false;
     if (!step.shown && !step.always_carried_out) {
-        const auto it = verdicts.find(step.key);
-        if (it != verdicts.end()) {
-            leave_out = distrust == 0 && it->second.unneeded_streak >= REQUIRED_UNNEEDED;
-            if (it->second.kept_for_later) {
-                kept_for_later[kind]++;
-            }
+        bool kept = false;
+        leave_out = trust_policy.ShouldLeaveOut(step.key, kept);
+        if (kept) {
+            kept_for_later[kind]++;
         }
     }
 
@@ -1279,16 +1015,17 @@ void FrameLiveness::CarryOut(const Step& step) {
         const MemoryRange* stale_for_rows = nullptr;
         // (Of a transfer, what is made from stale rows is on display only where those rows of
         // what it puts out lie in a place that is)
-        if (!StaleRows(step, first_stale, last_stale, stale_for_rows)) {
+        if (!LivenessGraphSolver::StaleRows(step, stale, first_stale, last_stale, stale_for_rows)) {
             renew();
-        } else if (step.shown && (step.kind != Kind::Transfer ||
-                                  IsShown(RowsOf(step, 0, first_stale, last_stale)))) {
+        } else if (step.shown &&
+                   (step.kind != Kind::Transfer ||
+                    IsShown(LivenessGraphSolver::RowsOf(step, 0, first_stale, last_stale)))) {
             Mispredicted(names[kind], *stale_for_rows);
         } else {
             renew();
             for (u32 buffer = 0; buffer < 2; buffer++) {
                 if (!step.writes[buffer].Empty()) {
-                    stale.Add(RowsOf(step, buffer, first_stale, last_stale));
+                    stale.Add(LivenessGraphSolver::RowsOf(step, buffer, first_stale, last_stale));
                 }
             }
 #ifdef CITRA_ENABLE_TRACE_MARKERS
@@ -1316,11 +1053,11 @@ void FrameLiveness::CarryOut(const Step& step) {
 }
 
 void FrameLiveness::NoteGuestRead(PAddr start, u32 size) {
-    if (instance == nullptr || !instance->active || size == 0) {
+    if (!active || size == 0) {
         return;
     }
     const u64 end = std::min<u64>(static_cast<u64>(start) + size, std::numeric_limits<u32>::max());
-    instance->GuestRead(MemoryRange{start, static_cast<PAddr>(end)});
+    GuestRead(MemoryRange{start, static_cast<PAddr>(end)});
 }
 
 void FrameLiveness::GuestRead(const MemoryRange& range) {
@@ -1414,23 +1151,11 @@ void FrameLiveness::NotePlace(Places& places, const MemoryRange& place) const {
 }
 
 void FrameLiveness::Mispredicted(const char* reader, const MemoryRange& range) {
-    // Wrong guesses that follow each other closely are a game doing now this, now that, and
-    // each is met with twice the time of the one before. One that comes long after the last
-    // (eight times the time that one was given) is a new situation, and starts from the
-    // beginning: a game played for an hour would otherwise end up with all its work carried
-    // out for minutes on end after every change of scene that goes wrong.
-    if (frames_since_wrong_guess >= u64{last_distrust} * 8) {
-        distrust_doublings = 0;
-    }
-    distrust = DISTRUST_FRAMES << std::min(distrust_doublings, MAX_DISTRUST_DOUBLINGS);
-    distrust_doublings++;
-    last_distrust = distrust;
-    frames_since_wrong_guess = 0;
-    wrong_guesses++;
+    const u32 distrust_frames = trust_policy.NoteMispredicted();
     LOG_WARNING(HW_GPU,
                 "Work that was left out turned out to be needed: {} reads {:08X}-{:08X}. "
                 "Rendering everything for {} frames",
-                reader, range.start, range.end, distrust);
+                reader, range.start, range.end, distrust_frames);
 #ifdef CITRA_ENABLE_TRACE_MARKERS
     {
         // Which work that was left out wrote there, and what the frame was made of up to here
@@ -1506,178 +1231,11 @@ void FrameLiveness::Mispredicted(const char* reader, const MemoryRange& range) {
 #endif
     stale.Clear();
     events++;
-    for (auto& [key, verdict] : verdicts) {
-        verdict.unneeded_streak = 0;
-    }
-}
-
-bool FrameLiveness::GoBack(bool images, std::vector<bool>& found) const {
-    // A step goes into what is asked for if it is that itself, or if it writes what a step
-    // after it that does so reads. What is read after the last step is what turned out to be
-    // read before the first, as the frames after these look like these.
-    const std::size_t total = previous.size() + current.size();
-    found.assign(total, false);
-    // A copy that leaves gaps replaces its lines. A game copies the image of each eye into
-    // one texture in turn, 240 columns into rows of 256, to draw it back from there: taken to
-    // replace nothing, the copy of the eye that is not shown stayed read by the pass over the
-    // other eye's image in the frame after, through the copy that had long replaced it, and
-    // with it the whole scene of that eye stayed needed (Castlevania: Lords of Shadow - Mirror
-    // of Fate: 65 of its 200 draws a frame).
-    const bool lines_replace = (Common::TraceMarkers::Experiments5() &
-                                Common::TraceMarkers::LegacyGappedCopies) == 0;
-    MemoryRanges live;
-    for (int round = 0; round < MAX_ROUNDS; round++) {
-        const MemoryRanges at_end = live;
-        for (std::size_t index = total; index-- > 0;) {
-            const Step& step = StepAt(index);
-            if (step.last_row != 0) {
-                // A draw, or a transfer: what it reads depends on which of its rows are needed
-                u32 first = 0;
-                u32 last = 0;
-                found[index] = step.kind == Kind::Transfer
-                                   ? TransferRows(step, live, images, first, last)
-                                   : NeededRows(step, live, first, last);
-                if (!found[index]) {
-                    continue;
-                }
-                if (step.replaces) {
-                    live.Remove(step.writes[0]);
-                }
-                if (step.replaces_depth) {
-                    live.Remove(step.writes[1]);
-                }
-                AddReadsFor(step, first, last, live);
-                continue;
-            }
-            const bool in_lines = lines_replace && step.lines.line != 0;
-            found[index] = (images ? step.is_image : step.shown) ||
-                           (in_lines ? live.IntersectsLines(step.writes[0], step.lines)
-                                     : live.Intersects(step.writes[0])) ||
-                           live.Intersects(step.writes[1]);
-            if (!found[index]) {
-                continue;
-            }
-            if (step.replaces) {
-                live.Remove(step.writes[0]);
-            } else if (in_lines) {
-                live.RemoveLines(step.writes[0], step.lines);
-            }
-            for (const MemoryRange& read : step.reads) {
-                live.Add(read);
-            }
-        }
-        if (live == at_end) {
-            return true;
-        }
-    }
-    return false;
-}
-
-bool FrameLiveness::IsFilledAgain(std::size_t index) const {
-    const MemoryRange& filled = StepAt(index).writes[0];
-    const std::size_t total = previous.size() + current.size();
-    // What follows the last step is what the frame began with
-    for (std::size_t after = 1; after <= current.size(); after++) {
-        const std::size_t next = index + after;
-        const Step& step = StepAt(next < total ? next : next - current.size());
-        if (step.kind != Kind::Fill) {
-            return false;
-        }
-        if (step.writes[0].start <= filled.start && step.writes[0].end >= filled.end) {
-            return true;
-        }
-    }
-    return false;
-}
-
-bool FrameLiveness::IsCopy(const Step& step) {
-    if (step.kind != Kind::Draw) {
-        return step.kind == Kind::Copy || step.kind == Kind::Transfer;
-    }
-    const u32 row_pixels = step.buffer_layout[0] & 0xFFFF;
-    return !step.writes[0].Empty() &&
-           (step.last_row - step.first_row) * row_pixels >= SCREEN_PIXELS &&
-           std::ranges::any_of(step.links,
-                               [](const Link& link) { return link.how != Link::How::Rows; });
-}
-
-void FrameLiveness::KeepForLater() {
-    // What is made from an image nobody sees goes with it, though it goes into no image itself:
-    // with the image left out there is nothing to make it from. Twice through the frames, for
-    // what is made from the image of the frame before.
-    const std::size_t total = needed.size();
-    for_later.assign(total, false);
-    MemoryRanges unseen;
-    for (int round = 0; round < 2; round++) {
-        for (std::size_t index = 0; index < total; index++) {
-            const Step& step = StepAt(index);
-            if (!needed[index] &&
-                (in_image[index] ||
-                 std::ranges::any_of(step.reads, [&unseen](const MemoryRange& read) {
-                     return unseen.Intersects(read);
-                 }))) {
-                for_later[index] = false;
-                for (const MemoryRange& write : step.writes) {
-                    unseen.Add(write);
-                }
-                continue;
-            }
-            for_later[index] = !needed[index];
-            if (step.renews) {
-                unseen.Remove(step.writes[0]);
-            }
-            if (step.replaces_depth) {
-                unseen.Remove(step.writes[1]);
-            }
-        }
-    }
-    // A copy stays only if what stays of the rest reads what it makes
-    MemoryRanges read_later;
-    for (std::size_t index = 0; index < total; index++) {
-        const Step& step = StepAt(index);
-        if (!for_later[index] || IsCopy(step)) {
-            continue;
-        }
-        if (step.kind == Kind::Fill && IsFilledAgain(index)) {
-            for_later[index] = false;
-            continue;
-        }
-        for (const MemoryRange& read : step.reads) {
-            read_later.Add(read);
-        }
-    }
-    for (bool again = true; again;) {
-        again = false;
-        for (std::size_t index = 0; index < total; index++) {
-            const Step& step = StepAt(index);
-            if (!for_later[index] || needed[index] || !IsCopy(step) ||
-                !read_later.Intersects(step.writes[0])) {
-                continue;
-            }
-            needed[index] = true;
-            again = true;
-            for (const MemoryRange& read : step.reads) {
-                read_later.Add(read);
-            }
-        }
-    }
-    for (std::size_t index = 0; index < total; index++) {
-        if (for_later[index] && IsCopy(StepAt(index))) {
-            for_later[index] = needed[index];
-        } else if (for_later[index]) {
-            needed[index] = true;
-        }
-    }
 }
 
 void FrameLiveness::LookAtLastFrames() {
-    const auto start_over = [this] {
-        for (auto& [key, verdict] : verdicts) {
-            verdict.unneeded_streak = 0;
-        }
-    };
     if (too_many_steps || previous_too_many_steps) {
-        start_over();
+        trust_policy.ResetStreaks();
         return;
     }
     const std::size_t total = previous.size() + current.size();
@@ -1690,103 +1248,18 @@ void FrameLiveness::LookAtLastFrames() {
         explained = true;
         Explain();
     }
-    // Frames repeat. What a look finds comes from the steps of the two frames alone, so two
-    // frames made of the steps of two frames looked at before give what that look gave, for
-    // each kind of work: entered again as it was found then.
-    const u64 current_hash = HashOf(current);
-    for (const KeptLook& kept : kept_looks) {
-        if (!kept.valid || kept.after_hash != current_hash || kept.before_hash != previous_hash ||
-            kept.before != previous || kept.after != current) {
-            continue;
-        }
-        looks_repeated++;
-        looks_in_a_row = 0;
-        needed = kept.needed;
-        for (const KeptLook::Outcome& outcome : kept.outcome) {
-            Verdict& verdict = verdicts[outcome.key];
-            verdict.last_frame = frame;
-            verdict.kept_for_later = outcome.kept_for_later;
-            if (outcome.needed) {
-                verdict.unneeded_streak = 0;
-            } else if (verdict.unneeded_streak < std::numeric_limits<u16>::max()) {
-                verdict.unneeded_streak++;
-            }
-        }
-        return;
-    }
-    looks_made++;
-    looks_in_a_row = std::min<u32>(looks_in_a_row + 1, 1u << 20);
-    const bool keep = previous.size() <= MOST_KEPT_STEPS && current.size() <= MOST_KEPT_STEPS &&
-                      (looks_in_a_row <= 32 || looks_in_a_row % 8 == 0);
+    const u64 current_hash = LivenessGraphSolver::HashSteps(current);
+    const auto result = solver.Solve(previous, previous_hash, current, current_hash, shown_places);
 #ifdef CITRA_ENABLE_TRACE_MARKERS
-    if (current != previous) {
+    if (!result.from_cache && current != previous) {
         NoteDifference();
     }
 #endif
-    // A step is needed if it goes into what is on display or read by the game
-    if (!GoBack(false, needed) || !GoBack(true, in_image)) {
-        start_over();
+    if (!result.converged) {
+        trust_policy.ResetStreaks();
         return;
     }
-    KeepForLater();
-
-    // A kind of work is not needed if none of its steps was
-    look++;
-    for (std::size_t index = 0; index < total; index++) {
-        Verdict& verdict = verdicts[StepAt(index).key];
-        if (verdict.look != look) {
-            verdict.look = look;
-            verdict.needed_in_look = false;
-            verdict.kept_in_look = false;
-            verdict.updated_in_look = false;
-        }
-        verdict.needed_in_look |= needed[index];
-        verdict.kept_in_look |= for_later[index];
-    }
-    for (std::size_t index = 0; index < total; index++) {
-        Verdict& verdict = verdicts[StepAt(index).key];
-        if (verdict.updated_in_look) {
-            continue;
-        }
-        verdict.updated_in_look = true;
-        verdict.last_frame = frame;
-        verdict.kept_for_later = verdict.kept_in_look;
-        if (verdict.needed_in_look) {
-            verdict.unneeded_streak = 0;
-        } else if (verdict.unneeded_streak < std::numeric_limits<u16>::max()) {
-            verdict.unneeded_streak++;
-        }
-    }
-    if (!keep) {
-        return;
-    }
-    KeptLook& kept = kept_looks[kept_next++ % KEPT_LOOKS];
-    kept.before = previous;
-    kept.after = current;
-    kept.before_hash = previous_hash;
-    kept.after_hash = current_hash;
-    kept.needed = needed;
-    kept.outcome.clear();
-    // (Each kind of work once: the look number marks the ones entered)
-    look++;
-    for (std::size_t index = 0; index < total; index++) {
-        const u64 key = StepAt(index).key;
-        Verdict& verdict = verdicts[key];
-        if (verdict.look != look) {
-            verdict.look = look;
-            kept.outcome.push_back({key, verdict.needed_in_look, verdict.kept_in_look});
-        }
-    }
-    kept.valid = true;
-}
-
-u64 FrameLiveness::HashOf(const std::vector<Step>& steps) {
-    u64 hash = steps.size();
-    for (const Step& step : steps) {
-        hash = Mix(hash, step.key ^ (step.shown ? 1 : 0));
-        hash = Mix(hash, (static_cast<u64>(step.writes[0].start) << 32) | step.writes[0].end);
-    }
-    return hash;
+    trust_policy.ApplyOutcomes(frame, result.outcomes);
 }
 
 void FrameLiveness::EndFrame() {
@@ -1801,22 +1274,17 @@ void FrameLiveness::EndFrame() {
     constexpr auto index = [](Kind kind) { return static_cast<std::size_t>(kind); };
     const u32 total_left_out = left_out[index(Kind::Draw)] + left_out[index(Kind::Copy)] +
                                left_out[index(Kind::Transfer)] + left_out[index(Kind::Fill)];
-    if ((total_left_out != 0) == leaving_out) {
-        leaving_out_changing -= std::min(leaving_out_changing, 1u);
-    } else if (++leaving_out_changing >= CHANGE_HELD_FOR) {
-        leaving_out_changing = 0;
-        leaving_out = total_left_out != 0;
-        if (leaving_out) {
-            LOG_INFO(HW_GPU,
-                     "Leaving out work nobody sees: {} of {} draws, {} of {} texture copies, "
-                     "{} of {} display transfers and {} of {} memory fills in a frame",
-                     left_out[index(Kind::Draw)], seen[index(Kind::Draw)],
-                     left_out[index(Kind::Copy)], seen[index(Kind::Copy)],
-                     left_out[index(Kind::Transfer)], seen[index(Kind::Transfer)],
-                     left_out[index(Kind::Fill)], seen[index(Kind::Fill)]);
-        } else {
-            LOG_INFO(HW_GPU, "No work is left out any more");
-        }
+    const auto transition = trust_policy.NoteFrameOmissions(total_left_out != 0);
+    if (transition == LivenessTrustPolicy::LeavingTransition::Started) {
+        LOG_INFO(HW_GPU,
+                 "Leaving out work nobody sees: {} of {} draws, {} of {} texture copies, "
+                 "{} of {} display transfers and {} of {} memory fills in a frame",
+                 left_out[index(Kind::Draw)], seen[index(Kind::Draw)],
+                 left_out[index(Kind::Copy)], seen[index(Kind::Copy)],
+                 left_out[index(Kind::Transfer)], seen[index(Kind::Transfer)],
+                 left_out[index(Kind::Fill)], seen[index(Kind::Fill)]);
+    } else if (transition == LivenessTrustPolicy::LeavingTransition::Stopped) {
+        LOG_INFO(HW_GPU, "No work is left out any more");
     }
 #ifdef CITRA_ENABLE_TRACE_MARKERS
     if (++frames_since_status >= 300) {
@@ -1832,9 +1300,11 @@ void FrameLiveness::EndFrame() {
                  seen[index(Kind::Copy)], left_out[index(Kind::Transfer)],
                  seen[index(Kind::Transfer)], left_out[index(Kind::Fill)], seen[index(Kind::Fill)],
                  kept_for_later[index(Kind::Draw)], kept_for_later[index(Kind::Copy)],
-                 kept_for_later[index(Kind::Fill)], seen[index(Kind::GuestRead)], verdicts.size(),
-                 stale.Size(), distrust, wrong_guesses, draws_repeated, draws_asked,
-                 memo_checks / 64, memo_differences, looks_repeated, looks_repeated + looks_made);
+                 kept_for_later[index(Kind::Fill)], seen[index(Kind::GuestRead)],
+                 trust_policy.KnownCount(), stale.Size(), trust_policy.Distrust(),
+                 trust_policy.WrongGuesses(), draws_repeated, draws_asked, memo_checks / 64,
+                 memo_differences, solver.LooksRepeated(),
+                 solver.LooksRepeated() + solver.LooksMade());
         static constexpr std::array<const char*, static_cast<std::size_t>(Kind::Count) + 1> kinds{
             "a draw", "a copy", "a transfer", "a fill", "a read by the game", "no step"};
         LOG_INFO(HW_GPU,
@@ -1851,14 +1321,9 @@ void FrameLiveness::EndFrame() {
         memo_other_signature = 0;
         draws_repeated = 0;
         draws_asked = 0;
-        looks_repeated = 0;
-        looks_made = 0;
+        solver.ResetStats();
     }
-    // A game whose image for one eye goes nowhere, the transfer of it is left out, and yet
-    // every draw is carried out: something after it reads what those draws leave behind.
-    // What a frame of it is made of is written down once it has been so for a while, and once
-    // more much later (play, after a menu), for a log that is sent in to tell which case it is.
-    const bool draws_kept = distrust == 0 && left_out[index(Kind::Transfer)] != 0 &&
+    const bool draws_kept = trust_policy.Distrust() == 0 && left_out[index(Kind::Transfer)] != 0 &&
                             left_out[index(Kind::Draw)] == 0 && seen[index(Kind::Draw)] >= 20;
     outline_streak = draws_kept ? outline_streak + 1 : std::min<s32>(outline_streak, 0);
     if (outline_streak >= 120 && outlines_logged < 2) {
@@ -1868,24 +1333,20 @@ void FrameLiveness::EndFrame() {
     }
 #endif
 
-    if (distrust != 0) {
-        distrust--;
-    }
-    frames_since_wrong_guess = std::min<u64>(frames_since_wrong_guess + 1, u64{1} << 40);
+    trust_policy.TickFrame();
     if (frame % 256 == 0) {
-        std::erase_if(verdicts, [this](const auto& entry) {
-            return frame - entry.second.last_frame > FORGET_AFTER;
-        });
+        trust_policy.EvictStale(frame);
         for (Places* places : {&shown_places, &unseen_places}) {
             places->erase(std::remove_if(places->begin(), places->end(),
                                          [this](const ShownPlace& place) {
-                                             return frame - place.last_frame > FORGET_AFTER;
+                                             return frame - place.last_frame >
+                                                    LivenessTrustPolicy::Thresholds::FORGET_AFTER;
                                          }),
                           places->end());
         }
     }
 
-    previous_hash = HashOf(current);
+    previous_hash = LivenessGraphSolver::HashSteps(current);
     previous.swap(current);
     current.clear();
 #ifdef CITRA_ENABLE_TRACE_MARKERS
@@ -1901,8 +1362,7 @@ void FrameLiveness::EndFrame() {
     // from one frame to the next (and the left eye as the right one was named the frame
     // before). Only a game that puts nothing in a place for display is counted from here.
     const bool counted_from_display = counts_from_display;
-    counts_from_display =
-        (Common::TraceMarkers::Experiments2() & Common::TraceMarkers::LegacyWorkNaming) == 0;
+    counts_from_display = true;
     if (!stretch_began_in_frame || counted_from_display != counts_from_display) {
         anchor = 0;
         stretch = 0;

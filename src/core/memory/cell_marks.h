@@ -63,8 +63,8 @@ public:
         return surface_cells.empty();
     }
 
-    [[nodiscard]] static bool WholeCells() noexcept {
-        return (Common::TraceMarkers::Experiments5() & Common::TraceMarkers::LegacyWholeCells) != 0;
+    [[nodiscard]] static constexpr bool WholeCells() noexcept {
+        return false;
     }
 
     [[nodiscard]] static u32 EdgeHash(u32 cell) noexcept {

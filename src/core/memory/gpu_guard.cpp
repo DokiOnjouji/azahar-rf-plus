@@ -209,9 +209,10 @@ void GpuGuard::CheckedVerifyPage(const PageHost& host, std::size_t page, const c
     const u64 now_hash = Common::ComputeHash64(ptr, CITRA_PAGE_SIZE);
     if (now_hash != checked_armed_hash[page]) {
         checked_armed_valid[page] = 0;
-        CHECKED_GUESS(false,
-                      "an armed GPU-held page {:08X} changed without an announcement ({})", addr,
-                      when);
+        CHECKED(false,
+                "an armed GPU-held page {:08X} changed without an announcement ({}, kind={}, "
+                "cells={:016X})",
+                addr, when, reference_kind[page], reference_cells[page]);
     }
 }
 
@@ -567,8 +568,7 @@ bool GpuGuard::BeginWantedCopies(u64 vblank) {
         const auto kind = static_cast<GpuReference>(reference_kind[entry.page]);
         any |= kind == GpuReference::VertexData || kind == GpuReference::IndexData;
     }
-    return any && policy.IsDrawFollowingActive(vblank) &&
-           (Common::TraceMarkers::Experiments3() & Common::TraceMarkers::LegacyPageCopies) == 0;
+    return any && policy.IsDrawFollowingActive(vblank);
 }
 
 void GpuGuard::NoteDrawsFollowed(u32 draws, u64 vblank) {

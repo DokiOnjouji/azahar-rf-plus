@@ -132,10 +132,17 @@ add_library(video_core STATIC EXCLUDE_FROM_ALL
     work_rules/twin_pass_rule.cpp
     work_rules/twin_pass_rule.h
     frame_liveness_explain.cpp
+    heuristics/downscaled_target_policy.h
+    heuristics/late_readback_policy.h
     heuristics/pacing_policy.h
+    heuristics/resolution_policy.h
+    heuristics/scale_policy.h
     liveness/column_use.h
+    liveness/frame_graph.cpp
+    liveness/frame_graph.h
     liveness/memory_ranges.cpp
     liveness/memory_ranges.h
+    liveness/trust_policy.h
 )
 
 if (ENABLE_SOFTWARE_RENDERER)
@@ -212,6 +219,7 @@ if (ENABLE_VULKAN)
         renderer_vulkan/vk_graphics_pipeline.h
         renderer_vulkan/vk_guest_memory.cpp
         renderer_vulkan/vk_guest_memory.h
+        renderer_vulkan/vk_in_place_policy.h
         renderer_vulkan/vk_master_semaphore.cpp
         renderer_vulkan/vk_master_semaphore.h
         renderer_vulkan/vk_memory_util.cpp
@@ -239,6 +247,7 @@ if (ENABLE_VULKAN)
         $<$<NOT:$<BOOL:${ENABLE_LIBRETRO}>>:renderer_vulkan/vk_present_window.h>
         renderer_vulkan/vk_render_manager.cpp
         renderer_vulkan/vk_render_manager.h
+        renderer_vulkan/vk_render_pass_policy.h
         renderer_vulkan/vk_shader_disk_cache.cpp
         renderer_vulkan/vk_shader_disk_cache.h
         renderer_vulkan/vk_shader_preset.cpp

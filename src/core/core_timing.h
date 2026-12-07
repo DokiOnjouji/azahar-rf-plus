@@ -27,6 +27,7 @@
 #include <boost/serialization/split_member.hpp>
 #include <boost/serialization/vector.hpp>
 #include "common/common_types.h"
+#include "core/heuristics/clock_governor_policy.h"
 #include "common/logging/log.h"
 #include "common/threadsafe_queue.h"
 #include "core/global.h"
@@ -367,19 +368,8 @@ private:
     /// the idle ticks of each core stood when the stretch began
     double processor_clock_granted = 1.0;
     double processor_clock_logged = 1.0;
-    struct ClockGovernor {
-        u32 vblanks = 0;
-        s64 emulated_us = 0;
-        s64 work_us = 0;
-        s64 cpu_us = 0;
-        /// Stretches in a row in which the thread's own work was too much at the console's
-        /// clock or below
-        u32 overloaded = 0;
-        bool has_baseline = false;
-        std::array<u64, 4> ticks{};
-        std::array<u64, 4> idle_ticks{};
-    };
-    ClockGovernor clock_governor;
+    /// Isolated processor-clock governor policy (core/heuristics/clock_governor_policy.h).
+    ClockGovernorPolicy clock_governor;
 
     // When true, the event queue can't be modified. Used while deserializing to workaround
     // destructor side effects.

@@ -1691,8 +1691,7 @@ void PicaCore::DrawArrays(bool is_indexed) {
         }
         // A draw over all of its area whose colour comes from its vertices can be a clear in all
         // but name (a quad games clear a target with).
-        if (hints.overwrites_color &&
-            (Common::TraceMarkers::Experiments4() & Common::TraceMarkers::LegacyQuadClears) == 0) {
+        if (hints.overwrites_color) {
             const bool reads_vertex_colour = [this] {
                 using Source = TexturingRegs::TevStageConfig::Source;
                 for (const auto& stage : regs.internal.texturing.GetTevStages()) {
@@ -1712,8 +1711,7 @@ void PicaCore::DrawArrays(bool is_indexed) {
             }
         }
         // A draw over all of its area that leaves one depth there can be a clear of depth.
-        if (hints.overwrites_depth && (Common::TraceMarkers::Experiments5() &
-                                       Common::TraceMarkers::LegacyDepthQuadClears) == 0) {
+        if (hints.overwrites_depth) {
             hints.vertex_depth = VertexDepthOfDraw(is_indexed);
         }
     }

@@ -113,7 +113,7 @@ constexpr std::size_t HOST_VIEW_SMALL_GUARD = 16 * 1024 * 1024;
 /// where it has run, Android on arm64; elsewhere not until it has been tried there.
 bool WantsHostMmu() {
 #if defined(__ANDROID__) && defined(__aarch64__)
-    return (Common::TraceMarkers::Experiments2() & Common::TraceMarkers::LegacyMemoryAccess) == 0;
+    return true;
 #else
     return false;
 #endif
@@ -124,7 +124,7 @@ bool WantsHostMmu() {
 /// it has run.
 bool WantsSharedGpuMemory() {
 #if defined(__ANDROID__) && defined(__aarch64__)
-    return (Common::TraceMarkers::Experiments2() & Common::TraceMarkers::LegacyVertexCopies) == 0;
+    return true;
 #else
     return false;
 #endif
@@ -481,11 +481,9 @@ public:
     /// Cell and sub-64-byte edge coverage table (plan D1 / Phase 2 C-1).
     using EdgeSlot = Memory::CellMarks::EdgeSlot;
     CellMarks cell_marks;
-    /// Whether cells counted whole when the runner's table was last made (LegacyWholeCells)
-    bool whole_cells_seen = false;
 
-    static bool WholeCells() {
-        return CellMarks::WholeCells();
+    static constexpr bool WholeCells() {
+        return false;
     }
     static u64 ByteMask(u32 first, u32 last) {
         return Memory::ByteMask(first, last);
@@ -535,14 +533,10 @@ public:
             look(VRAM_VADDR + static_cast<u32>((cell_page - fcram_pages) << CITRA_PAGE_BITS));
         }
         const u64 cells = cell_marks.SurfaceCellWord(cell_page);
-        const bool shut_by_cells = !armed && (Common::TraceMarkers::Experiments4() &
-                                              Common::TraceMarkers::LegacyGpuWrittenPages) == 0;
-        const bool write_by_cells = !armed && (Common::TraceMarkers::Experiments2() &
-                                               Common::TraceMarkers::LegacyWriteAnnouncements) == 0;
+        const bool shut_by_cells = !armed;
+        const bool write_by_cells = !armed;
         const bool read_by_cells =
-            cell_page < holds_newer_pages.size() && holds_newer_pages[cell_page] != 0 &&
-            (Common::TraceMarkers::Experiments3() &
-             Common::TraceMarkers::LegacyReadAnnouncements) == 0;
+            cell_page < holds_newer_pages.size() && holds_newer_pages[cell_page] != 0;
         u64 for_write = ~u64{0};
         u64 for_read = ~u64{0};
         if (watched) {
@@ -811,9 +805,7 @@ public:
     /// touches what a surface covers, or a page that is watched for what a draw reads in
     /// place, or nothing is known of where it goes
     bool WriteNeedsAnnouncing(VAddr vaddr, PAddr paddr, u32 size) {
-        if (cell_marks.Empty() || size == 0 ||
-            (Common::TraceMarkers::Experiments2() &
-             Common::TraceMarkers::LegacyWriteAnnouncements) != 0) {
+        if (cell_marks.Empty() || size == 0) {
             return true;
         }
         u32 done = 0;
@@ -849,9 +841,7 @@ public:
     /// emulation thread). And one in 256 is announced all the same, so that a page whose
     /// surface has since been written back is found out.
     bool ReadTouchesSurface(VAddr vaddr, PAddr paddr, u32 size) {
-        if (cell_marks.Empty() || holds_newer_pages.empty() || size == 0 ||
-            (Common::TraceMarkers::Experiments3() &
-             Common::TraceMarkers::LegacyReadAnnouncements) != 0) {
+        if (cell_marks.Empty() || holds_newer_pages.empty() || size == 0) {
             return true;
         }
         u32 done = 0;
@@ -879,9 +869,7 @@ public:
     /// RP5 and more on a slower device. Cells the GPU writes for the first time are unguarded
     /// that first time, as a page it writes for the first time is.
     bool BesideGpuWritten(VAddr vaddr, PAddr paddr, u32 size) {
-        if (size == 0 || cell_marks.Empty() ||
-            (Common::TraceMarkers::Experiments4() &
-             Common::TraceMarkers::LegacyGpuWrittenPages) != 0) {
+        if (size == 0 || cell_marks.Empty()) {
             return false;
         }
         bool shut_seen = false;
@@ -1623,9 +1611,23 @@ T MemorySystem::Read(const std::shared_ptr<PageTable>& page_table, const VAddr v
 
     const u8* page_pointer = page_table->pointers[vaddr >> CITRA_PAGE_BITS];
     if (page_pointer) {
+        const u32 offset = vaddr & CITRA_PAGE_MASK;
+        if constexpr (read_size > 1) {
+            if (offset > CITRA_PAGE_SIZE - read_size) [[unlikely]] {
+                std::array<u8, read_size> bytes;
+                const std::size_t first = CITRA_PAGE_SIZE - offset;
+                std::memcpy(bytes.data(), &page_pointer[offset], first);
+                for (std::size_t i = first; i < read_size; ++i) {
+                    bytes[i] = Read<u8>(page_table, vaddr + static_cast<VAddr>(i));
+                }
+                ReadType value;
+                std::memcpy(&value, bytes.data(), read_size);
+                return value;
+            }
+        }
         // NOTE: Avoid adding any extra logic to this fast-path block
         ReadType value;
-        std::memcpy(&value, &page_pointer[vaddr & CITRA_PAGE_MASK], read_size);
+        std::memcpy(&value, &page_pointer[offset], read_size);
         return value;
     }
 
@@ -1726,8 +1728,21 @@ void MemorySystem::Write(const std::shared_ptr<PageTable>& page_table, const VAd
                          const T data) {
     u8* page_pointer = page_table->pointers[vaddr >> CITRA_PAGE_BITS];
     if (page_pointer) {
+        const u32 offset = vaddr & CITRA_PAGE_MASK;
+        if constexpr (sizeof(T) > 1) {
+            if (offset > CITRA_PAGE_SIZE - sizeof(T)) [[unlikely]] {
+                std::array<u8, sizeof(T)> bytes;
+                std::memcpy(bytes.data(), &data, sizeof(T));
+                const std::size_t first = CITRA_PAGE_SIZE - offset;
+                std::memcpy(&page_pointer[offset], bytes.data(), first);
+                for (std::size_t i = first; i < sizeof(T); ++i) {
+                    Write<u8>(page_table, vaddr + static_cast<VAddr>(i), bytes[i]);
+                }
+                return;
+            }
+        }
         // NOTE: Avoid adding any extra logic to this fast-path block
-        std::memcpy(&page_pointer[vaddr & CITRA_PAGE_MASK], &data, sizeof(T));
+        std::memcpy(&page_pointer[offset], &data, sizeof(T));
         return;
     }
 
@@ -1739,6 +1754,7 @@ void MemorySystem::Write(const std::shared_ptr<PageTable>& page_table, const VAd
 
         // FCRAM (0x2xxxxxxx)
         if ((paddr & 0xF0000000) == Memory::FCRAM_PADDR) {
+            InvalidatePhysicalRegion(paddr, sizeof(T));
             std::memcpy(GetFCRAMPointer(paddr - Memory::FCRAM_PADDR), &data, sizeof(T));
             return;
         }
@@ -2285,15 +2301,6 @@ void MemorySystem::PostLateWrite(PAddr addr, std::vector<u8>&& bytes) {
 void MemorySystem::ApplyLateWrites() {
     CHECKED_ROLE(Emulation, "MemorySystem::ApplyLateWrites");
     const u64 vblank = impl->late_writes.AdvanceVBlank();
-    // (cells count whole or by the byte from now on: the runner's table is made anew)
-    if (const bool whole = Impl::WholeCells(); whole != impl->whole_cells_seen) [[unlikely]] {
-        impl->whole_cells_seen = whole;
-        for (std::size_t page = 0; page < impl->cell_marks.PageCount(); page++) {
-            if (impl->cell_marks.EdgeCellWord(page) != 0) {
-                impl->RefreshWriteGuard(page);
-            }
-        }
-    }
     impl->gpu_guard.OnVBlank(vblank);
     impl->late_writes.Apply(
         [this](PAddr a) { return GetPhysicalPointer(a); },
@@ -2319,6 +2326,44 @@ void MemorySystem::DisarmAll() {
         this,
     };
     impl->gpu_guard.DisarmAll(host);
+}
+
+void MemorySystem::InvalidatePhysicalRegion(PAddr addr, u32 size) {
+    if (size == 0 || !impl->system.IsPoweredOn()) {
+        return;
+    }
+    const auto flush_range = [this](VAddr vaddr, u32 len) {
+        const u64 last = u64{vaddr} + len - 1;
+        bool any_marked = false;
+        for (u64 at = vaddr & ~CITRA_PAGE_MASK; at <= last; at += CITRA_PAGE_SIZE) {
+            const VAddr page = static_cast<VAddr>(at);
+            if (impl->cache_marker.IsCached(page) || impl->watch_marker.IsCached(page) ||
+                impl->armed_marker.IsCached(page) || impl->shut_marker.IsCached(page)) {
+                any_marked = true;
+                break;
+            }
+        }
+        if (any_marked) {
+            RasterizerFlushVirtualRegion(vaddr, len, FlushMode::Invalidate);
+        }
+    };
+    const u64 last = u64{addr} + size - 1;
+    if (addr >= FCRAM_PADDR && last < FCRAM_N3DS_PADDR_END) {
+        if (addr < FCRAM_PADDR_END && last >= FCRAM_PADDR_END) {
+            const u32 low_size = FCRAM_PADDR_END - addr;
+            flush_range(addr - FCRAM_PADDR + LINEAR_HEAP_VADDR, low_size);
+            flush_range(NEW_LINEAR_HEAP_VADDR + FCRAM_SIZE, size - low_size);
+            return;
+        }
+        const VAddr vaddr = addr < FCRAM_PADDR_END
+                                ? (addr - FCRAM_PADDR + LINEAR_HEAP_VADDR)
+                                : (addr - FCRAM_PADDR + NEW_LINEAR_HEAP_VADDR);
+        flush_range(vaddr, size);
+        return;
+    }
+    if (addr >= VRAM_PADDR && last < VRAM_PADDR_END) {
+        flush_range(addr - VRAM_PADDR + VRAM_VADDR, size);
+    }
 }
 
 void MemorySystem::WantVolatile(PAddr addr, u32 size) {

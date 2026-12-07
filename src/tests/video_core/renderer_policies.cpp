@@ -3,11 +3,17 @@
 // Refer to the misc/licenses/gplv2.txt file included.
 
 #include <catch2/catch_test_macros.hpp>
+#include "video_core/heuristics/downscaled_target_policy.h"
+#include "video_core/heuristics/late_readback_policy.h"
 #include "video_core/heuristics/pacing_policy.h"
+#include "video_core/heuristics/resolution_policy.h"
+#include "video_core/heuristics/scale_policy.h"
 #include "video_core/liveness/column_use.h"
 #include "video_core/liveness/memory_ranges.h"
 #include "video_core/renderer_vulkan/vk_clear_substitution.h"
 #include "video_core/renderer_vulkan/vk_depth_first_policy.h"
+#include "video_core/renderer_vulkan/vk_in_place_policy.h"
+#include "video_core/renderer_vulkan/vk_render_pass_policy.h"
 
 namespace {
 
@@ -248,6 +254,323 @@ TEST_CASE("Vulkan::ConstantDrawColour static TEV evaluation", "[video_core]") {
     CHECK_FALSE(Vulkan::ConstantDrawColour(regs, std::nullopt, &why, false).has_value());
     CHECK(why == 5);
     CHECK(Vulkan::ConstantDrawColour(regs, std::nullopt, &why, true).has_value());
+}
+
+TEST_CASE("ScalePolicy per-screen target attribution, scissor inheritance, and expiry",
+          "[video_core]") {
+    using namespace VideoCore;
+    ScalePolicy policy;
+    const Common::ResolutionScale top_scale = Common::ResolutionScale::FromSteps(16);    // 4x
+    const Common::ResolutionScale bottom_scale = Common::ResolutionScale::FromSteps(4);  // 1x
+    const ScalePolicy::SurfaceInterval rows{0x18000000, 0x1804B000};
+    const Common::Rectangle<s32> vp{0, 320, 240, 0};
+
+    // Register top (screen 0) and bottom (screen 1) display buffers.
+    policy.NoteShownBuffer(0x18100000, 240 * 400 * 3, 0);
+    policy.NoteShownBuffer(0x18200000, 240 * 320 * 3, 1);
+    CHECK(policy.ScreenOfBuffer(0x18100000) == 0);
+    CHECK(policy.ScreenOfBuffer(0x18200000) == 1);
+    CHECK(policy.ScreenOfBuffer(0x18300000) == -1);
+
+    // Frame 1 (initial phase `after == -1`): unmarked use defaults to top_scale, then copy to
+    // bottom screen marks it and records `buffer_outs.screen == 1`.
+    auto& first_use = policy.NoteTargetUse(0x18000000, 240, 320, 0, vp, vp, [&] { return rows; });
+    CHECK(policy.ScaleOf(first_use, top_scale, bottom_scale) == top_scale);
+    policy.NoteCopiedOut(rows, 1);
+    CHECK(policy.ScaleOf(first_use, top_scale, bottom_scale) == bottom_scale);
+
+    // Frame 2 (steady-state phase `after == 1`): drawn and copied to bottom screen.
+    policy.TickFrame(nullptr, top_scale, bottom_scale);
+    auto& steady = policy.NoteTargetUse(0x18000000, 240, 320, 0, vp, vp, [&] { return rows; });
+    policy.NoteCopiedOut(rows, 1);
+    CHECK(policy.ScaleOf(steady, top_scale, bottom_scale) == bottom_scale);
+
+    // A scissored sub-draw inside the steady-state bottom-marked use (`after == 1`) inherits
+    // bottom_scale immediately on creation.
+    const Common::Rectangle<s32> scissored{16, 200, 200, 16};
+    const ScalePolicy::SurfaceInterval sub_rows{0x18002000, 0x18030000};
+    auto& sub =
+        policy.NoteTargetUse(0x18000000, 240, 320, 0, scissored, vp, [&] { return sub_rows; });
+    CHECK(policy.ScaleOf(sub, top_scale, bottom_scale) == bottom_scale);
+
+    // Equal top and bottom scales always return top_scale.
+    CHECK(policy.ScaleOf(sub, top_scale, top_scale) == top_scale);
+
+    // After TARGET_USE_MARK_FRAMES + 1 frames without refresh, bottom mark expires back to
+    // top_scale.
+    for (u64 i = 0; i <= ScalePolicy::Thresholds::TARGET_USE_MARK_FRAMES; ++i) {
+        policy.TickFrame(nullptr, top_scale, bottom_scale);
+    }
+    const auto& refreshed =
+        policy.NoteTargetUse(0x18000000, 240, 320, 0, vp, vp, [&] { return rows; });
+    CHECK(policy.ScaleOf(refreshed, top_scale, bottom_scale) == top_scale);
+}
+
+TEST_CASE("DepthStorePolicy unread streak, partial CutOff, miss backoff, and AlwaysStore",
+          "[video_core]") {
+    using namespace Vulkan;
+    DepthStorePolicy policy;
+    constexpr u64 IMG = 0xDEADBEEF;
+    const PassRect full{0, 0, 240, 400};
+    const PassRect top_half{0, 0, 240, 200};
+    const PassRect bot_half{0, 200, 240, 200};
+
+    // 1. Warm up UNREAD_TO_TRUST (60) passes that each overwrite without loading.
+    u64 pass_num = 1;
+    for (u32 i = 0; i < DepthStorePolicy::Thresholds::UNREAD_TO_TRUST; ++i) {
+        const auto res = policy.BeginPass(IMG, full, /*loads=*/false, pass_num++);
+        CHECK(res.pass_index == 0);
+        CHECK_FALSE(res.may_omit_store);
+        CHECK_FALSE(res.loaded_dropped);
+        policy.EndPass(IMG, res.pass_index, full, /*stored=*/true, "next", pass_num);
+    }
+
+    // 2. Pass 61 overwrites pass 60 -> unread reaches 60 -> may_omit_store becomes true!
+    const auto omit = policy.BeginPass(IMG, full, /*loads=*/false, pass_num++);
+    CHECK(omit.pass_index == 0);
+    CHECK(omit.may_omit_store);
+    policy.EndPass(IMG, omit.pass_index, full, /*stored=*/false, "end", pass_num);
+    CHECK(policy.HasLeftUnstored(IMG, &full));
+
+    // 3. Partial clear of top_half trims dropped rect to bot_half (via RectCutOff).
+    policy.NoteCleared(IMG, top_half);
+    CHECK_FALSE(policy.HasLeftUnstored(IMG, &top_half));
+    CHECK(policy.HasLeftUnstored(IMG, &bot_half));
+
+    // 4. Loading pass + draw testing depth in bot_half triggers first miss -> 60,000-pass backoff!
+    const auto load_res = policy.BeginPass(IMG, full, /*loads=*/true, pass_num++);
+    CHECK(load_res.loaded_dropped);
+    CHECK_FALSE(policy.NoteDepthTested(IMG, full, bot_half, pass_num));
+    CHECK(policy.MissCount(IMG) == 1);
+    CHECK_FALSE(policy.HasLeftUnstored(IMG));
+
+    // Even after 60 more unread passes, store elision stays blocked during PASSES_AFTER_MISS.
+    for (u32 i = 0; i <= DepthStorePolicy::Thresholds::UNREAD_TO_TRUST; ++i) {
+        const auto res = policy.BeginPass(IMG, full, /*loads=*/false, pass_num++);
+        CHECK_FALSE(res.may_omit_store);
+        policy.EndPass(IMG, res.pass_index, full, /*stored=*/true, "next", pass_num);
+    }
+
+    // 5. After backoff expires, elision resumes; a 2nd miss disables it permanently.
+    pass_num += DepthStorePolicy::Thresholds::PASSES_AFTER_MISS;
+    const auto resumed = policy.BeginPass(IMG, full, /*loads=*/false, pass_num++);
+    CHECK(resumed.may_omit_store);
+    policy.EndPass(IMG, resumed.pass_index, full, /*stored=*/false, "end", pass_num);
+    policy.NoteExternalRead(IMG, &full, "blit", pass_num);
+    CHECK(policy.MissCount(IMG) == 2);
+
+    // AlwaysStore permanently blocks a fresh image.
+    constexpr u64 IMG2 = 0xCAFEBABE;
+    CHECK(policy.AlwaysStore(IMG2));
+    CHECK_FALSE(policy.AlwaysStore(IMG2));
+    for (u32 i = 0; i <= DepthStorePolicy::Thresholds::UNREAD_TO_TRUST; ++i) {
+        const auto res = policy.BeginPass(IMG2, full, /*loads=*/false, pass_num++);
+        CHECK_FALSE(res.may_omit_store);
+        policy.EndPass(IMG2, res.pass_index, full, /*stored=*/true, "next", pass_num);
+    }
+}
+
+TEST_CASE("PassSuspendPolicy comes-back learning, other_work interruption, and failure backoff",
+          "[video_core]") {
+    using namespace Vulkan;
+    PassSuspendPolicy policy;
+    constexpr u64 TARGET = 0x10002;
+
+    CHECK_FALSE(policy.ComesBackTo(TARGET, 10));
+
+    // Interrupted by non-draw work (other_work): does NOT learn comes-back.
+    policy.NotePassLeft(TARGET, 10);
+    policy.NoteOtherWork();
+    policy.NotePassBeginsLoading(TARGET, 15);
+    CHECK_FALSE(policy.ComesBackTo(TARGET, 15));
+
+    // Clean leave + reload within COMES_BACK_WITHIN (64) passes: learns comes-back!
+    policy.NotePassLeft(TARGET, 20);
+    policy.NotePassBeginsLoading(TARGET, 30);
+    CHECK(policy.ComesBackTo(TARGET, 30));
+
+    // 3 consecutive wasted suspensions block TARGET for COMES_BACK_BLOCKED_FOR passes.
+    policy.NotePassWentOn(TARGET, false, 35);
+    CHECK(policy.ComesBackTo(TARGET, 35));
+    policy.NotePassWentOn(TARGET, false, 36);
+    CHECK(policy.ComesBackTo(TARGET, 36));
+    policy.NotePassWentOn(TARGET, false, 37);
+    CHECK_FALSE(policy.ComesBackTo(TARGET, 37));
+
+    // Blocked even if it leaves and reloads before COMES_BACK_BLOCKED_FOR elapses.
+    policy.NotePassLeft(TARGET, 50);
+    policy.NotePassBeginsLoading(TARGET, 55);
+    CHECK_FALSE(policy.ComesBackTo(TARGET, 55));
+
+    // After COMES_BACK_BLOCKED_FOR elapses, learning works again.
+    const u64 after_block = 37 + PassSuspendPolicy::Thresholds::COMES_BACK_BLOCKED_FOR;
+    policy.NotePassLeft(TARGET, after_block);
+    policy.NotePassBeginsLoading(TARGET, after_block + 5);
+    CHECK(policy.ComesBackTo(TARGET, after_block + 5));
+}
+
+TEST_CASE("ResolutionPolicy: overload step-down, roomy step-up, patience doubling, and model flip",
+          "[video_core]") {
+    using namespace VideoCore;
+    using T = ResolutionPolicy::Thresholds;
+    ResolutionPolicy policy;
+    const auto asked = Common::ResolutionScale::Whole(4); // max reduction = 2 (down to 2x)
+    CHECK(ResolutionPolicy::MostReduction(asked) == 2);
+
+    const ResolutionPolicy::WindowMetrics hot{
+        .load = 0.96f, .waited = 0.25f, .frame_rate = 0.9f, .behind = true};
+    const ResolutionPolicy::WindowMetrics cool{
+        .load = 0.30f, .waited = 0.0f, .frame_rate = 1.0f, .behind = false};
+
+    // 1. Overload for OVERLOADED_WINDOWS (3) lowers reduction 0 -> 1 and flips GPU model on after 2.
+    u32 reduction = 0;
+    bool model_costs = false;
+    for (u32 i = 0; i < T::OVERLOADED_WINDOWS - 1; ++i) {
+        const auto d = policy.EvaluateWindow(hot, asked, reduction, true, true, model_costs, 1.0);
+        CHECK(d.scale_action == ResolutionPolicy::ScaleAction::None);
+        model_costs = d.model_costs_frames;
+    }
+    CHECK(model_costs); // flipped after MODEL_CHANGE_WINDOWS (2)
+    const auto drop = policy.EvaluateWindow(hot, asked, reduction, true, true, model_costs, 1.0);
+    CHECK(drop.scale_action == ResolutionPolicy::ScaleAction::Lowered);
+    CHECK(drop.reduction == 1);
+    reduction = drop.reduction;
+
+    // 2. Settling windows ignore load before roomy windows count toward raise.
+    for (u32 i = 0; i < T::SETTLING_WINDOWS; ++i) {
+        const auto d = policy.EvaluateWindow(cool, asked, reduction, true, true, model_costs, 1.0);
+        CHECK(d.scale_action == ResolutionPolicy::ScaleAction::None);
+    }
+    for (u32 i = 0; i < T::ROOMY_WINDOWS - 1; ++i) {
+        const auto d = policy.EvaluateWindow(cool, asked, reduction, true, true, model_costs, 1.0);
+        CHECK(d.scale_action == ResolutionPolicy::ScaleAction::None);
+    }
+    const auto raised = policy.EvaluateWindow(cool, asked, reduction, true, true, model_costs, 1.0);
+    CHECK(raised.scale_action == ResolutionPolicy::ScaleAction::RaisedRoom);
+    CHECK(raised.reduction == 0);
+    reduction = raised.reduction;
+
+    // 3. Failing immediately after an unproven raise doubles raise_patience (60 -> 120).
+    for (u32 i = 0; i < T::SETTLING_WINDOWS; ++i) {
+        (void)policy.EvaluateWindow(hot, asked, reduction, true, false, false, 1.0);
+    }
+    for (u32 i = 0; i < T::OVERLOADED_WINDOWS; ++i) {
+        const auto d = policy.EvaluateWindow(hot, asked, reduction, true, false, false, 1.0);
+        reduction = d.reduction;
+    }
+    CHECK(reduction == 1);
+    CHECK(policy.RaisePatience() == T::CALM_WINDOWS * 2);
+}
+
+TEST_CASE("DownscaledTargetPolicy: half-scale X/XY, stride-safe full-size use, per-viewport split",
+          "[video_core]") {
+    using namespace VideoCore;
+    DownscaledTargetPolicy policy;
+
+    auto make_params = [](PAddr addr, u32 w, u32 h, u32 stride) {
+        SurfaceParams p{};
+        p.addr = addr;
+        p.width = w;
+        p.height = h;
+        p.stride = stride;
+        p.is_tiled = true;
+        p.pixel_format = PixelFormat::RGBA8;
+        p.UpdateParams();
+        return p;
+    };
+
+    const auto buf = make_params(0x18000000, 480, 400, 480);
+    const Common::Rectangle<u32> full_vp{0, 400, 480, 0};
+    const Common::Rectangle<u32> small_vp{0, 320, 240, 0};
+
+    // 1. Half-X display transfer marks target half_x only.
+    CHECK(policy.NoteDisplayTransferSource(buf, /*half_x=*/true, /*half_y=*/false));
+    const auto d1 = policy.EvaluateScale(buf, full_vp);
+    CHECK(d1.found);
+    CHECK(d1.half_x);
+    CHECK_FALSE(d1.half_y);
+
+    // 2. Full-size use with a DIFFERENT stride (Luigi's Mansion) does NOT invalidate half-scale!
+    const auto diff_stride = make_params(0x18000000, 240, 320, 240);
+    CHECK_FALSE(policy.NoteFullSizeUse(diff_stride));
+
+    // 3. Full-size use with the SAME stride invalidates half-scale for small_vp while preserving
+    // full_vp's recorded half-scale outcome (Majora's Mask split-screen).
+    (void)policy.EvaluateScale(buf, small_vp);
+    CHECK(policy.NoteFullSizeUse(buf));
+    const auto d_small = policy.EvaluateScale(buf, small_vp);
+    CHECK(d_small.found);
+    CHECK_FALSE(d_small.half_x);
+    CHECK_FALSE(d_small.half_y);
+}
+
+TEST_CASE("LateReadbackPolicy: pixel cap, streak promotion, gap reset, and once-only notify",
+          "[video_core]") {
+    using namespace VideoCore;
+    using T = LateReadbackPolicy::Thresholds;
+    LateReadbackPolicy policy;
+
+    CHECK(LateReadbackPolicy::IsEligible(16, 16, 1));
+    CHECK_FALSE(LateReadbackPolicy::IsEligible(32, 32, 1));
+    CHECK_FALSE(LateReadbackPolicy::IsEligible(8, 8, 2));
+
+    constexpr PAddr ADDR = 0x18050000;
+    constexpr u32 SIZE = 1024;
+
+    // Reads with a gap > LATE_FRAME_GAP reset streak instead of promoting.
+    CHECK_FALSE(policy.NoteRead(ADDR, SIZE, 1).promoted);
+    CHECK_FALSE(policy.NoteRead(ADDR, SIZE, 10).promoted);
+
+    // Build LATE_STREAK (8) consecutive recurring frames -> promotes on frame 8!
+    for (u64 f = 11; f < 10 + T::LATE_STREAK - 1; ++f) {
+        const auto d = policy.NoteRead(ADDR, SIZE, f);
+        CHECK_FALSE(d.promoted);
+        CHECK_FALSE(d.newly_promoted);
+    }
+    const auto first_promote = policy.NoteRead(ADDR, SIZE, 10 + T::LATE_STREAK - 1);
+    CHECK(first_promote.promoted);
+    CHECK(first_promote.newly_promoted);
+
+    // Subsequent reads stay promoted with newly_promoted == false.
+    const auto second = policy.NoteRead(ADDR, SIZE, 10 + T::LATE_STREAK);
+    CHECK(second.promoted);
+    CHECK_FALSE(second.newly_promoted);
+}
+
+TEST_CASE("Vulkan::InPlaceData: calm trial promotion, write invalidation, and GPU wait tick",
+          "[video_core]") {
+    u32 watch_on = 0;
+    u32 watch_off = 0;
+    u32 settled = 0;
+    Vulkan::InPlaceData in_place{
+        [&](PAddr, u32, bool watch) { (watch ? watch_on : watch_off)++; },
+        [&](PAddr, u32) { settled++; },
+        /*log=*/false,
+    };
+
+    constexpr PAddr VERT_ADDR = 0x20004000; // FCRAM page
+    constexpr u32 VERT_SIZE = 256;
+
+    // 1. Fresh page enters Trial (copied for CALM_FRAMES = 30 frames), watched once.
+    CHECK_FALSE(in_place.Use(VERT_ADDR, VERT_SIZE, /*tick=*/1));
+    CHECK(watch_on == 1);
+    for (u32 f = 1; f < 30; ++f) {
+        in_place.OnFrame();
+        CHECK_FALSE(in_place.Use(VERT_ADDR, VERT_SIZE, /*tick=*/1 + f));
+    }
+
+    // 2. On frame 30 it promotes to InPlace and settles once!
+    in_place.OnFrame();
+    CHECK(in_place.Use(VERT_ADDR, VERT_SIZE, /*tick=*/50));
+    CHECK(settled == 1);
+    const u64 gen_before = in_place.Generation();
+
+    // 3. CPU write while GPU is at tick 40 (< last_use 50) returns wait tick 50, unwatches,
+    // bumps generation, and forces copied mode again.
+    CHECK(in_place.OnWrite(VERT_ADDR, VERT_SIZE, /*gpu_tick=*/40) == 50);
+    CHECK(watch_off == 1);
+    CHECK(in_place.Generation() == gen_before + 1);
+    CHECK_FALSE(in_place.Use(VERT_ADDR, VERT_SIZE, /*tick=*/51));
 }
 
 } // namespace

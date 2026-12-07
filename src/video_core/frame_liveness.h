@@ -13,7 +13,9 @@
 #include <boost/container/static_vector.hpp>
 #include "common/common_types.h"
 #include "video_core/liveness/column_use.h"
+#include "video_core/liveness/frame_graph.h"
 #include "video_core/liveness/memory_ranges.h"
+#include "video_core/liveness/trust_policy.h"
 #include "video_core/work_rules.h"
 
 namespace VideoCore {
@@ -118,7 +120,7 @@ public:
     bool ShouldAllowFill(const Pica::MemoryFillConfig& config);
 
     /// Guest memory the GPU may have written is about to be read from outside the GPU
-    static void NoteGuestRead(PAddr start, u32 size);
+    void NoteGuestRead(PAddr start, u32 size);
 
     /// Called for each VBlank, before the screens are put together
     void NoteDisplay();
@@ -127,84 +129,10 @@ public:
     void EndFrame();
 
 private:
-    enum class Kind : u8 { Draw, Copy, Transfer, Fill, GuestRead, Count };
-
-    /// How something a draw reads goes with the rows of its target
-    struct Link {
-        enum class How : u8 {
-            Whole,  ///< Any of it may go into any row
-            Rows,   ///< What the target held, colour or depth: row for row
-            Mapped, ///< A texture whose rows go with those of the target in a straight line
-        };
-        How how{How::Whole};
-        /// Rows: 0 for the colour buffer, 1 for the depth buffer
-        u8 buffer{};
-        /// Mapped: row of the texture = scale * row of the target + offset, both as rows
-        /// of memory; the bytes a row of the texture takes and how many rows it has
-        f32 scale{};
-        f32 offset{};
-        u32 row_bytes{};
-        u32 rows{};
-        /// Mapped: what is taken past the texture's edge: the row at the edge or none, the
-        /// rows from the other end on, or the rows back from that edge
-        enum class Edge : u8 { Stops, Repeats, Mirrors };
-        Edge edge{Edge::Stops};
-        bool operator==(const Link&) const = default;
-
-        /// Mapped: whether rows first to last of the target take from past the texture's edge
-        /// by more than a filter does
-        bool PastEdge(u32 first, u32 last) const {
-            const f32 one_end = scale * static_cast<f32>(first) + offset;
-            const f32 other_end = scale * static_cast<f32>(last) + offset;
-            return std::min(one_end, other_end) < -1.f ||
-                   std::max(one_end, other_end) > static_cast<f32>(rows) + 1.f;
-        }
-    };
-
-    /// A piece of work
-    struct Step {
-        /// What makes it the same piece of work in another frame
-        u64 key{};
-        /// The memory it writes: the colour buffer of a draw or the destination, then the
-        /// depth buffer of a draw
-        std::array<MemoryRange, 2> writes{};
-        /// The memory it reads that the GPU may have written, including what it writes to
-        /// unless it replaces that
-        boost::container::static_vector<MemoryRange, 12> reads;
-        /// For a draw, one for each read: how it goes with the rows written
-        boost::container::static_vector<Link, 12> links;
-        /// For a draw: the rows of memory of its target it is confined to, in the eights
-        /// memory holds them in. Both zero for other work.
-        u32 first_row{};
-        u32 last_row{};
-        /// For a draw: where its colour and its depth buffer begin, what a row of each
-        /// takes and what each is laid out as
-        std::array<PAddr, 2> buffer_start{};
-        std::array<u32, 2> row_bytes{};
-        std::array<u32, 2> buffer_layout{};
-        /// For a texture copy that leaves gaps: the lines it writes of the first place. It
-        /// replaces those and nothing between them, so what it is laid over stays read for
-        /// the gaps; an earlier copy into the same lines wrote nothing that is left.
-        LinePattern lines{};
-        Kind kind{};
-        /// Nothing of what the first place it writes held is left afterwards
-        bool replaces{};
-        /// A draw: nothing of what the rows of its depth buffer held is left afterwards, and
-        /// nothing of it went into the result
-        bool replaces_depth{};
-        /// The image in the first place it writes is all new afterwards
-        bool renews{};
-        /// Its result is on display or goes to the game
-        bool shown{};
-        /// Carried out whatever is found of it (a draw whose vertices are with the rasterizer
-        /// already). Whether it is needed, and with it what it reads, is found like any other
-        /// step's: where it is not, it is carried out over what was left out, and what it
-        /// writes is as stale as that.
-        bool always_carried_out{};
-        /// Its result is an image, on display or not
-        bool is_image{};
-        bool operator==(const Step&) const = default;
-    };
+    using Kind = LivenessKind;
+    using Link = LivenessLink;
+    using Step = LivenessStep;
+    using ShownPlace = LivenessShownPlace;
 
     /// What the step of a draw is made from, short of its textures: the registers its target,
     /// its rows and what it writes are read from, and what the caller found out about it
@@ -235,26 +163,6 @@ private:
         bool kept_for_later{};
     };
 
-    struct Verdict {
-        /// Looks at the last frames in a row that found this work not needed
-        u16 unneeded_streak{};
-        /// Frame it last appeared in
-        u32 last_frame{};
-        /// Bookkeeping of the look at the last frames that is under way
-        u32 look{};
-        bool needed_in_look{};
-        bool kept_in_look{};
-        bool updated_in_look{};
-        /// The last look found nothing that reads it, and no image it goes into: it is
-        /// carried out for what may come
-        bool kept_for_later{};
-    };
-
-    struct ShownPlace {
-        MemoryRange range;
-        u32 last_frame{};
-    };
-
     void UpdateActive();
     void Forget();
     static DrawSignature SignatureOf(const Pica::RegsInternal& regs, bool replaces_target,
@@ -280,24 +188,9 @@ private:
     void CarryOut(const Step& step);
     void AddRead(Step& step, const MemoryRange& range) const;
     void AddRead(Step& step, const MemoryRange& range, const Link& link) const;
-    /// Rows of one of the buffers of a draw, as memory
-    static MemoryRange RowsOf(const Step& step, u32 buffer, u32 first, u32 last);
-    /// The rows of its target a draw has to produce for what is read after it. False if
-    /// none.
-    static bool NeededRows(const Step& step, const MemoryRanges& live, u32& first, u32& last);
-    /// The same for a display transfer that is followed by rows: the rows of what it puts out
-    /// that lie in a place on display or are read after it; all of them for an image where
-    /// `images` asks what goes into an image at all. False if none.
-    bool TransferRows(const Step& step, const MemoryRanges& live, bool images, u32& first,
-                      u32& last) const;
     /// Whether display transfers, and draws of a few vertices, are followed by the rows they
     /// reach (see ShouldAllowTransfer)
     static bool FollowsRowsOfTransfers();
-    /// Adds what a draw reads to produce those rows
-    static void AddReadsFor(const Step& step, u32 first, u32 last, MemoryRanges& live);
-    /// The rows of its target a draw makes from stale memory, and one of the stale reads.
-    /// False if none.
-    bool StaleRows(const Step& step, u32& first, u32& last, const MemoryRange*& read) const;
     /// The key of a copy, transfer or fill, which tells apart the times it comes up since an
     /// image was last put in a place for display
     u64 NextOccurrence(u64 base);
@@ -309,25 +202,8 @@ private:
     const Step& StepAt(std::size_t index) const {
         return index < previous.size() ? previous[index] : current[index - previous.size()];
     }
-    /// Goes through the last two frames backwards from what is on display or read by the
-    /// game, with `images` from what is an image at all, and finds the steps that go into
-    /// it. False if that did not come to an end.
-    bool GoBack(bool images, std::vector<bool>& found) const;
-    /// Takes the steps that are not needed, go into no image and may yet be read one day for
-    /// needed, and finds them
-    void KeepForLater();
-    /// Whether the memory a fill fills is filled again with nothing done but fills in between
-    bool IsFilledAgain(std::size_t index) const;
-    /// Whether a step makes one image from another, a draw one at least as large as a screen
-    static bool IsCopy(const Step& step);
     /// Writes to the log what the frame that just ended was made of, see EndFrame
     void LogOutline() const;
-    /// Writes to the log, for each kind of work of the last frame once, whether the look finds
-    /// Looks at the last frames in a row that have to find a piece of work not needed before it
-    /// is left out
-    static constexpr u16 REQUIRED_UNNEEDED = 30;
-    /// Times the last frames are gone through until what is needed no longer changes
-    static constexpr int MAX_ROUNDS = 8;
 
     /// What a look at the last frames found, for a step of a kind
     void Explain() const;
@@ -366,14 +242,6 @@ private:
 
     /// Counts frames, for ageing
     u32 frame = 0;
-    /// Frames to render everything for after a wrong guess, and how many of those there were
-    u32 distrust = 0;
-    u32 wrong_guesses = 0;
-    /// How often the time after a wrong guess was doubled, the time the last one was given,
-    /// and the frames since it
-    u32 distrust_doublings = 0;
-    u32 last_distrust = 0;
-    u64 frames_since_wrong_guess = 0;
 
     /// The steps of the frame under way and of the one before
     std::vector<Step> current;
@@ -382,10 +250,11 @@ private:
     bool previous_too_many_steps = false;
     /// Whether the last step noted was carried out
     bool last_carried_out = false;
-    std::vector<bool> needed;
-    /// The steps that go into an image, and those that are carried out for what may come
-    std::vector<bool> in_image;
-    std::vector<bool> for_later;
+
+    /// Isolated two-frame backward dataflow solver + look cache (liveness/frame_graph.h).
+    LivenessGraphSolver solver;
+    /// Isolated verdict streak, distrust backoff, and hysteresis policy (liveness/trust_policy.h).
+    LivenessTrustPolicy trust_policy;
 
     /// The last copy, transfer or fill, which the draws after it go with
     u64 anchor = 0;
@@ -397,9 +266,6 @@ private:
     bool counts_from_display = true;
     /// How often each copy, transfer and fill came up since then already
     boost::container::small_vector<std::pair<u64, u32>, 32> occurrences;
-
-    std::unordered_map<u64, Verdict> verdicts;
-    u32 look = 0;
 
     /// All memory the GPU was seen writing, and a bit for each 64 KiB of memory that any of
     /// it is in
@@ -427,44 +293,7 @@ private:
     u32 memo_after_other = 0;
     u32 memo_other_signature = 0;
 
-    /// What a look at two frames found, kept with the steps of the two: a look finds the same
-    /// again whenever two frames are made of those steps, and is then not gone through
-    /// (LookAtLastFrames). Frames repeat, but mostly not one like the one before it: a game
-    /// that swaps between two buffers for a screen names in every other frame what it named
-    /// two frames earlier, so the looks at the last few different pairs of frames are kept.
-    struct KeptLook {
-        std::vector<Step> before;
-        std::vector<Step> after;
-        u64 before_hash{};
-        u64 after_hash{};
-        /// For each kind of work in the two frames: whether any of its steps was needed, and
-        /// whether that is for what may come
-        struct Outcome {
-            u64 key;
-            bool needed;
-            bool kept_for_later;
-        };
-        std::vector<Outcome> outcome;
-        std::vector<bool> needed;
-        bool valid{};
-    };
-    /// Number of recent two-frame liveness analyses cached to cover double/triple buffer alternation.
-    static constexpr std::size_t KEPT_LOOKS = 4;
-    /// Frames of more steps than this are looked at every time: keeping them costs more
-    /// memory than the look costs time
-    static constexpr std::size_t MOST_KEPT_STEPS = 1024;
-    std::array<KeptLook, KEPT_LOOKS> kept_looks;
-    u32 kept_next = 0;
-    /// A hash over the steps of the frame under way as far as a quick comparison goes, and
-    /// that of the frame before
-    static u64 HashOf(const std::vector<Step>& steps);
     u64 previous_hash = 0;
-    /// Looks gone through in a row without one being found among the kept ones: past a
-    /// number of them only one look in eight is kept, so that a game whose frames do not
-    /// repeat does not pay for the copies
-    u32 looks_in_a_row = 0;
-    u32 looks_repeated = 0;
-    u32 looks_made = 0;
     /// Where the last frame that was not made of the steps of the one before first differed
     /// from it (for the status line)
     void NoteDifference();
@@ -515,9 +344,6 @@ private:
     std::array<u32, static_cast<std::size_t>(Kind::Count)> left_out{};
     /// Steps of this frame that nothing reads and that go into no image, carried out
     std::array<u32, static_cast<std::size_t>(Kind::Count)> kept_for_later{};
-    bool leaving_out = false;
-    /// How far it has come to be the other way round
-    u32 leaving_out_changing = 0;
     u32 frames_since_status = 0;
 };
 

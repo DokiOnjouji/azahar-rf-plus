@@ -151,7 +151,7 @@ MICROPROFILE_DEFINE(GPU_CmdlistProcessing, "GPU", "Cmdlist Processing", MP_RGB(1
 #endif
 static bool WantsDecoderThread() {
 #if defined(__ANDROID__) && defined(__aarch64__)
-    return (Common::TraceMarkers::Experiments2() & Common::TraceMarkers::LegacyGpuDecoding) == 0;
+    return true;
 #else
     return false;
 #endif
@@ -382,6 +382,7 @@ GPU::GPU(Core::System& system, Frontend::EmuWindow& emu_window,
 
     // Bind the rasterizer to the PICA GPU
     impl->pica.BindRasterizer(impl->rasterizer);
+    impl->rasterizer->SetFrameLiveness(frame_liveness);
     impl->pica.SetWorkRules(work_rules.get());
     CITRA_FRAME_DUMP_GAME_START();
 
@@ -816,9 +817,7 @@ Result GPU::Submit(const Service::GSP::Command& command) {
         // The pacing of a game that renders ahead of the display, see MemoryTransfer: the
         // copy that completes a second image for the top screen within one VBlank period is
         // not reported as done until the VBlank
-        const bool paced =
-            (Common::TraceMarkers::Experiments2() & Common::TraceMarkers::LegacyRenderPace) == 0;
-        if (!tell.empty() && render_pace.ShouldHold(pace_target, paced)) {
+        if (!tell.empty() && render_pace.ShouldHold(pace_target, true)) {
             if (render_pace.MarkReported()) {
                 LOG_INFO(HW_GPU, "The game renders faster than the display shows: its images for "
                                  "the top screen are paced to the VBlank");
@@ -2004,9 +2003,7 @@ void GPU::MemoryTransfer() {
         }
     }
     const PAddr target = render_pace.FindShownTarget(output_start, output_extent, buffer_size);
-    const bool paced =
-        (Common::TraceMarkers::Experiments2() & Common::TraceMarkers::LegacyRenderPace) == 0;
-    if (render_pace.ShouldHold(target, paced)) {
+    if (render_pace.ShouldHold(target, true)) {
         CITRA_FRAME_DUMP("  the game is ahead of the display: this copy completes at the VBlank");
         if (render_pace.MarkReported()) {
             LOG_INFO(HW_GPU, "The game renders faster than the display shows: its images for "
@@ -2146,6 +2143,7 @@ void GPU::RecreateRenderer(Frontend::EmuWindow& emu_window, Frontend::EmuWindow*
 
     // Rebind the rasterizer to the PICA GPU
     impl->pica.BindRasterizer(impl->rasterizer);
+    impl->rasterizer->SetFrameLiveness(frame_liveness);
     ResetHeuristics(ResetReason::RendererReset, idle);
 
     // Update the sw_blitter with the new rasterizer

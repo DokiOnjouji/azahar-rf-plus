@@ -997,6 +997,11 @@ public:
     /// all.
     void DisarmAll();
 
+    /// Announces a host-side write to a physical FCRAM/VRAM range before raw backing memory is
+    /// modified (e.g. kernel allocation zeroing, AAC PCM writeback, Luma physical alias).
+    /// Zero-cost fast path when no page in the range carries a rasterizer or GPU-guard mark.
+    void InvalidatePhysicalRegion(PAddr addr, u32 size);
+
     /// For a rasterizer-accessible PAddr, gets a list of all possible VAddr
     std::vector<VAddr> PhysicalToVirtualAddressForRasterizer(PAddr addr);
 

@@ -363,3 +363,49 @@ TEST_CASE("Memory::GuardPolicy and CellMarks standalone behavior",
     CHECK_FALSE(marks.TouchesCovered(1, 0, 63));
     CHECK(marks.TouchesWritten(2, 80, 95));
 }
+
+TEST_CASE("MemorySystem cross-page scalar Read/Write splits cleanly across page boundaries",
+          "[core][memory][gpu_guard]") {
+    Core::System system;
+    Memory::MemorySystem memory{system};
+    auto page_table = std::make_shared<Memory::PageTable>();
+    memory.RegisterPageTable(page_table);
+    memory.SetCurrentPageTable(page_table);
+
+    // Map two non-adjacent FCRAM pages contiguously in virtual space (0x08000000 and 0x08001000)
+    const u32 off_a = 0x50000;
+    const u32 off_b = 0x54000; // intentionally non-adjacent to off_a + 0x1000
+    const u32 off_guard = off_a + Memory::CITRA_PAGE_SIZE;
+    u8* const ptr_a = memory.GetFCRAMPointer(off_a);
+    u8* const ptr_b = memory.GetFCRAMPointer(off_b);
+    u8* const ptr_guard = memory.GetFCRAMPointer(off_guard);
+    std::memset(ptr_a, 0x00, Memory::CITRA_PAGE_SIZE);
+    std::memset(ptr_b, 0x00, Memory::CITRA_PAGE_SIZE);
+    std::memset(ptr_guard, 0xAA, Memory::CITRA_PAGE_SIZE);
+
+    const VAddr vbase = Memory::HEAP_VADDR;
+    memory.MapMemoryRegion(*page_table, vbase, Memory::CITRA_PAGE_SIZE,
+                           memory.GetFCRAMRef(off_a));
+    memory.MapMemoryRegion(*page_table, vbase + Memory::CITRA_PAGE_SIZE, Memory::CITRA_PAGE_SIZE,
+                           memory.GetFCRAMRef(off_b));
+
+    // Unaligned 32-bit write straddling the page boundary (0xFFE..0x1001)
+    memory.Write32(vbase + Memory::CITRA_PAGE_SIZE - 2, 0x11223344u);
+    CHECK(ptr_a[Memory::CITRA_PAGE_SIZE - 2] == 0x44);
+    CHECK(ptr_a[Memory::CITRA_PAGE_SIZE - 1] == 0x33);
+    CHECK(ptr_b[0] == 0x22);
+    CHECK(ptr_b[1] == 0x11);
+    // Physical page physically following ptr_a must NOT be overwritten
+    CHECK(ptr_guard[0] == 0xAA);
+    CHECK(ptr_guard[1] == 0xAA);
+    CHECK(memory.Read32(vbase + Memory::CITRA_PAGE_SIZE - 2) == 0x11223344u);
+
+    // Unaligned 64-bit write straddling the page boundary (0xFFC..0x1003)
+    memory.Write64(vbase + Memory::CITRA_PAGE_SIZE - 4, 0x0102030405060708ULL);
+    CHECK(ptr_a[Memory::CITRA_PAGE_SIZE - 4] == 0x08);
+    CHECK(ptr_b[3] == 0x01);
+    CHECK(ptr_guard[0] == 0xAA);
+    CHECK(memory.Read64(vbase + Memory::CITRA_PAGE_SIZE - 4) == 0x0102030405060708ULL);
+
+    memory.UnregisterPageTable(page_table);
+}
