@@ -14,7 +14,6 @@
 #include "core/core.h"
 #include "core/frontend/emu_window.h"
 #include "core/hle/service/hid/hid.h"
-#include "core/movie.h"
 #include "core/tracer/recorder.h"
 #include "video_core/debug_utils/debug_utils.h"
 #include "video_core/frame_state_dump.h"
@@ -405,11 +404,9 @@ void RendererBase::EndFrameParts(bool emulation, bool gpu) {
             CITRA_HITCH_SCOPE_ABSORB(Limiter);
             system.frame_limiter.DoFrameLimiting(system.CoreTiming().GetGlobalTimeUs());
         }
-        const Core::Movie::PlayMode movie = system.Movie().GetPlayMode();
         system.CoreTiming().GovernProcessorClock(
             system.frame_limiter.LastIntervalEmulated(), system.frame_limiter.LastIntervalWork(),
-            system.frame_limiter.LastIntervalCpu(), Settings::GetFrameLimit() / 100.0,
-            movie == Core::Movie::PlayMode::Recording || movie == Core::Movie::PlayMode::Playing);
+            system.frame_limiter.LastIntervalCpu(), Settings::GetFrameLimit() / 100.0);
     }
     if (gpu) {
         GovernResolution();

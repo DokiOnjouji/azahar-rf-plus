@@ -22,9 +22,6 @@ namespace VideoCore {
 
 namespace {
 
-/// Looks at the last frames in a row that have to find a piece of work not needed before it
-/// is left out
-constexpr u16 REQUIRED_UNNEEDED = 30;
 /// Frames to render everything for after a wrong guess, doubled with each one that follows
 /// closely on the one before (see Mispredicted). What a wrong guess costs on the screen is one
 /// image made from what its buffer held before, mostly the frame before; what this time costs
@@ -33,13 +30,13 @@ constexpr u16 REQUIRED_UNNEEDED = 30;
 /// that doubled every time, four wrong guesses in ten minutes (the game's start and three
 /// changes of scene) had it drawn for 180 of 500 seconds.
 constexpr u32 DISTRUST_FRAMES = 150;
+/// Maximum doublings of DISTRUST_FRAMES on back-to-back wrong guesses (150 * 2^5 = 4800 frames).
 constexpr u32 MAX_DISTRUST_DOUBLINGS = 5;
 /// A frame with more steps than this is not looked at
 constexpr std::size_t MAX_STEPS = 4096;
 /// Frames after which work and framebuffers that did not come up again are forgotten
 constexpr u32 FORGET_AFTER = 600;
-/// Times the last frames are gone through until what is needed no longer changes
-constexpr int MAX_ROUNDS = 8;
+/// Cap on distinct display-target addresses retained in FrameLiveness's shown-places table.
 constexpr std::size_t MAX_SHOWN_PLACES = 16;
 /// Times the same copy, transfer or fill is told apart between two images put up for display
 constexpr u32 MAX_OCCURRENCES = 255;
@@ -89,159 +86,7 @@ u32 TextureBitsPerPixel(Pica::TexturingRegs::TextureFormat format) {
     }
 }
 
-/// Takes the memory of the range out of pieces, each of which has its range where the
-/// projection says
-template <typename Pieces, typename Projection>
-void CutOut(Pieces& pieces, const MemoryRange& range, Projection range_of) {
-    for (auto it = pieces.begin(); it != pieces.end();) {
-        if (!std::invoke(range_of, *it).Overlaps(range)) {
-            ++it;
-            continue;
-        }
-        const auto old = *it;
-        const MemoryRange& was = std::invoke(range_of, old);
-        if (was.start < range.start && was.end > range.end) {
-            // Cut out of the middle
-            std::invoke(range_of, *it).end = range.start;
-            auto rest = old;
-            std::invoke(range_of, rest).start = range.end;
-            it = pieces.insert(it + 1, rest);
-            ++it;
-        } else if (was.start < range.start) {
-            std::invoke(range_of, *it).end = range.start;
-            ++it;
-        } else if (was.end > range.end) {
-            std::invoke(range_of, *it).start = range.end;
-            ++it;
-        } else {
-            it = pieces.erase(it);
-        }
-    }
-}
-
 } // Anonymous namespace
-
-bool MemoryRanges::Intersects(const MemoryRange& range) const {
-    return std::ranges::any_of(ranges,
-                               [&range](const MemoryRange& other) {
-                                   return other.Overlaps(range) && other.SameImage(range);
-                               }) ||
-           std::ranges::any_of(gaps, [&range](const Gaps& piece) {
-               return piece.range.Overlaps(range) && piece.range.SameImage(range);
-           });
-}
-
-bool MemoryRanges::IntersectsLines(const MemoryRange& range, const LinePattern& lines) const {
-    return std::ranges::any_of(ranges,
-                               [&range](const MemoryRange& other) {
-                                   return other.Overlaps(range) && other.SameImage(range);
-                               }) ||
-           std::ranges::any_of(gaps, [&range, &lines](const Gaps& piece) {
-               return piece.range.Overlaps(range) && piece.range.SameImage(range) &&
-                      !piece.lines.SameLines(lines);
-           });
-}
-
-MemoryRange MemoryRanges::Hull(const MemoryRange& range) const {
-    MemoryRange hull{};
-    const auto take = [&hull, &range](const MemoryRange& other) {
-        if (!other.Overlaps(range) || !other.SameImage(range)) {
-            return;
-        }
-        const PAddr start = std::max(other.start, range.start);
-        const PAddr end = std::min(other.end, range.end);
-        if (hull.Empty()) {
-            hull = {start, end, range.layout};
-        } else {
-            hull.start = std::min(hull.start, start);
-            hull.end = std::max(hull.end, end);
-        }
-    };
-    for (const MemoryRange& other : ranges) {
-        take(other);
-    }
-    for (const Gaps& piece : gaps) {
-        take(piece.range);
-    }
-    return hull;
-}
-
-void MemoryRanges::Add(MemoryRange range) {
-    if (range.Empty()) {
-        return;
-    }
-    // Sorted by layout, then by where they start. Everything of its layout that it overlaps or
-    // touches becomes one with it.
-    const auto first = std::ranges::find_if(ranges, [&range](const MemoryRange& other) {
-        return other.layout > range.layout ||
-               (other.layout == range.layout && other.end >= range.start);
-    });
-    auto last = first;
-    while (last != ranges.end() && last->layout == range.layout && last->start <= range.end) {
-        range.start = std::min(range.start, last->start);
-        range.end = std::max(range.end, last->end);
-        ++last;
-    }
-    if (first == last) {
-        ranges.insert(first, range);
-    } else {
-        *first = range;
-        ranges.erase(first + 1, last);
-    }
-}
-
-void MemoryRanges::Remove(const MemoryRange& range) {
-    if (range.Empty()) {
-        return;
-    }
-    CutOut(ranges, range, std::identity{});
-    if (!gaps.empty()) {
-        CutOut(gaps, range, &Gaps::range);
-        SortGaps();
-    }
-}
-
-void MemoryRanges::SortGaps() {
-    std::ranges::sort(gaps, [](const Gaps& a, const Gaps& b) {
-        return std::tie(a.range.start, a.range.end, a.range.layout, a.lines.origin, a.lines.line,
-                        a.lines.gap) < std::tie(b.range.start, b.range.end, b.range.layout,
-                                                b.lines.origin, b.lines.line, b.lines.gap);
-    });
-}
-
-void MemoryRanges::RemoveLines(const MemoryRange& range, const LinePattern& lines) {
-    if (range.Empty() || lines.line == 0) {
-        return;
-    }
-    boost::container::small_vector<Gaps, 4> left;
-    for (const MemoryRange& other : ranges) {
-        if (other.Overlaps(range)) {
-            left.push_back(Gaps{
-                {std::max(other.start, range.start), std::min(other.end, range.end), other.layout},
-                lines});
-        }
-    }
-    if (left.empty() || gaps.size() + left.size() > MAX_GAPS) {
-        return;
-    }
-    CutOut(ranges, range, std::identity{});
-    for (Gaps piece : left) {
-        // With what is there of its layout and its lines that it overlaps or touches it
-        // becomes one, as ranges do
-        for (auto it = gaps.begin(); it != gaps.end();) {
-            if (it->range.layout == piece.range.layout && it->lines == piece.lines &&
-                it->range.start <= piece.range.end && piece.range.start <= it->range.end) {
-                piece.range.start = std::min(piece.range.start, it->range.start);
-                piece.range.end = std::max(piece.range.end, it->range.end);
-                it = gaps.erase(it);
-            } else {
-                ++it;
-            }
-        }
-        gaps.push_back(piece);
-    }
-    SortGaps();
-}
 
 FrameLiveness::FrameLiveness(GPU& gpu_) : gpu{gpu_} {
     instance = this;
@@ -286,8 +131,8 @@ void FrameLiveness::Forget() {
     stale.Clear();
     shown_places.clear();
     unseen_places.clear();
-    column_uses = {};
-    last_column_draw = {};
+    column_use_tracker.Clear();
+    depth_use_tracker.Clear();
     events++;
     draw_memo = DrawMemo{};
     for (KeptLook& kept : kept_looks) {
@@ -841,7 +686,7 @@ void FrameLiveness::NoteColumns(const Pica::RegsInternal& regs) {
     const u32 width = framebuffer.GetWidth();
     const u32 columns =
         right > 0.f ? std::min(static_cast<u32>(std::min(std::ceil(right), 65535.f)), width) : 0;
-    const ColumnDraw draw{
+    const ColumnUseTracker::DrawKey draw{
         .colour = framebuffer.allow_color_write != 0 ? colour : 0,
         .depth = framebuffer.allow_depth_stencil_write != 0
                      ? framebuffer.GetDepthBufferPhysicalAddress()
@@ -852,97 +697,41 @@ void FrameLiveness::NoteColumns(const Pica::RegsInternal& regs) {
         .right = columns,
         .frame = frame,
     };
-    if (draw == last_column_draw) {
-        return;
-    }
-    last_column_draw = draw;
-
     const u32 pixels = width * framebuffer.GetHeight();
-    if (draw.depth != 0) {
-        NoteWholeWrite({draw.depth, draw.depth + pixels * Pica::FramebufferRegs::BytesPerDepthPixel(
-                                                              framebuffer.depth_format)});
+    const MemoryRange depth_buffer =
+        draw.depth != 0
+            ? MemoryRange{draw.depth, draw.depth + pixels * Pica::FramebufferRegs::BytesPerDepthPixel(
+                                                                framebuffer.depth_format)}
+            : MemoryRange{};
+    MemoryRange colour_buffer{};
+    if (draw.colour != 0) {
+        const u32 bytes = Pica::FramebufferRegs::BytesPerColorPixel(framebuffer.color_format);
+        colour_buffer = MemoryRange{colour, colour + pixels * bytes,
+                                    MemoryLayout::Make(MemoryLayout::Colour, width, bytes * 8)};
     }
-    if (draw.colour == 0) {
-        return;
-    }
-    const u32 bytes = Pica::FramebufferRegs::BytesPerColorPixel(framebuffer.color_format);
-    const MemoryRange buffer{colour, colour + pixels * bytes,
-                             MemoryLayout::Make(MemoryLayout::Colour, width, bytes * 8)};
-    ColumnUse* use = nullptr;
-    for (ColumnUse& known : column_uses) {
-        if (known.buffer.start == buffer.start && known.buffer.layout == buffer.layout) {
-            use = &known;
-        }
-    }
-    // The same memory as a surface with other rows: its columns are not those of this one
-    NoteWholeWrite(buffer, use != nullptr ? colour : 0);
-    const u32 stretch = frame / COLUMN_STRETCH;
-    if (use == nullptr) {
-        use = &*std::ranges::min_element(column_uses, {}, &ColumnUse::last_frame);
-        *use = ColumnUse{.buffer = buffer, .stretch = stretch, .whole_frame = frame};
-    }
-    if (use->stretch != stretch) {
-        use->before = use->stretch + 1 == stretch ? use->now : 0;
-        use->now = 0;
-        use->stretch = stretch;
-    }
-    use->buffer.end = std::max(use->buffer.end, buffer.end);
-    use->now = std::max(use->now, columns);
-    use->last_frame = frame;
+    column_use_tracker.NoteDraw(draw, colour_buffer, depth_buffer);
 }
 
 void FrameLiveness::NoteWholeWrite(const MemoryRange& range, PAddr but) {
-    for (ColumnUse& use : column_uses) {
-        if (use.buffer.Overlaps(range) &&
-            (but == 0 || use.buffer.start != but || use.buffer.layout != range.layout)) {
-            use.whole_frame = frame;
-        }
-    }
+    column_use_tracker.NoteWholeWrite(range, frame, but);
 }
 
 bool FrameLiveness::ViewportSpansColumnsInUse(const Pica::RegsInternal& regs) const {
-    // Known for a while: what reached further before that is no part of what goes on now
     const auto& framebuffer = regs.framebuffer.framebuffer;
     const auto& rasterizer = regs.rasterizer;
     const PAddr colour = framebuffer.GetColorBufferPhysicalAddress();
     const u32 bytes = Pica::FramebufferRegs::BytesPerColorPixel(framebuffer.color_format);
     const u32 layout = MemoryLayout::Make(MemoryLayout::Colour, framebuffer.GetWidth(), bytes * 8);
-    const auto use = std::ranges::find_if(column_uses, [&](const ColumnUse& known) {
-        return known.buffer.start == colour && known.buffer.layout == layout;
-    });
-    return use != column_uses.end() && use->before != 0 &&
-           frame - use->whole_frame > COLUMN_STRETCH && rasterizer.viewport_corner.x <= 0 &&
-           static_cast<f32>(rasterizer.viewport_corner.x) +
-                   Pica::f24::FromRaw(rasterizer.viewport_size_x).ToFloat32() * 2.f >=
-               static_cast<f32>(std::max(use->now, use->before));
+    const f32 viewport_right = static_cast<f32>(rasterizer.viewport_corner.x) +
+                               Pica::f24::FromRaw(rasterizer.viewport_size_x).ToFloat32() * 2.f;
+    return column_use_tracker.ViewportSpansColumnsInUse(
+        colour, layout, rasterizer.viewport_corner.x, viewport_right, frame);
 }
 
 bool FrameLiveness::NoteDepthUse(const Pica::RegsInternal& regs) {
-    // How long after the last change of partner a depth buffer counts as shared
-    constexpr u32 SHARED_FOR = 8;
     const auto& framebuffer = regs.framebuffer.framebuffer;
-    const PAddr depth = framebuffer.GetDepthBufferPhysicalAddress();
-    const PAddr colour = framebuffer.GetColorBufferPhysicalAddress();
-    if (depth == 0 || colour == 0) {
-        return false;
-    }
-    DepthUse* use = nullptr;
-    for (DepthUse& known : depth_uses) {
-        if (known.depth == depth) {
-            use = &known;
-        }
-    }
-    if (use == nullptr) {
-        use = &depth_uses[depth_use_next++ % depth_uses.size()];
-        *use = DepthUse{.depth = depth, .colour = colour};
-        return false;
-    }
-    if (use->colour != colour) {
-        use->colour = colour;
-        use->changed_frame = frame;
-        use->shared = true;
-    }
-    return use->shared && frame - use->changed_frame <= SHARED_FOR;
+    return depth_use_tracker.NotePairing(framebuffer.GetDepthBufferPhysicalAddress(),
+                                         framebuffer.GetColorBufferPhysicalAddress(), frame);
 }
 
 Vote FrameLiveness::OnFill(const FillFacts& facts) {
@@ -1685,7 +1474,9 @@ void FrameLiveness::Mispredicted(const char* reader, const MemoryRange& range) {
         // (* on display, ~ left out)
         const auto list = [&](const char* which, const std::vector<Step>& steps,
                               const std::vector<bool>& left) {
+            /// Steps printed per diagnostic log line in FrameLiveness::Explain.
             constexpr std::size_t A_LINE = 24;
+            /// Maximum steps printed per frame in FrameLiveness::Explain to bound log spam.
             constexpr std::size_t MOST = 240;
             for (std::size_t from = 0; from < std::min(steps.size(), MOST); from += A_LINE) {
                 std::string text;
@@ -1989,123 +1780,6 @@ void FrameLiveness::LookAtLastFrames() {
     kept.valid = true;
 }
 
-void FrameLiveness::Explain() const {
-    // The look once more, with who reads what kept beside what is read
-    struct Wanted {
-        MemoryRange range;
-        std::size_t reader;
-    };
-    static constexpr std::array<const char*, static_cast<std::size_t>(Kind::Count)> names{
-        "draw", "copy", "transfer", "fill", "read by the game"};
-    const std::size_t total = previous.size() + current.size();
-    const bool lines_replace = (Common::TraceMarkers::Experiments5() &
-                                Common::TraceMarkers::LegacyGappedCopies) == 0;
-    const auto describe = [this](std::size_t index) {
-        const Step& step = StepAt(index);
-        std::string text = fmt::format("#{} {}", index, names[static_cast<std::size_t>(step.kind)]);
-        if (!step.writes[0].Empty()) {
-            text += fmt::format(" into {:08X}-{:08X}", step.writes[0].start, step.writes[0].end);
-        }
-        if (!step.writes[1].Empty()) {
-            text += fmt::format(" and {:08X}-{:08X}", step.writes[1].start, step.writes[1].end);
-        }
-        if (step.last_row != 0) {
-            text += fmt::format(" rows {}-{}", step.first_row, step.last_row);
-        }
-        return text;
-    };
-    MemoryRanges live;
-    std::vector<Wanted> who;
-    std::vector<std::string> lines;
-    for (int round = 0; round < MAX_ROUNDS; round++) {
-        const MemoryRanges at_end = live;
-        lines.clear();
-        std::vector<u64> told;
-        for (std::size_t index = total; index-- > 0;) {
-            const Step& step = StepAt(index);
-            // Who reads what it writes: the step nearest after it that does
-            const Wanted* reader = nullptr;
-            for (const Wanted& wanted : who) {
-                for (const MemoryRange& write : step.writes) {
-                    if (!write.Empty() && wanted.range.Overlaps(write) &&
-                        wanted.range.SameImage(write) &&
-                        (reader == nullptr || wanted.reader < reader->reader)) {
-                        reader = &wanted;
-                    }
-                }
-            }
-            bool found = false;
-            u32 first = 0;
-            u32 last = 0;
-            MemoryRanges reads;
-            if (step.last_row != 0) {
-                found = step.kind == Kind::Transfer ? TransferRows(step, live, false, first, last)
-                                                    : NeededRows(step, live, first, last);
-                if (found) {
-                    AddReadsFor(step, first, last, reads);
-                }
-            } else {
-                const bool in_lines = lines_replace && step.lines.line != 0;
-                found = step.shown ||
-                        (in_lines ? live.IntersectsLines(step.writes[0], step.lines)
-                                  : live.Intersects(step.writes[0])) ||
-                        live.Intersects(step.writes[1]);
-                if (found) {
-                    for (const MemoryRange& read : step.reads) {
-                        reads.Add(read);
-                    }
-                }
-            }
-            if (index >= previous.size() && std::ranges::find(told, step.key) == told.end()) {
-                told.push_back(step.key);
-                std::string line = describe(index);
-                if (!found) {
-                    line += ": not needed";
-                } else {
-                    line += step.last_row != 0 ? fmt::format(": needed for rows {}-{}", first, last)
-                                               : std::string{": needed"};
-                    if (reader != nullptr) {
-                        line += fmt::format(", read at {:08X}-{:08X} (layout {:X}) by {}",
-                                            reader->range.start, reader->range.end,
-                                            reader->range.layout, describe(reader->reader));
-                    } else if (step.shown) {
-                        line += ", on display";
-                    }
-                }
-                lines.push_back(std::move(line));
-            }
-            if (!found) {
-                continue;
-            }
-            const auto forget = [&who](const MemoryRange& range) {
-                CutOut(who, range, &Wanted::range);
-            };
-            if (step.replaces) {
-                live.Remove(step.writes[0]);
-                forget(step.writes[0]);
-            } else if (step.last_row == 0 && lines_replace && step.lines.line != 0) {
-                live.RemoveLines(step.writes[0], step.lines);
-            }
-            if (step.last_row != 0 && step.replaces_depth) {
-                live.Remove(step.writes[1]);
-                forget(step.writes[1]);
-            }
-            reads.ForEach([&](const MemoryRange& read) {
-                live.Add(read);
-                who.push_back(Wanted{read, index});
-            });
-        }
-        if (live == at_end) {
-            break;
-        }
-    }
-    LOG_INFO(HW_GPU, "Unseen work, the last frame's {} steps by kind, last to first ({} kinds):",
-             current.size(), lines.size());
-    for (const std::string& line : lines) {
-        LOG_INFO(HW_GPU, "Unseen work:   {}", line);
-    }
-}
-
 u64 FrameLiveness::HashOf(const std::vector<Step>& steps) {
     u64 hash = steps.size();
     for (const Step& step : steps) {
@@ -2114,90 +1788,6 @@ u64 FrameLiveness::HashOf(const std::vector<Step>& steps) {
     }
     return hash;
 }
-
-#ifdef CITRA_ENABLE_TRACE_MARKERS
-void FrameLiveness::NoteDifference() {
-    difference_steps = {static_cast<u32>(previous.size()), static_cast<u32>(current.size())};
-    difference_index = 0;
-    difference_kind = Kind::Count;
-    difference_what = "the number of steps";
-    const std::size_t both = std::min(previous.size(), current.size());
-    for (std::size_t index = 0; index < both; index++) {
-        const Step& a = previous[index];
-        const Step& b = current[index];
-        if (a == b) {
-            continue;
-        }
-        difference_index = static_cast<u32>(index);
-        difference_kind = b.kind;
-        difference_what = a.kind != b.kind ? "the kind of work"
-                          : a.key != b.key
-                              ? (a.writes == b.writes && a.reads == b.reads ? "the key alone"
-                                 : a.writes != b.writes ? "the key and what is written"
-                                                        : "the key and what is read")
-                          : a.shown != b.shown   ? "whether it is shown"
-                          : a.reads != b.reads   ? "what it reads"
-                          : a.links != b.links   ? "how its reads go with its rows"
-                          : a.writes != b.writes ? "what it writes"
-                          : (a.first_row != b.first_row || a.last_row != b.last_row) ? "its rows"
-                                                                                     : "its flags";
-        return;
-    }
-}
-
-void FrameLiveness::LogOutline() const {
-    const std::size_t offset = previous.size();
-    if (needed.size() != offset + current.size()) {
-        return;
-    }
-    static constexpr std::array<const char*, static_cast<std::size_t>(Kind::Count)> names{
-        "draws", "copy", "transfer", "fill", "read by the game"};
-    const auto index = [](Kind kind) { return static_cast<std::size_t>(kind); };
-    LOG_INFO(HW_GPU,
-             "Unseen work, a frame in outline: a transfer is left out but none of the {} draws "
-             "({} fills, {} transfers, {} copies)",
-             seen[index(Kind::Draw)], seen[index(Kind::Fill)], seen[index(Kind::Transfer)],
-             seen[index(Kind::Copy)]);
-    u32 lines = 0;
-    for (std::size_t i = 0; i < current.size() && lines < 28; lines++) {
-        const Step& step = current[i];
-        if (step.kind == Kind::Draw) {
-            // Draws one after the other to the same buffers, as one line
-            std::size_t end = i;
-            u32 needed_ones = 0;
-            u32 replacing = 0;
-            u32 replacing_depth = 0;
-            while (end < current.size() && current[end].kind == Kind::Draw &&
-                   current[end].buffer_start == step.buffer_start) {
-                needed_ones += needed[offset + end] ? 1 : 0;
-                replacing += current[end].replaces ? 1 : 0;
-                replacing_depth += current[end].replaces_depth ? 1 : 0;
-                end++;
-            }
-            LOG_INFO(HW_GPU,
-                     "Unseen work, outline: {} kinds of draw to colour {:08X}, depth {:08X}: {} "
-                     "needed, {} replace the colour the target held and {} its depth, the first "
-                     "writes {:08X}-{:08X}",
-                     end - i, step.buffer_start[0], step.buffer_start[1], needed_ones, replacing,
-                     replacing_depth, step.writes[0].start, step.writes[0].end);
-            i = end;
-            continue;
-        }
-        const auto verdict = verdicts.find(step.key);
-        const bool out =
-            verdict != verdicts.end() && verdict->second.unneeded_streak >= REQUIRED_UNNEEDED;
-        const MemoryRange read = step.reads.empty() ? MemoryRange{} : step.reads[0];
-        LOG_INFO(HW_GPU, "Unseen work, outline: {} from {:08X}-{:08X} to {:08X}-{:08X}: {}{}",
-                 names[index(step.kind)], read.start, read.end, step.writes[0].start,
-                 step.writes[0].end,
-                 step.shown           ? "shown"
-                 : needed[offset + i] ? "needed"
-                                      : "not needed",
-                 out ? ", left out" : "");
-        i++;
-    }
-}
-#endif
 
 void FrameLiveness::EndFrame() {
     UpdateActive();

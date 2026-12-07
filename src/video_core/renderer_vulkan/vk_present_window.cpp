@@ -2,6 +2,7 @@
 // Licensed under GPLv2 or any later version
 // Refer to the misc/licenses/gplv2.txt file included.
 
+#include "common/checked.h"
 #include "common/hitch_tracker.h"
 #include "common/microprofile.h"
 #include "common/settings.h"
@@ -650,6 +651,7 @@ void PresentWindow::WaitPresent() {
 
 void PresentWindow::PresentThread(std::stop_token token) {
     Common::SetCurrentThreadName("VulkanPresent");
+    Common::Checked::SetRole(Common::Checked::Role::Present);
     while (!token.stop_requested()) {
         std::unique_lock lock{queue_mutex};
 
@@ -680,6 +682,7 @@ void PresentWindow::PresentThread(std::stop_token token) {
 
 void PresentWindow::DirectPresentThread(std::stop_token token) {
     Common::SetCurrentThreadName("VulkanPresent");
+    Common::Checked::SetRole(Common::Checked::Role::Present);
     // While the display has none to spare it is asked again a little later, and not waited for: a frame
     // that gets ready meanwhile is to be shown at once. Held up here it would come to the display
     // together with the one after it, which then takes its place.

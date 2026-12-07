@@ -62,12 +62,11 @@ void Timing::SetProcessorClockMultiplier(u32 multiplier) {
 
 void Timing::GovernProcessorClock(std::chrono::microseconds emulated,
                                   std::chrono::microseconds host_work,
-                                  std::chrono::microseconds host_cpu, double speed_limit,
-                                  bool reproducible) {
+                                  std::chrono::microseconds host_cpu, double speed_limit) {
     const double asked = processor_clock_multiplier;
     double granted = processor_clock_granted;
-    if (reproducible || (Common::TraceMarkers::Experiments2() &
-                         Common::TraceMarkers::FixedProcessorClock)) [[unlikely]] {
+    if (Common::TraceMarkers::Experiments2() & Common::TraceMarkers::FixedProcessorClock)
+        [[unlikely]] {
         granted = asked;
         clock_governor = {};
     } else {

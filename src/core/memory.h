@@ -924,6 +924,13 @@ public:
     /// Volatile pages left uncopied because no draw of their list read them, and reads by
     /// the decoder of such a page without a copy, since this was last asked
     std::pair<u64, u64> TakeNarrowFigures();
+    /// Pages the decoder read for the first time since this was last asked, by GpuReference.
+    /// What pending commands read is held for them from the decoder's first read of a page on
+    /// (a transfer's source and a called list from the hand-over itself): the first read is
+    /// of whatever the game has there by then. Where a scene is new that is every page of
+    /// it; in steady play it is none, and a count that stays above zero there is a place
+    /// where a game can show torn data.
+    std::array<u32, 5> TakeFirstReadFigures();
     /// A write went to a page the decoder reads from while the decoder has work: the page is
     /// to be copied at hand-overs from now on, and stays armed until what is queued is done
     void WantVolatile(PAddr addr, u32 size);

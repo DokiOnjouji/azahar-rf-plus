@@ -12,142 +12,13 @@
 #include <boost/container/small_vector.hpp>
 #include <boost/container/static_vector.hpp>
 #include "common/common_types.h"
+#include "video_core/liveness/column_use.h"
+#include "video_core/liveness/memory_ranges.h"
 #include "video_core/work_rules.h"
 
 namespace VideoCore {
 
 class GPU;
-
-/// What a piece of memory is used as: plain bytes, or a surface with rows of a certain length
-/// and pixels of a certain size. Games use the same memory for several surfaces in a frame,
-/// and the pixels of one are not an image for another whose rows have another length.
-namespace MemoryLayout {
-enum Kind : u32 {
-    Bytes = 0,   ///< Copies, fills and reads by the game
-    Colour = 1,  ///< The colour buffer of a draw, or the source of a display transfer
-    Depth = 2,   ///< The depth buffer of a draw
-    Texture = 3, ///< What a draw samples
-};
-constexpr u32 Make(Kind kind, u32 width, u32 bits_per_pixel) {
-    return (kind << 28) | (bits_per_pixel << 16) | width;
-}
-constexpr Kind KindOf(u32 layout) {
-    return static_cast<Kind>(layout >> 28);
-}
-/// The length of a row and the size of a pixel
-constexpr u32 PixelsOf(u32 layout) {
-    return layout & 0x0FFFFFFF;
-}
-} // namespace MemoryLayout
-
-/// A piece of guest memory and what it is used as
-struct MemoryRange {
-    PAddr start{};
-    PAddr end{};
-    u32 layout{};
-
-    bool Empty() const {
-        return start >= end;
-    }
-    /// Whether the two share memory
-    bool Overlaps(const MemoryRange& other) const {
-        return start < other.end && other.start < end;
-    }
-    /// Whether what is stored as one can be read as the other
-    bool SameImage(const MemoryRange& other) const {
-        using namespace MemoryLayout;
-        if (layout == 0 || other.layout == 0) {
-            return true;
-        }
-        const Kind kind = KindOf(layout);
-        const Kind other_kind = KindOf(other.layout);
-        if (kind == Texture || other_kind == Texture) {
-            // A texture may be laid over colours with rows of another length and still be
-            // of use, to average them for one. Over depth only where the rows line up.
-            const Kind drawn_as = kind == Texture ? other_kind : kind;
-            return drawn_as != Depth || PixelsOf(layout) == PixelsOf(other.layout);
-        }
-        return layout == other.layout;
-    }
-    bool operator==(const MemoryRange&) const = default;
-};
-
-/// Lines of bytes with gaps between them, as a texture copy writes them: `line` bytes
-/// written, `gap` bytes left alone, and so on from `origin` (an image of 240 columns copied
-/// into rows of 256). None if `line` is zero.
-struct LinePattern {
-    PAddr origin{};
-    u32 line{};
-    u32 gap{};
-
-    /// Whether the lines of the two are the same bytes wherever both have lines
-    bool SameLines(const LinePattern& other) const {
-        if (line == 0 || line != other.line || gap != other.gap) {
-            return false;
-        }
-        const PAddr apart = origin > other.origin ? origin - other.origin : other.origin - origin;
-        return apart % (line + gap) == 0;
-    }
-    bool operator==(const LinePattern&) const = default;
-};
-
-/// Pieces of guest memory, kept sorted and merged per layout
-class MemoryRanges {
-public:
-    bool Empty() const {
-        return ranges.empty() && gaps.empty();
-    }
-    std::size_t Size() const {
-        return ranges.size() + gaps.size();
-    }
-    /// Whether any of them shares memory with the range and can be read as it
-    bool Intersects(const MemoryRange& range) const;
-    /// The same for what a copy writes into the range in lines: of a piece of which only the
-    /// gaps between such lines are left (RemoveLines), a copy with the same lines touches
-    /// nothing
-    bool IntersectsLines(const MemoryRange& range, const LinePattern& lines) const;
-    /// The range from the first to the last byte it has in common with those that can be
-    /// read as it; empty if there is none
-    MemoryRange Hull(const MemoryRange& range) const;
-    void Add(MemoryRange range);
-    /// Takes the memory of the range out, whatever it is laid out as
-    void Remove(const MemoryRange& range);
-    /// Takes the lines out of the memory of the range, which is what a copy with gaps
-    /// replaces: what the pieces hold of the range is left for the gaps alone. The lines are
-    /// not kept one by one (an image has hundreds): such a piece still counts whole for
-    /// everything but a copy with the same lines, which is the one thing that writes none of
-    /// what is left of it. Where that would make too many pieces everything stays as it is.
-    void RemoveLines(const MemoryRange& range, const LinePattern& lines);
-    void Clear() {
-        ranges.clear();
-        gaps.clear();
-    }
-    /// Each piece in turn, those of which only gaps are left among them
-    template <typename Function>
-    void ForEach(Function&& function) const {
-        for (const MemoryRange& range : ranges) {
-            function(range);
-        }
-        for (const Gaps& piece : gaps) {
-            function(piece.range);
-        }
-    }
-    bool operator==(const MemoryRanges&) const = default;
-
-private:
-    /// A piece of which the gaps between the lines are all that is left
-    struct Gaps {
-        MemoryRange range;
-        LinePattern lines;
-        bool operator==(const Gaps&) const = default;
-    };
-    static constexpr std::size_t MAX_GAPS = 16;
-    void SortGaps();
-
-    boost::container::small_vector<MemoryRange, 16> ranges;
-    /// Sorted, and merged per layout and lines, so that the same pieces are the same value
-    boost::container::small_vector<Gaps, 4> gaps;
-};
 
 /**
  * Leaves out GPU work whose result nobody gets to see. One of the rules of WorkRules, the one
@@ -452,7 +323,13 @@ private:
     /// Writes to the log what the frame that just ended was made of, see EndFrame
     void LogOutline() const;
     /// Writes to the log, for each kind of work of the last frame once, whether the look finds
-    /// it needed, for which of its rows, and which step reads what it makes
+    /// Looks at the last frames in a row that have to find a piece of work not needed before it
+    /// is left out
+    static constexpr u16 REQUIRED_UNNEEDED = 30;
+    /// Times the last frames are gone through until what is needed no longer changes
+    static constexpr int MAX_ROUNDS = 8;
+
+    /// What a look at the last frames found, for a step of a kind
     void Explain() const;
     /// Whether that was done since it was last asked for
     bool explained = false;
@@ -462,50 +339,19 @@ private:
     bool StencilInUse() const {
         return stencil_seen && frame - stencil_last_frame <= STENCIL_FORGOTTEN_AFTER;
     }
+    /// Frames without stencil-test draws before forgetting that the game uses stencil (10s @ 60fps).
     static constexpr u32 STENCIL_FORGOTTEN_AFTER = 600;
     bool stencil_seen = false;
     u32 stencil_last_frame = 0;
-    /// How many columns of a colour buffer are in use. Games draw a screen, which has 240,
-    /// into a buffer of 256, and what nothing the GPU does ever reaches is in nobody's way: a
-    /// draw that covers the columns in use replaces what the buffer held.
-    struct ColumnUse {
-        MemoryRange buffer;
-        /// As far as draws reached in the stretch of frames under way and in the one before
-        u32 now{};
-        u32 before{};
-        u32 stretch{};
-        /// The last frame in which something other than its draws wrote there
-        u32 whole_frame{};
-        u32 last_frame{};
-    };
-    std::array<ColumnUse, 8> column_uses{};
-    /// The last draw noted: many draws follow each other into the same buffers
-    struct ColumnDraw {
-        PAddr colour{};
-        PAddr depth{};
-        u32 size{};
-        u32 formats{};
-        u32 right{};
-        u32 frame{};
-        bool operator==(const ColumnDraw&) const = default;
-    };
-    ColumnDraw last_column_draw;
+    /// Colour-buffer column-usage and shared-depth trackers (liveness/column_use.h).
+    ColumnUseTracker column_use_tracker;
+    DepthUseTracker depth_use_tracker;
     /// Notes how far a draw reaches into its colour buffer
     void NoteColumns(const Pica::RegsInternal& regs);
     /// Memory written by something other than draws into the colour buffer that begins there
     void NoteWholeWrite(const MemoryRange& range, PAddr but = 0);
     /// Whether the viewport of a draw is as wide as what is in use of its colour buffer
     bool ViewportSpansColumnsInUse(const Pica::RegsInternal& regs) const;
-    static constexpr u32 COLUMN_STRETCH = 64;
-    /// Which colour buffer a depth buffer was last drawn with, and when that last changed
-    struct DepthUse {
-        PAddr depth = 0;
-        PAddr colour = 0;
-        u32 changed_frame = 0;
-        bool shared = false;
-    };
-    std::array<DepthUse, 4> depth_uses{};
-    u32 depth_use_next = 0;
     /// Notes which buffers the draw is made with, and tells whether its depth buffer has been
     /// drawn with more than one colour buffer lately (see OnDraw)
     bool NoteDepthUse(const Pica::RegsInternal& regs);
@@ -558,6 +404,7 @@ private:
     /// All memory the GPU was seen writing, and a bit for each 64 KiB of memory that any of
     /// it is in
     MemoryRanges written;
+    /// Log2 byte granularity (64 KiB) for the coarse GPU-written memory bitset.
     static constexpr u32 COARSE_SHIFT = 16;
     std::array<u64, (u64{1} << (32 - COARSE_SHIFT)) / 64> written_coarse{};
 
@@ -601,6 +448,7 @@ private:
         std::vector<bool> needed;
         bool valid{};
     };
+    /// Number of recent two-frame liveness analyses cached to cover double/triple buffer alternation.
     static constexpr std::size_t KEPT_LOOKS = 4;
     /// Frames of more steps than this are looked at every time: keeping them costs more
     /// memory than the look costs time

@@ -331,15 +331,10 @@ public:
      * before all of it ran slow, sound included. Waiting does not count there: giving a title
      * less does not make the GPU faster. Without `host_cpu` (zero) nothing goes below the
      * console's clock.
-     *
-     * With `reproducible` the title is given all it asked for whatever the host does: what
-     * the emulation does must then not depend on the machine it runs on (an input movie
-     * being recorded or played back).
      */
     void GovernProcessorClock(std::chrono::microseconds emulated,
                               std::chrono::microseconds host_work,
-                              std::chrono::microseconds host_cpu, double speed_limit,
-                              bool reproducible);
+                              std::chrono::microseconds host_cpu, double speed_limit);
 
     std::chrono::microseconds GetGlobalTimeUs() const;
 

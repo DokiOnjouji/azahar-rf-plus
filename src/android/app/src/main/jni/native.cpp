@@ -17,6 +17,7 @@
 #include <core/hle/service/cfg/cfg.h>
 #include "audio_core/dsp_interface.h"
 #include "common/arch.h"
+#include "common/checked.h"
 
 #if CITRA_ARCH(arm64)
 #include "common/aarch64/cpu_detect.h"
@@ -243,6 +244,7 @@ static void WaitForEmulationSurfaces(std::unique_lock<std::recursive_mutex>& sur
 }
 
 static Core::System::ResultStatus RunCitra(const std::string& filepath) {
+    Common::Checked::SetRole(Common::Checked::Role::Emulation);
     // Citra core only supports a single running instance
     std::scoped_lock lock(running_mutex);
 

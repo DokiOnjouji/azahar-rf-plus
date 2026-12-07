@@ -73,7 +73,6 @@ import org.citra.citra_emu.display.SecondaryDisplayLayout
 import org.citra.citra_emu.features.input.Hotkey
 import org.citra.citra_emu.features.settings.model.BooleanSetting
 import org.citra.citra_emu.features.settings.model.CitraSettings
-import org.citra.citra_emu.features.settings.model.GraphicsAPI
 import org.citra.citra_emu.features.settings.model.IntSetting
 import org.citra.citra_emu.features.settings.ui.SettingsActivity
 import org.citra.citra_emu.features.settings.utils.SettingsFile
@@ -279,9 +278,6 @@ class EmulationFragment :
                 requireContext().theme
             )
         }
-
-        binding.inGameMenu.menu.findItem(R.id.menu_screen_upscaling).isVisible =
-            activeSettings.get(IntSetting.GRAPHICS_API) == GraphicsAPI.VULKAN.int
 
         binding.inGameMenu.getHeaderView(0).apply {
             val titleView = findViewById<TextView>(R.id.text_game_title)

@@ -288,6 +288,20 @@ Settings::GraphicsAPI GetWorkingGraphicsAPI() {
         graphics_api = Settings::GraphicsAPI::Vulkan;
     }
 #endif
+#if defined(ENABLE_VULKAN)
+    // What is set to a renderer this build is made without runs with Vulkan: a setting of
+    // OpenGL kept from an earlier build, in a build that has no OpenGL renderer
+#if !defined(ENABLE_OPENGL)
+    if (graphics_api == Settings::GraphicsAPI::OpenGL) {
+        graphics_api = Settings::GraphicsAPI::Vulkan;
+    }
+#endif
+#if !defined(ENABLE_SOFTWARE_RENDERER)
+    if (graphics_api == Settings::GraphicsAPI::Software) {
+        graphics_api = Settings::GraphicsAPI::Vulkan;
+    }
+#endif
+#endif
     return graphics_api;
 }
 
