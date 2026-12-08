@@ -413,6 +413,9 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
         Common::Hitches::NoteGuestSlice(
             static_cast<u32>(current_core_to_execute->GetID()), thread == nullptr, thread_id,
             thread_priority, current_core_to_execute->GetTimer().GetTicks() - start_ticks);
+        if (status != ResultStatus::Success) {
+            return status;
+        }
         Reschedule();
     } else {
         // Now all cores are at the same global time. So we will run them one after the other
@@ -514,6 +517,9 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
 #endif
             Common::Hitches::NoteGuestSlice(static_cast<u32>(cpu_core->GetID()), thread == nullptr,
                                             thread_id, thread_priority, max_slice);
+            if (status != ResultStatus::Success) {
+                break;
+            }
             Reschedule();
         }
     }
