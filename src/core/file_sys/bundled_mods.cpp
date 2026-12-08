@@ -236,6 +236,53 @@ std::optional<Known::Value> ParseValue(const std::string& line) {
     return value;
 }
 
+/// Matches a mod.ini against the booted game's extended header hash.
+/// Supports the default `exheader` + `code.ips` + `bss` fields as well as optional
+/// `variant = <exheader> <ips_file> [bss]` lines for additional revisions of the same title ID.
+struct MatchedVariant {
+    bool matched = false;
+    std::string ips_file{"code.ips"};
+    u32 bss = 0;
+    std::string primary_expected;
+};
+
+MatchedVariant MatchVariant(const std::vector<std::pair<std::string, std::string>>& entries,
+                            const std::string& actual) {
+    MatchedVariant result;
+    u32 default_bss = 0;
+    for (const auto& [key, value] : entries) {
+        if (key == "exheader") {
+            result.primary_expected = value;
+        } else if (key == "bss") {
+            default_bss = static_cast<u32>(std::stoul(value, nullptr, 0));
+        }
+    }
+    if (!result.primary_expected.empty() && actual == result.primary_expected) {
+        result.matched = true;
+        result.bss = default_bss;
+        return result;
+    }
+    for (const auto& [key, value] : entries) {
+        if (key != "variant") {
+            continue;
+        }
+        std::istringstream in{value};
+        std::string hash, ips_name, bss_str;
+        if (!(in >> hash >> ips_name)) {
+            continue;
+        }
+        if (hash != actual) {
+            continue;
+        }
+        result.matched = true;
+        result.ips_file = (ips_name == "-") ? std::string{} : ips_name;
+        result.bss = (in >> bss_str) ? static_cast<u32>(std::stoul(bss_str, nullptr, 0))
+                                     : default_bss;
+        return result;
+    }
+    return result;
+}
+
 /// The mods made for this version of the game (its extended header's hash), whether chosen or
 /// not: a save state may come from a boot that used any of them
 void Survey(u64 title_id, const std::string& header) {
@@ -251,15 +298,17 @@ void Survey(u64 title_id, const std::string& header) {
         if (!ReadWholeFile(folder + "mod.ini", ini_text)) {
             continue;
         }
+        const auto entries = ReadIni(ini_text);
+        const auto match = MatchVariant(entries, header);
+        if (!match.matched) {
+            continue;
+        }
         Known mod;
         mod.id = entry.path().filename().string();
         mod.name = mod.id;
-        std::string expected;
-        for (const auto& [key, value] : ReadIni(ini_text)) {
+        for (const auto& [key, value] : entries) {
             if (key == "name") {
                 mod.name = value;
-            } else if (key == "exheader") {
-                expected = value;
             } else if (key == "wide") {
                 mod.wide = value != "0";
             } else if (key == "state") {
@@ -271,12 +320,11 @@ void Survey(u64 title_id, const std::string& header) {
                 }
             }
         }
-        if (expected != header) {
-            continue;
+        if (!match.ips_file.empty()) {
+            std::string ips;
+            ReadWholeFile(folder + match.ips_file, ips);
+            mod.bytes = IpsBytes(ips);
         }
-        std::string ips;
-        ReadWholeFile(folder + "code.ips", ips);
-        mod.bytes = IpsBytes(ips);
         known.push_back(std::move(mod));
     }
 }
@@ -344,18 +392,13 @@ Use Begin(u64 program_id, const ExHeader_Header& exheader) {
             LOG_WARNING(Loader, "Built-in mod {} chosen for {:016X} is not there", id, title_id);
             continue;
         }
+        const auto entries = ReadIni(ini_text);
         std::string name = id;
-        std::string expected;
-        u32 bss = 0;
         u32 mod_refresh = 1;
         bool mod_wide = false;
-        for (const auto& [key, value] : ReadIni(ini_text)) {
+        for (const auto& [key, value] : entries) {
             if (key == "name") {
                 name = value;
-            } else if (key == "exheader") {
-                expected = value;
-            } else if (key == "bss") {
-                bss = static_cast<u32>(std::stoul(value, nullptr, 0));
             } else if (key == "refresh") {
                 mod_refresh =
                     std::clamp<u32>(static_cast<u32>(std::stoul(value, nullptr, 0)), 1, 2);
@@ -367,18 +410,22 @@ Use Begin(u64 program_id, const ExHeader_Header& exheader) {
             LOG_INFO(Loader, "Built-in mod {} ({}) skipped: 16:9 top screen is off", id, name);
             continue;
         }
-        if (expected.empty() || actual != expected) {
+        const auto match = MatchVariant(entries, actual);
+        if (!match.matched) {
             LOG_WARNING(Loader,
                         "Built-in mod {} ({}) left out: made for another version of {:016X} "
                         "(header {}, the mod's {})",
-                        id, name, title_id, actual, expected);
+                        id, name, title_id, actual, match.primary_expected);
             left_out.push_back(fmt::format("{} was not used: it is for another version of this "
                                            "game (region, revision or update data).",
                                            name));
             continue;
         }
+        const u32 bss = match.bss;
         std::string ips;
-        ReadWholeFile(dir + "code.ips", ips);
+        if (!match.ips_file.empty()) {
+            ReadWholeFile(dir + match.ips_file, ips);
+        }
         const auto stretches =
             Loader::BootCode::IpsStretches(std::vector<u8>(ips.begin(), ips.end()));
         if (Overlap(written, stretches)) {
