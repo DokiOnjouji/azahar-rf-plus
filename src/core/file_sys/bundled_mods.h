@@ -60,6 +60,9 @@ Use Begin(u64 program_id, const ExHeader_Header& exheader);
 /// The emulated display's multiplier the mod in use wants (1: none)
 u32 RefreshMultiplier();
 
+/// Cancels the active built-in mod (e.g. if its code patch conflicted with an external mod)
+void Cancel();
+
 /// A notice for the user from the last boot or save state load (a chosen mod left out, and
 /// why), once; empty if none
 std::string TakeNotice();

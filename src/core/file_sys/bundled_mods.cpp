@@ -469,6 +469,14 @@ u32 RefreshMultiplier() {
     return refresh_multiplier.load(std::memory_order_relaxed);
 }
 
+void Cancel() {
+    std::scoped_lock lock{mutex};
+    refresh_multiplier.store(1, std::memory_order_relaxed);
+    for (Known& mod : known) {
+        mod.in_use = false;
+    }
+}
+
 std::string TakeNotice() {
     std::scoped_lock lock{mutex};
     return std::exchange(notice, {});

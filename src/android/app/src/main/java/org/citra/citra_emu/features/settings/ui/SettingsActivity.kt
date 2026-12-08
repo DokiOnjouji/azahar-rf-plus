@@ -225,10 +225,18 @@ class SettingsActivity :
             } else {
                 ""
             }
+            val externalMods = if (editingSettings.hasOverride(StringSetting.EXTERNAL_MODS)) {
+                editingSettings.get(StringSetting.EXTERNAL_MODS)
+            } else {
+                ""
+            }
             editingSettings.clearAllOverrides()
             if (mod.isNotEmpty()) {
                 editingSettings.setOverride(StringSetting.FPS_MOD, mod)
                 BundledMods.syncWideMod(this, editingSettings)
+            }
+            if (externalMods.isNotEmpty()) {
+                editingSettings.setOverride(StringSetting.EXTERNAL_MODS, externalMods)
             }
             if (editingSettings.getAllOverrides().isEmpty()) {
                 SettingsFile.deletePerAppFile(editingSettings.gameId)

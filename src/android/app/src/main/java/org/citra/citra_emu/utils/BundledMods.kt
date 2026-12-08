@@ -43,7 +43,11 @@ object BundledMods {
         /** Companion add-on for the 16:9 Top Screen setting (mod.ini "wide = 1") */
         val wide: Boolean,
         /** Whose work or research it builds on, shown with it */
-        val credit: String
+        val credit: String,
+        /** All exheader SHA-256 hashes (primary + variants) this mod supports */
+        val exheaderHashes: Set<String> = emptySet(),
+        /** Maps supported exheader SHA-256 hash -> IPS asset filename ("" if none) */
+        val variantIpsFiles: Map<String, String> = emptyMap()
     )
 
     /**
@@ -153,14 +157,48 @@ object BundledMods {
         }
     }
 
+    /** Reads an IPS patch asset for a built-in mod, or null if absent. */
+    fun ipsBytes(context: Context, gameId: String, modId: String, fileName: String): ByteArray? {
+        if (fileName.isEmpty()) return null
+        return try {
+            context.assets.open("$ASSETS/${gameId.uppercase()}/$modId/$fileName").use {
+                it.readBytes()
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     private fun read(context: Context, path: String, id: String): Mod? {
-        val values = try {
+        val lines = try {
             context.assets.open(path).bufferedReader().readLines()
-                .map { it.substringBefore(';').substringBefore('#') }
-                .filter { it.contains('=') }
-                .associate { it.substringBefore('=').trim() to it.substringAfter('=').trim() }
         } catch (_: Exception) {
             return null
+        }
+        val values = mutableMapOf<String, String>()
+        val hashes = mutableSetOf<String>()
+        val variantIps = mutableMapOf<String, String>()
+        for (raw in lines) {
+            val cleaned = raw.substringBefore(';').substringBefore('#')
+            if (!cleaned.contains('=')) continue
+            val key = cleaned.substringBefore('=').trim()
+            val value = cleaned.substringAfter('=').trim()
+            if (key == "variant") {
+                val parts = value.split(Regex("\\s+")).filter { it.isNotEmpty() }
+                if (parts.size >= 2) {
+                    val hash = parts[0].lowercase()
+                    val ips = if (parts[1] == "-") "" else parts[1]
+                    hashes.add(hash)
+                    variantIps[hash] = ips
+                }
+            } else {
+                values[key] = value
+            }
+        }
+        val primaryHash = values["exheader"]?.lowercase().orEmpty()
+        if (primaryHash.isNotEmpty()) {
+            hashes.add(primaryHash)
+            variantIps.putIfAbsent(primaryHash, "code.ips")
         }
         return Mod(
             id = id,
@@ -171,7 +209,9 @@ object BundledMods {
             description = values["description"] ?: "",
             addon = (values["addon"] ?: "0") != "0",
             wide = (values["wide"] ?: "0") != "0",
-            credit = values["credit"] ?: ""
+            credit = values["credit"] ?: "",
+            exheaderHashes = hashes,
+            variantIpsFiles = variantIps
         )
     }
 
