@@ -156,6 +156,8 @@ struct Known {
         u32 game_value = 0;
     };
     std::vector<Value> values;
+    /// Whether this mod is a 16:9 top-screen companion add-on (mod.ini "wide = 1")
+    bool wide = false;
     /// Whether this boot uses it
     bool in_use = false;
 };
@@ -258,6 +260,8 @@ void Survey(u64 title_id, const std::string& header) {
                 mod.name = value;
             } else if (key == "exheader") {
                 expected = value;
+            } else if (key == "wide") {
+                mod.wide = value != "0";
             } else if (key == "state") {
                 if (const auto parsed = ParseValue(value)) {
                     mod.values.push_back(*parsed);
@@ -303,25 +307,37 @@ Use Begin(u64 program_id, const ExHeader_Header& exheader) {
     const std::string actual = ExheaderHash(exheader);
     // (With none chosen too: a save state from a boot with one has its values put back)
     Survey(title_id, actual);
-    const std::string chosen = Settings::values.fps_mod.GetValue();
-    if (chosen.empty()) {
+    const bool wide_active = Settings::values.wide_top_screen.GetValue();
+    std::vector<std::string> requested;
+    std::istringstream ids{Settings::values.fps_mod.GetValue()};
+    for (std::string id; std::getline(ids, id, '+');) {
+        if (!id.empty() && std::ranges::find(requested, id) == requested.end()) {
+            requested.push_back(std::move(id));
+        }
+    }
+    if (wide_active) {
+        // When 16:9 top screen is active (global or per-game), always include any matching 16:9
+        // companion add-on for this game.
+        for (const Known& mod : known) {
+            if (mod.wide && std::ranges::find(requested, mod.id) == requested.end()) {
+                requested.push_back(mod.id);
+            }
+        }
+    }
+    if (requested.empty()) {
         return {};
     }
 
-    // Each mod the setting names ("fps60+freecam"), in its order: what the ones taken so far
-    // write, their records, the names of those taken, and why others were left out
+    // Each mod the setting names ("fps60+freecam") plus any auto-included 16:9 add-on, in order:
+    // what the ones taken so far write, their records, the names of those taken, and why others
+    // were left out
     Use use;
     u32 refresh = 1;
     std::vector<Loader::BootCode::Stretch> written;
     std::string records;
     std::vector<std::string> names;
     std::vector<std::string> left_out;
-    std::istringstream ids{chosen};
-    std::string id;
-    while (std::getline(ids, id, '+')) {
-        if (id.empty()) {
-            continue;
-        }
+    for (const std::string& id : requested) {
         const std::string dir = fmt::format("{}{:016X}/{}/", root, title_id, id);
         std::string ini_text;
         if (!ReadWholeFile(dir + "mod.ini", ini_text)) {
@@ -332,6 +348,7 @@ Use Begin(u64 program_id, const ExHeader_Header& exheader) {
         std::string expected;
         u32 bss = 0;
         u32 mod_refresh = 1;
+        bool mod_wide = false;
         for (const auto& [key, value] : ReadIni(ini_text)) {
             if (key == "name") {
                 name = value;
@@ -342,7 +359,13 @@ Use Begin(u64 program_id, const ExHeader_Header& exheader) {
             } else if (key == "refresh") {
                 mod_refresh =
                     std::clamp<u32>(static_cast<u32>(std::stoul(value, nullptr, 0)), 1, 2);
+            } else if (key == "wide") {
+                mod_wide = value != "0";
             }
+        }
+        if (mod_wide && !wide_active) {
+            LOG_INFO(Loader, "Built-in mod {} ({}) skipped: 16:9 top screen is off", id, name);
+            continue;
         }
         if (expected.empty() || actual != expected) {
             LOG_WARNING(Loader,

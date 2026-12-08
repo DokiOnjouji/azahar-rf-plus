@@ -18,8 +18,10 @@ import androidx.navigation.fragment.navArgs
 import com.google.android.material.checkbox.MaterialCheckBox
 import com.google.android.material.textview.MaterialTextView
 import com.google.android.material.transition.MaterialSharedAxis
+import org.citra.citra_emu.NativeLibrary
 import org.citra.citra_emu.R
 import org.citra.citra_emu.databinding.FragmentModsBinding
+import org.citra.citra_emu.features.settings.model.BooleanSetting
 import org.citra.citra_emu.features.settings.model.CitraSettings
 import org.citra.citra_emu.features.settings.model.StringSetting
 import org.citra.citra_emu.features.settings.utils.SettingsFile
@@ -100,15 +102,23 @@ class ModsFragment : Fragment() {
 
     /** The list: the frame-rate mods, slowest first, then the add-ons */
     private fun showMods() {
-        val (fps, addons) = split(loadGameSettings().get(StringSetting.FPS_MOD))
+        val settings = loadGameSettings()
+        val (fps, addons) = split(settings.get(StringSetting.FPS_MOD))
+        val wideOn = settings.get(BooleanSetting.WIDE_TOP_SCREEN)
         val does120 = BundledMods.screenDoes120Hz(requireActivity())
         val group = binding.groupMods
         group.removeAllViews()
 
         for (mod in mods.sortedBy { it.addon }) {
-            val on = if (mod.addon) mod.id in addons else mod.id == fps
+            val on = when {
+                mod.wide -> wideOn
+                mod.addon -> mod.id in addons
+                else -> mod.id == fps
+            }
             // What ticking or unticking it would choose
             val after = when {
+                mod.wide && on -> join(fps, addons - mod.id)
+                mod.wide -> join(fps, addons + mod.id)
                 mod.addon && on -> join(fps, addons - mod.id)
                 mod.addon -> join(fps, addons + mod.id)
                 on -> join("", addons)
@@ -124,7 +134,7 @@ class ModsFragment : Fragment() {
                     isEnabled = possible
                     setOnCheckedChangeListener { _, checked ->
                         if (checked != on) {
-                            save(after)
+                            save(after, if (mod.wide) checked else null)
                             binding.root.post { if (_binding != null) showMods() }
                         }
                     }
@@ -160,19 +170,23 @@ class ModsFragment : Fragment() {
         }
     }
 
-    /** The game's own settings (its overrides) */
+    /** Global settings with this game's own overrides layered on top */
     private fun loadGameSettings(): CitraSettings {
         val settings = CitraSettings()
+        SettingsFile.loadGlobalSettings(settings)
         SettingsFile.loadCustomSettings(settings, gameId)
         return settings
     }
 
-    private fun save(modId: String) {
+    private fun save(modId: String, wideToggle: Boolean? = null) {
         val settings = loadGameSettings()
         if (modId.isEmpty()) {
             settings.clearOverride(StringSetting.FPS_MOD)
         } else {
             settings.setOverride(StringSetting.FPS_MOD, modId)
+        }
+        if (wideToggle != null) {
+            settings.setOverride(BooleanSetting.WIDE_TOP_SCREEN, wideToggle)
         }
         SettingsFile.saveCustomFile(settings)
         // (And the active settings, if they are this game's)
@@ -181,6 +195,10 @@ class ModsFragment : Fragment() {
                 CitraSettings.activeSettings.clearOverride(StringSetting.FPS_MOD)
             } else {
                 CitraSettings.activeSettings.setOverride(StringSetting.FPS_MOD, modId)
+            }
+            if (wideToggle != null) {
+                CitraSettings.activeSettings.setOverride(BooleanSetting.WIDE_TOP_SCREEN, wideToggle)
+                NativeLibrary.reloadSettings()
             }
         }
     }
