@@ -7,6 +7,7 @@
 #include <atomic>
 #include <utility>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <mutex>
 #include <sstream>
@@ -110,6 +111,172 @@ bool Overlap(const std::vector<Loader::BootCode::Stretch>& a,
     return false;
 }
 
+/// An IPS patch's records as (offset, the bytes written there) (as FileSys::Patch::ApplyIpsPatch
+/// reads it)
+std::vector<std::pair<u32, std::string>> IpsBytes(const std::string& ips) {
+    std::vector<std::pair<u32, std::string>> records;
+    if (ips.size() < 8 || ips.compare(0, 5, "PATCH") != 0) {
+        return records;
+    }
+    const auto byte = [&ips](std::size_t at) { return static_cast<u32>(static_cast<u8>(ips[at])); };
+    std::size_t cursor = 5;
+    while (cursor + 5 <= ips.size() && ips.compare(cursor, 3, "EOF") != 0) {
+        const u32 offset = byte(cursor) << 16 | byte(cursor + 1) << 8 | byte(cursor + 2);
+        const std::size_t length = byte(cursor + 3) << 8 | byte(cursor + 4);
+        if (length == 0) {
+            // (One value so many times)
+            if (cursor + 8 > ips.size()) {
+                break;
+            }
+            records.emplace_back(offset,
+                                 std::string(byte(cursor + 5) << 8 | byte(cursor + 6), ips[cursor + 7]));
+            cursor += 8;
+        } else {
+            if (cursor + 5 + length > ips.size()) {
+                break;
+            }
+            records.emplace_back(offset, ips.substr(cursor + 5, length));
+            cursor += 5 + length;
+        }
+    }
+    return records;
+}
+
+/// One of the mods made for the game being run (its version), for save states
+struct Known {
+    std::string id;
+    std::string name;
+    /// What its patch writes, by offset into the code as mapped
+    std::vector<std::pair<u32, std::string>> bytes;
+    /// The values it keeps otherwise than the game (mod.ini "state")
+    struct Value {
+        Place place;
+        std::vector<Condition> when;
+        u32 mod_value = 0;
+        u32 game_value = 0;
+    };
+    std::vector<Value> values;
+    /// Whether this boot uses it
+    bool in_use = false;
+};
+std::vector<Known> known;
+
+/// "WHERE SIZE" of a mod.ini state line: an address, or [ADDRESS]+OFFSET, in hex; 1, 2 or 4 bytes
+std::optional<Place> ParsePlace(const std::string& where, const std::string& size) {
+    Place place;
+    try {
+        if (!where.empty() && where.front() == '[') {
+            const auto close = where.find(']');
+            if (close == std::string::npos) {
+                return std::nullopt;
+            }
+            place.address = static_cast<u32>(std::stoul(where.substr(1, close - 1), nullptr, 16));
+            place.through_pointer = true;
+            const auto plus = where.find('+', close);
+            place.offset = plus == std::string::npos
+                               ? 0
+                               : static_cast<u32>(std::stoul(where.substr(plus + 1), nullptr, 16));
+        } else {
+            place.address = static_cast<u32>(std::stoul(where, nullptr, 16));
+        }
+        place.size = static_cast<u32>(std::stoul(size, nullptr, 10));
+    } catch (const std::exception&) {
+        return std::nullopt;
+    }
+    if (place.size != 1 && place.size != 2 && place.size != 4) {
+        return std::nullopt;
+    }
+    return place;
+}
+
+/// A mod.ini state line:
+/// "WHERE SIZE MOD_VALUE GAME_VALUE [when WHERE SIZE VALUE [and WHERE SIZE VALUE]...]"
+std::optional<Known::Value> ParseValue(const std::string& line) {
+    std::istringstream in{line};
+    std::vector<std::string> words;
+    for (std::string word; in >> word;) {
+        words.push_back(word);
+    }
+    // Four words, then a condition of four ("when"/"and", WHERE, SIZE, VALUE) at a time
+    if (words.size() < 4 || (words.size() - 4) % 4 != 0) {
+        return std::nullopt;
+    }
+    Known::Value value;
+    const auto place = ParsePlace(words[0], words[1]);
+    if (!place) {
+        return std::nullopt;
+    }
+    value.place = *place;
+    try {
+        value.mod_value = static_cast<u32>(std::stoul(words[2], nullptr, 16));
+        value.game_value = static_cast<u32>(std::stoul(words[3], nullptr, 16));
+        for (std::size_t i = 4; i < words.size(); i += 4) {
+            if (words[i] != (i == 4 ? "when" : "and")) {
+                return std::nullopt;
+            }
+            Condition condition;
+            const auto where = ParsePlace(words[i + 1], words[i + 2]);
+            if (!where) {
+                return std::nullopt;
+            }
+            condition.place = *where;
+            std::string number = words[i + 3];
+            if (!number.empty() && number.front() == '!') {
+                condition.equal = false;
+                number.erase(0, 1);
+            }
+            condition.value = static_cast<u32>(std::stoul(number, nullptr, 16));
+            value.when.push_back(condition);
+        }
+    } catch (const std::exception&) {
+        return std::nullopt;
+    }
+    return value;
+}
+
+/// The mods made for this version of the game (its extended header's hash), whether chosen or
+/// not: a save state may come from a boot that used any of them
+void Survey(u64 title_id, const std::string& header) {
+    known.clear();
+    std::error_code ec;
+    const std::filesystem::path dir{fmt::format("{}{:016X}", root, title_id)};
+    for (const auto& entry : std::filesystem::directory_iterator{dir, ec}) {
+        if (!entry.is_directory(ec)) {
+            continue;
+        }
+        const std::string folder = entry.path().string() + "/";
+        std::string ini_text;
+        if (!ReadWholeFile(folder + "mod.ini", ini_text)) {
+            continue;
+        }
+        Known mod;
+        mod.id = entry.path().filename().string();
+        mod.name = mod.id;
+        std::string expected;
+        for (const auto& [key, value] : ReadIni(ini_text)) {
+            if (key == "name") {
+                mod.name = value;
+            } else if (key == "exheader") {
+                expected = value;
+            } else if (key == "state") {
+                if (const auto parsed = ParseValue(value)) {
+                    mod.values.push_back(*parsed);
+                } else {
+                    LOG_WARNING(Loader, "Built-in mod {} for {:016X}: state line not understood: {}",
+                                mod.id, title_id, value);
+                }
+            }
+        }
+        if (expected != header) {
+            continue;
+        }
+        std::string ips;
+        ReadWholeFile(folder + "code.ips", ips);
+        mod.bytes = IpsBytes(ips);
+        known.push_back(std::move(mod));
+    }
+}
+
 } // namespace
 
 void SetRoot(std::string new_root) {
@@ -123,8 +290,8 @@ void SetRoot(std::string new_root) {
 Use Begin(u64 program_id, const ExHeader_Header& exheader) {
     std::scoped_lock lock{mutex};
     refresh_multiplier = 1;
-    const std::string chosen = Settings::values.fps_mod.GetValue();
-    if (chosen.empty() || root.empty()) {
+    known.clear();
+    if (root.empty()) {
         return {};
     }
     // (Updates are the game's title with 0xE in the high word: their header is another, so the
@@ -134,6 +301,12 @@ Use Begin(u64 program_id, const ExHeader_Header& exheader) {
                              ? program_id & ~UPDATE_MASK
                              : program_id;
     const std::string actual = ExheaderHash(exheader);
+    // (With none chosen too: a save state from a boot with one has its values put back)
+    Survey(title_id, actual);
+    const std::string chosen = Settings::values.fps_mod.GetValue();
+    if (chosen.empty()) {
+        return {};
+    }
 
     // Each mod the setting names ("fps60+freecam"), in its order: what the ones taken so far
     // write, their records, the names of those taken, and why others were left out
@@ -196,6 +369,9 @@ Use Begin(u64 program_id, const ExHeader_Header& exheader) {
         written.insert(written.end(), stretches.begin(), stretches.end());
         records += IpsRecords(ips);
         names.push_back(name);
+        for (Known& mod : known) {
+            mod.in_use = mod.in_use || mod.id == id;
+        }
         use.bss_size = std::max(use.bss_size, bss);
         refresh = std::max(refresh, mod_refresh);
         LOG_INFO(Loader, "Built-in mod {} ({}) for {:016X}: code patch {} bytes, .bss 0x{:X}", id,
@@ -231,6 +407,96 @@ std::string TakeNotice() {
 void AddNotice(std::string text) {
     std::scoped_lock lock{mutex};
     notice = std::move(text);
+}
+
+std::vector<ValueChange> StateValueChanges(const std::vector<u8>& state_code) {
+    std::scoped_lock lock{mutex};
+    // The mods the state's boot used: every byte their patch writes is in the code it made (a mod
+    // that writes no code is not told, and keeps no value)
+    std::vector<bool> in_state(known.size());
+    for (std::size_t i = 0; i < known.size(); i++) {
+        const auto& bytes = known[i].bytes;
+        in_state[i] = !bytes.empty() && std::all_of(bytes.begin(), bytes.end(), [&](const auto& r) {
+            return r.first + r.second.size() <= state_code.size() &&
+                   std::memcmp(state_code.data() + r.first, r.second.data(), r.second.size()) == 0;
+        });
+    }
+    const auto kept_by = [&](const Place& place, bool by_this_boot, bool by_the_state) {
+        std::vector<u32> values;
+        for (std::size_t i = 0; i < known.size(); i++) {
+            if ((by_this_boot && known[i].in_use) || (by_the_state && in_state[i])) {
+                for (const auto& value : known[i].values) {
+                    if (value.place == place) {
+                        values.push_back(value.mod_value);
+                    }
+                }
+            }
+        }
+        return values;
+    };
+    std::vector<ValueChange> changes;
+    // Rules with conditions (see ValueChange): the scene's own, whichever boot saved the state. Those
+    // of the mods this boot uses, where one of them has rules for the place; else the game's values
+    // of any known mod's rules for it (the same rules, once each).
+    const auto absolute_from_use = [&](const Place& place) {
+        return std::any_of(known.begin(), known.end(), [&](const Known& mod) {
+            return mod.in_use && std::any_of(mod.values.begin(), mod.values.end(), [&](const auto& v) {
+                       return !v.when.empty() && v.place == place;
+                   });
+        });
+    };
+    for (const Known& mod : known) {
+        for (const auto& value : mod.values) {
+            if (value.when.empty()) {
+                continue;
+            }
+            const bool by_use = absolute_from_use(value.place);
+            if (by_use && !mod.in_use) {
+                continue;
+            }
+            ValueChange change{.place = value.place,
+                               .when = value.when,
+                               .to = by_use ? value.mod_value : value.game_value,
+                               .absolute = true,
+                               .mod = by_use ? mod.name : std::string{"no mod"},
+                               .put_in = by_use};
+            const bool seen = std::any_of(changes.begin(), changes.end(), [&](const ValueChange& c) {
+                return c.place == change.place && c.when == change.when && c.to == change.to;
+            });
+            if (!seen) {
+                changes.push_back(std::move(change));
+            }
+        }
+    }
+    for (std::size_t i = 0; i < known.size(); i++) {
+        const Known& mod = known[i];
+        if (in_state[i] == mod.in_use) {
+            continue;
+        }
+        for (const auto& value : mod.values) {
+            if (!value.when.empty()) {
+                continue;
+            }
+            ValueChange change{.place = value.place,
+                               .mod = mod.name,
+                               .put_in = mod.in_use};
+            if (mod.in_use) {
+                // The game's value, or another mod's the state's boot kept there, becomes this one's
+                change.from = kept_by(value.place, false, true);
+                change.from.push_back(value.game_value);
+                change.to = value.mod_value;
+            } else {
+                // Back to the game's, unless a mod of this boot keeps it (it sets its own)
+                if (!kept_by(value.place, true, false).empty()) {
+                    continue;
+                }
+                change.from = {value.mod_value};
+                change.to = value.game_value;
+            }
+            changes.push_back(std::move(change));
+        }
+    }
+    return changes;
 }
 
 } // namespace FileSys::BundledMods
