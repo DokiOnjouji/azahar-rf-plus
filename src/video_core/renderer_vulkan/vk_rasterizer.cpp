@@ -180,12 +180,14 @@ RasterizerVulkan::RasterizerVulkan(Memory::MemorySystem& memory, Pica::PicaCore&
         : (stand_in_switches & Common::TraceMarkers::StandInShaders) != 0
             ? Settings::StandInShaders::On
             : Settings::values.stand_in_shaders.GetValue();
-    const bool stand_in_wanted =
-        stand_in_setting == Settings::StandInShaders::On ||
-        (stand_in_setting == Settings::StandInShaders::Auto && instance.MaxShadingRateLog2() != 0);
+    const bool stand_in_wanted = stand_in_setting == Settings::StandInShaders::On ||
+                                 stand_in_setting == Settings::StandInShaders::Auto;
+    const bool stand_in_fast =
+        instance.MaxShadingRateLog2() == 0 &&
+        (stand_in_switches & Common::TraceMarkers::StandInAtFullRate) == 0;
     if (stand_in_wanted && async_shaders && instance.IsGraphicsPipelineLibrarySupported() &&
         instance.IsPipelineCreationCacheControlSupported()) {
-        stand_in = std::make_unique<StandIn>(instance);
+        stand_in = std::make_unique<StandIn>(instance, stand_in_fast);
         stand_in_profile.has_custom_border_color = instance.IsCustomBorderColorSupported();
         stand_in_profile.has_blend_minmax_factor = false;
         stand_in_profile.has_logic_op = !instance.NeedsLogicOpEmulation();
@@ -205,7 +207,7 @@ RasterizerVulkan::RasterizerVulkan(Memory::MemorySystem& memory, Pica::PicaCore&
         update_queue.AddTexelBuffer(stand_in_buffer_set, 5, *texture_rgba_view);
     }
     LOG_INFO(Render_Vulkan, "Stand-in fragment shader: {} (setting {}, the GPU shades up to {}x{})",
-             stand_in          ? "in use"
+             stand_in          ? (stand_in->IsFast() ? "in use (fast-lit full-TEV)" : "in use")
              : stand_in_wanted ? "asked for, not possible here"
                                : "off",
              static_cast<u32>(stand_in_setting), 1u << instance.MaxShadingRateLog2(),

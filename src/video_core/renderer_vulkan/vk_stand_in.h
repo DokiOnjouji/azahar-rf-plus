@@ -38,8 +38,14 @@ class Instance;
  */
 class StandIn {
 public:
-    explicit StandIn(const Instance& instance);
+    explicit StandIn(const Instance& instance, bool fast_mode = false);
     ~StandIn();
+
+    /// True when using fast-lit + direct hardware texture sampling for non-FSR GPUs (keeps full
+    /// 6-stage PICA TEV accuracy while halving registers and cutting texture stalls ~5x).
+    [[nodiscard]] bool IsFast() const noexcept {
+        return fast_mode;
+    }
 
     /// Hot plain variants (0..11), procedural texture and custom normal variants (12..16),
     /// shadow-map target variants (17..19), own-pixel subpass variants (20..21), and min/max
@@ -76,6 +82,7 @@ public:
 
 private:
     const Instance& instance;
+    const bool fast_mode;
     /// What the driver made of the shaders, apart from the caches of the titles
     /// (SetStandInDriverCache): from a file for this driver and this shader text, so that the
     /// shaders are there at once in every title and not compiled again for each

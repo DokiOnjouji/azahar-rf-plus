@@ -60,6 +60,9 @@
 #ifndef CUSTOM_NORMAL
 #define CUSTOM_NORMAL 0
 #endif
+#ifndef FAST_STAND_IN
+#define FAST_STAND_IN 0
+#endif
 #if HALF
 #define MED mediump
 #else
@@ -301,6 +304,10 @@ MED vec4 Sample2D(sampler2D tex, int unit, vec2 coord) {
     ivec4 how = si_units[unit];
     MED vec4 texel = vec4(0.0);
     BRANCH if (how.x != 0) {
+#if FAST_STAND_IN
+        vec2 at = how.z != 0 ? vec2(coord.x, 1.0 - coord.y) : coord;
+        texel = texture(tex, at);
+#else
         if (OnBorder(unit, coord)) {
             texel = tex_border_color[unit];
         } else {
@@ -315,6 +322,7 @@ MED vec4 Sample2D(sampler2D tex, int unit, vec2 coord) {
                                        float(si_stage_count.y));
             }
         }
+#endif
     }
     return texel;
 }
@@ -665,6 +673,34 @@ MED vec4 primary_fragment_color = vec4(0.0);
 MED vec4 secondary_fragment_color = vec4(0.0);
 
 void Lighting() {
+#if FAST_STAND_IN
+#if BARYCENTRIC
+    vec4 normquat_0 = normquats[0];
+    vec4 normquat_1 = normquats[1];
+    vec4 normquat_2 = normquats[2];
+    normquat_1 = dot(normquat_0, normquat_1) < 0.0 ? -normquat_1 : normquat_1;
+    normquat_2 = dot(normquat_0, normquat_2) < 0.0 ? -normquat_2 : normquat_2;
+    vec4 normquat = normquat_0 * gl_BaryCoordEXT.x +
+                    (normquat_1 * gl_BaryCoordEXT.y + normquat_2 * gl_BaryCoordEXT.z);
+#endif
+    MED vec4 diffuse_sum = vec4(lighting_global_ambient, 1.0);
+    int count = min(si_lighting.x, 3);
+    BRANCH if (count > 0) {
+        vec3 normal = quaternion_rotate(normalize(normquat), vec3(0.0, 0.0, 1.0));
+        for (int i = 0; i < count; i++) {
+            int num = si_lights[i].x;
+            int light = si_lights[i].y;
+            vec3 light_vector = (light & LIGHT_DIRECTIONAL) != 0
+                                    ? light_src[num].position
+                                    : normalize(light_src[num].position + view);
+            float raw_dp = dot(normal, light_vector);
+            float dp = (light & LIGHT_TWO_SIDED) != 0 ? abs(raw_dp) : max(raw_dp, 0.0);
+            diffuse_sum.rgb += light_src[num].diffuse * dp + light_src[num].ambient;
+        }
+    }
+    primary_fragment_color = clamp(diffuse_sum, vec4(0.0), vec4(1.0));
+    secondary_fragment_color = vec4(0.0, 0.0, 0.0, 1.0);
+#else
     int flags = si_lighting.w;
 
     vec3 surface_normal = vec3(0.0, 0.0, 1.0);
@@ -839,6 +875,7 @@ void Lighting() {
     specular_sum = clamp(specular_sum, vec4(0.0), vec4(1.0));
     primary_fragment_color = diffuse_sum;
     secondary_fragment_color = specular_sum;
+#endif
 }
 #endif
 

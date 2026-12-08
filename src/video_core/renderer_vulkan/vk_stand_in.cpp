@@ -231,20 +231,21 @@ s32 AlphaTestMask(Pica::FramebufferRegs::CompareFunc func) {
 
 } // Anonymous namespace
 
-StandIn::StandIn(const Instance& instance_) : instance{instance_}, worker{1, "Stand-in shaders"} {
+StandIn::StandIn(const Instance& instance_, bool fast_mode_)
+    : instance{instance_}, fast_mode{fast_mode_}, worker{1, "Stand-in shaders"} {
     const bool barycentric = instance.IsFragmentShaderBarycentricSupported();
 
     // The file of what this driver made of this shader text
     {
         const auto uuid = instance.GetPipelineCacheUUID();
-        const u64 key =
-            Common::HashCombine(Common::ComputeHash64(uuid.data(), uuid.size()),
-                                u64{instance.GetVendorID()}, u64{instance.GetDeviceID()},
-                                u64{instance.GetPhysicalDevice().getProperties().driverVersion},
-                                u64{instance.OwnDriverVersion()},
-                                Common::ComputeHash64(HostShaders::VULKAN_STAND_IN_FRAG.data(),
-                                                      HostShaders::VULKAN_STAND_IN_FRAG.size()),
-                                u64{barycentric});
+        const u64 key = Common::HashCombine(
+            Common::ComputeHash64(uuid.data(), uuid.size()), u64{instance.GetVendorID()},
+            u64{instance.GetDeviceID()},
+            u64{instance.GetPhysicalDevice().getProperties().driverVersion},
+            u64{instance.OwnDriverVersion()},
+            Common::ComputeHash64(HostShaders::VULKAN_STAND_IN_FRAG.data(),
+                                  HostShaders::VULKAN_STAND_IN_FRAG.size()),
+            u64{barycentric}, u64{fast_mode});
         driver_cache_path = FileUtil::GetUserPath(FileUtil::UserPath::ShaderDir) + "vulkan" +
                             DIR_SEP + "pipeline" + DIR_SEP +
                             fmt::format("stand_in-{:016X}.bin", key);
@@ -282,7 +283,7 @@ StandIn::StandIn(const Instance& instance_) : instance{instance_}, worker{1, "St
     const u64 spv_key = Common::HashCombine(
         Common::ComputeHash64(HostShaders::VULKAN_STAND_IN_FRAG.data(),
                               HostShaders::VULKAN_STAND_IN_FRAG.size()),
-        u64{barycentric}, u64{NUM_VARIANTS});
+        u64{barycentric}, u64{NUM_VARIANTS}, u64{fast_mode});
     const std::string spv_cache_path = FileUtil::GetUserPath(FileUtil::UserPath::ShaderDir) +
                                        "vulkan" + DIR_SEP + "pipeline" + DIR_SEP +
                                        fmt::format("stand_in_spv-{:016X}.bin", spv_key);
@@ -391,9 +392,10 @@ StandIn::StandIn(const Instance& instance_) : instance{instance_}, worker{1, "St
                             "#define BARYCENTRIC {}\n#define REAL_BRANCHES 1\n"
                             "#define SHADOW_TARGET {}\n#define LIT {}\n#define HALF 1\n"
                             "#define PROCTEX {}\n#define OWN_PIXEL {}\n"
-                            "#define BLEND_EMUL {}\n#define CUSTOM_NORMAL {}\n",
+                            "#define BLEND_EMUL {}\n#define CUSTOM_NORMAL {}\n"
+                            "#define FAST_STAND_IN {}\n",
                             tex0_kind, writes_depth, barycentric ? 1 : 0, shadow_target, lit,
-                            proctex, own_pixel, blend_emul, custom_normal) +
+                            proctex, own_pixel, blend_emul, custom_normal, fast_mode ? 1 : 0) +
                 std::string{HostShaders::VULKAN_STAND_IN_FRAG};
             std::vector<u32> spirv = CompileGLSL(code, vk::ShaderStageFlagBits::eFragment);
             if (spirv.empty()) {
