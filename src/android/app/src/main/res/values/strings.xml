@@ -338,6 +338,10 @@
     <string name="simulate_3ds_gpu_timings_description">Delays GPU completion events based on measurements taken from real hardware, so that games have more realistic GPU time measurements. Helps stabilize dynamic FPS games. Disabling this feature may improve performance in some rare cases at the cost of stability.</string>
     <string name="advanced">Advanced</string>
     <string name="mods">Mods</string>
+    <string name="mod_badge_60" translatable="false">60</string>
+    <string name="mod_badge_120" translatable="false">120</string>
+    <string name="mod_badge_60_desc">60 FPS mod available</string>
+    <string name="mod_badge_120_desc">120 FPS mod available</string>
     <string name="mods_builtin_section">Built-in mods</string>
     <string name="mods_external_section">External mods</string>
     <string name="mods_add_folder">Add folder</string>

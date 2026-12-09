@@ -8,6 +8,7 @@ import android.app.Activity
 import android.content.Context
 import android.os.Build
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 import org.citra.citra_emu.BuildConfig
 import org.citra.citra_emu.NativeLibrary
 import org.citra.citra_emu.features.settings.model.BooleanSetting
@@ -23,6 +24,7 @@ import org.citra.citra_emu.features.settings.model.StringSetting
  */
 object BundledMods {
     private const val ASSETS = "bundled_mods"
+    private val modsCache = ConcurrentHashMap<String, List<Mod>>()
 
     data class Mod(
         /** The folder's name: what the game's settings keep as its choice */
@@ -101,13 +103,16 @@ object BundledMods {
         if (gameId.isNullOrEmpty()) {
             return emptyList()
         }
-        val dir = "$ASSETS/${gameId.uppercase()}"
-        val ids = try {
-            context.assets.list(dir) ?: emptyArray()
-        } catch (_: Exception) {
-            emptyArray()
+        val key = gameId.uppercase()
+        return modsCache.getOrPut(key) {
+            val dir = "$ASSETS/$key"
+            val ids = try {
+                context.assets.list(dir) ?: emptyArray()
+            } catch (_: Exception) {
+                emptyArray()
+            }
+            ids.mapNotNull { id -> read(context, "$dir/$id/mod.ini", id) }.sortedBy { it.fps }
         }
-        return ids.mapNotNull { id -> read(context, "$dir/$id/mod.ini", id) }.sortedBy { it.fps }
     }
 
     /**

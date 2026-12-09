@@ -59,6 +59,7 @@ import org.citra.citra_emu.features.settings.utils.SettingsFile
 import org.citra.citra_emu.fragments.IndeterminateProgressDialogFragment
 import org.citra.citra_emu.model.Game
 import org.citra.citra_emu.utils.BuildUtil
+import org.citra.citra_emu.utils.BundledMods
 import org.citra.citra_emu.utils.FileUtil
 import org.citra.citra_emu.utils.GameIconUtils
 import org.citra.citra_emu.utils.Log
@@ -227,6 +228,17 @@ class GameAdapter(
                 } else {
                     View.VISIBLE
                 }
+
+            val mods = if (game.titleId != 0L) {
+                BundledMods.modsFor(activity, game.titleId)
+            } else {
+                emptyList()
+            }
+            val has60 = mods.any { !it.addon && it.fps == 60 }
+            val has120 = mods.any { !it.addon && it.fps == 120 }
+            binding.badgeMod120.visibility = if (has120) View.VISIBLE else View.GONE
+            binding.badgeMod60.visibility = if (has60) View.VISIBLE else View.GONE
+            binding.layoutModBadges.visibility = if (has60 || has120) View.VISIBLE else View.GONE
 
             binding.cardContents.setBackgroundColor(
                 MaterialColors.getColor(
