@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <limits>
 #include <string>
 #include <vector>
 #include <boost/icl/interval.hpp>
@@ -141,23 +142,47 @@ public:
         };
     }
 
-    /// Returns which screen's display buffer `addr` lies in (0 top, 1 bottom, -1 none).
-    [[nodiscard]] int ScreenOfBuffer(PAddr addr,
+    /// Returns which screen's display buffer `dest` overlaps (0 top, 1 bottom, -1 none).
+    /// A transfer may start before the shown rows (e.g. copying 416 rows when the LCD shows 400
+    /// rows starting 16 rows in, as in New Super Mario Bros. 2 and Luigi's Mansion: Dark Moon),
+    /// or write columns/rows into the middle of a shown buffer, so interval overlap is checked.
+    [[nodiscard]] int ScreenOfBuffer(const SurfaceInterval& dest,
                                      const Pica::FramebufferConfig* screen_buffers = nullptr) {
         if (screen_buffers != nullptr) {
             NoteScreenBuffers(screen_buffers);
         }
+        if (boost::icl::is_empty(dest)) {
+            return -1;
+        }
         const ShownBuffer* found = nullptr;
+        u64 best_overlap = 0;
         for (const ShownBuffer& buffer : shown_buffers) {
-            if (buffer.seen == 0 || use_frame - buffer.seen > Thresholds::SHOWN_BUFFER_FRAMES ||
-                addr < buffer.addr || addr >= buffer.addr + buffer.bytes) {
+            if (buffer.seen == 0 || use_frame - buffer.seen > Thresholds::SHOWN_BUFFER_FRAMES) {
                 continue;
             }
-            if (found == nullptr || buffer.seen > found->seen) {
+            const SurfaceInterval shown{buffer.addr, buffer.addr + buffer.bytes};
+            const u64 overlap = boost::icl::length(dest & shown);
+            if (overlap == 0) {
+                continue;
+            }
+            if (found == nullptr || buffer.seen > found->seen ||
+                (buffer.seen == found->seen &&
+                 (overlap > best_overlap ||
+                  (overlap == best_overlap && buffer.screen < found->screen)))) {
                 found = &buffer;
+                best_overlap = overlap;
             }
         }
         return found != nullptr ? static_cast<int>(found->screen) : -1;
+    }
+
+    /// Returns which screen's display buffer `addr` lies in (0 top, 1 bottom, -1 none).
+    [[nodiscard]] int ScreenOfBuffer(PAddr addr,
+                                     const Pica::FramebufferConfig* screen_buffers = nullptr) {
+        if (addr == std::numeric_limits<PAddr>::max()) {
+            return -1;
+        }
+        return ScreenOfBuffer(SurfaceInterval{addr, addr + 1}, screen_buffers);
     }
 
     /// Looks up or creates the TargetUse for `(addr, width, height, format, area)` and marks it

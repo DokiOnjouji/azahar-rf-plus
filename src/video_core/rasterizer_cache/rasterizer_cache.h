@@ -376,7 +376,7 @@ bool RasterizerCache<T>::AccelerateTextureCopy(const Pica::DisplayTransferConfig
     }
 
     // (A copy into a screen's display buffer, as a display transfer into one: see there)
-    const int screen = ScreenOfBuffer(config.GetPhysicalOutputAddress());
+    const int screen = ScreenOfBuffer(dst_params.GetInterval());
     NoteCopiedOut(SurfaceInterval{src_params.addr, src_params.end}, screen);
     const ScaleMatch dst_match =
         screen == 1 && ScreensDiffer() ? ScaleMatch::Exact : ScaleMatch::Upscale;
@@ -528,7 +528,8 @@ bool RasterizerCache<T>::AccelerateDisplayTransfer(const Pica::DisplayTransferCo
     // it was drawn through are marked (TargetUse). Where the bottom screen has a scale of its
     // own its display buffer holds the picture at the scale it comes at, and not in an image of
     // the top screen's scale that was made for it before.
-    const int screen = ScreenOfBuffer(config.GetPhysicalOutputAddress());
+    const int screen =
+        ScreenOfBuffer(SurfaceInterval{dst_params.addr, dst_params.addr + dst_params.size});
     NoteCopiedOut(src_params.GetInterval(), screen);
     const ScaleMatch dst_match =
         screen == 1 && ScreensDiffer() ? ScaleMatch::Exact : ScaleMatch::Upscale;

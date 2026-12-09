@@ -314,6 +314,48 @@ TEST_CASE("ScalePolicy per-screen target attribution, scissor inheritance, and e
     CHECK(policy.ScaleOf(refreshed, top_scale, bottom_scale) == top_scale);
 }
 
+TEST_CASE("ScalePolicy matches display transfers with leading padded rows", "[video_core]") {
+    using namespace VideoCore;
+    ScalePolicy policy;
+    const Common::ResolutionScale top_scale = Common::ResolutionScale::FromSteps(18);   // 4.5x
+    const Common::ResolutionScale bottom_scale = Common::ResolutionScale::FromSteps(4); // 1x
+
+    // New Super Mario Bros. 2 transfers 256x416 (0x34000 bytes) starting 16 rows (0x2000 bytes)
+    // before the 400 visible rows shown by the top LCD, immediately adjacent to a bottom buffer.
+    policy.NoteShownBuffer(0x18002000, 0x32000, 0);
+    policy.NoteShownBuffer(0x18036000, 0x32000, 0);
+    policy.NoteShownBuffer(0x18068000, 0x28000, 1);
+
+    CHECK(policy.ScreenOfBuffer(ScalePolicy::SurfaceInterval{0x18000000, 0x18034000}) == 0);
+    CHECK(policy.ScreenOfBuffer(ScalePolicy::SurfaceInterval{0x18034000, 0x18068000}) == 0);
+    CHECK(policy.ScreenOfBuffer(ScalePolicy::SurfaceInterval{0x18068000, 0x18090000}) == 1);
+
+    // Top screen renders into 180B8000 (256x416, visible rows 180BA000..180EBF00), transfers to
+    // top display buffer (0x18000000..0x18034000), and then an overlapping slice
+    // (180C4000..180EC000) is transferred to the bottom display buffer with no bottom draws.
+    // The top target must stay at top_scale rather than being misattributed to bottom_scale.
+    const Common::Rectangle<s32> top_vp{0, 400, 240, 0};
+    const ScalePolicy::SurfaceInterval top_rows{0x180BA000, 0x180EBF00};
+    for (int frame = 0; frame < 5; ++frame) {
+        auto& use =
+            policy.NoteTargetUse(0x180B8000, 256, 416, 3, top_vp, top_vp, [&] { return top_rows; });
+        CHECK(policy.ScaleOf(use, top_scale, bottom_scale) == top_scale);
+
+        const int top_screen =
+            policy.ScreenOfBuffer(ScalePolicy::SurfaceInterval{0x18000000, 0x18034000});
+        REQUIRE(top_screen == 0);
+        policy.NoteCopiedOut(ScalePolicy::SurfaceInterval{0x180B8000, 0x180EC000}, top_screen);
+
+        const int bot_screen =
+            policy.ScreenOfBuffer(ScalePolicy::SurfaceInterval{0x18068000, 0x18090000});
+        REQUIRE(bot_screen == 1);
+        policy.NoteCopiedOut(ScalePolicy::SurfaceInterval{0x180C4000, 0x180EC000}, bot_screen);
+
+        CHECK(policy.ScaleOf(use, top_scale, bottom_scale) == top_scale);
+        policy.TickFrame(nullptr, top_scale, bottom_scale);
+    }
+}
+
 TEST_CASE("DepthStorePolicy unread streak, partial CutOff, miss backoff, and AlwaysStore",
           "[video_core]") {
     using namespace Vulkan;

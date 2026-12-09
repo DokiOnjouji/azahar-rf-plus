@@ -447,8 +447,8 @@ private:
     Common::ResolutionScale ScaleOf(const TargetUse& use) const {
         return scale_policy.ScaleOf(use, resolution_scale_factor, bottom_scale_factor);
     }
-    int ScreenOfBuffer(PAddr addr) {
-        return scale_policy.ScreenOfBuffer(addr, screen_buffers);
+    int ScreenOfBuffer(const SurfaceInterval& dest) {
+        return scale_policy.ScreenOfBuffer(dest, screen_buffers);
     }
     void NoteCopiedOut(const SurfaceInterval& source, int screen) {
         scale_policy.NoteCopiedOut(source, screen);
