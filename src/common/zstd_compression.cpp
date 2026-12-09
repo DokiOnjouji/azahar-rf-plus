@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstring>
 #include <ctime>
+#include <limits>
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
@@ -37,8 +38,16 @@ std::vector<u8> CompressDataZSTD(std::span<const u8> source, s32 compression_lev
     }
 
     std::vector<u8> compressed(max_compressed_size);
-    const std::size_t compressed_size = ZSTD_compress(
-        compressed.data(), compressed.size(), source.data(), source.size(), compression_level);
+    ZSTD_CCtx* const cctx = ZSTD_createCCtx();
+    if (!cctx) {
+        LOG_ERROR(Common, "Failed to allocate ZSTD_CCtx");
+        return {};
+    }
+    ZSTD_CCtx_setParameter(cctx, ZSTD_c_compressionLevel, compression_level);
+    ZSTD_CCtx_setParameter(cctx, ZSTD_c_checksumFlag, 1);
+    const std::size_t compressed_size = ZSTD_compress2(
+        cctx, compressed.data(), compressed.size(), source.data(), source.size());
+    ZSTD_freeCCtx(cctx);
 
     if (ZSTD_isError(compressed_size)) {
         LOG_ERROR(Common, "Error compressing ZSTD data: {} ({})",
@@ -99,6 +108,8 @@ struct ZstdIStreamBuf::Impl {
     std::vector<char> out_buf;
     ZSTD_inBuffer in{};
     bool eof_in{false};
+    bool frame_started{false};
+    bool frame_complete{false};
 
     explicit Impl(std::span<const u8> compressed)
         : dstream{ZSTD_createDStream()}, out_buf(OUT_BUF_SIZE),
@@ -141,26 +152,42 @@ struct ZstdIStreamBuf::Impl {
         while (out.pos < out.size) {
             if (in.pos == in.size) {
                 if (eof_in || !reader) {
+                    if (frame_started && !frame_complete) {
+                        throw std::runtime_error("Truncated ZSTD stream");
+                    }
                     break;
                 }
                 const std::size_t read = reader(in_buf.data(), in_buf.size());
+                if (read == std::numeric_limits<std::size_t>::max()) {
+                    throw std::runtime_error("I/O error reading ZSTD stream");
+                }
                 in.src = in_buf.data();
                 in.size = read;
                 in.pos = 0;
                 if (read == 0) {
                     eof_in = true;
+                    if (frame_started && !frame_complete) {
+                        throw std::runtime_error("Truncated ZSTD stream");
+                    }
                     break;
                 }
+            }
+            if (in.pos < in.size) {
+                frame_started = true;
+                frame_complete = false;
             }
             const std::size_t ret = ZSTD_decompressStream(dstream, &out, &in);
             if (ZSTD_isError(ret)) {
                 throw std::runtime_error(std::string("ZSTD_decompressStream failed: ") +
                                          ZSTD_getErrorName(ret));
             }
-            if (ret == 0 && out.pos > 0) {
-                // Frame finished and we produced bytes; return them (if another frame exists or
-                // EOF follows, the next call will handle it cleanly).
-                break;
+            if (ret == 0) {
+                frame_complete = true;
+                if (out.pos > 0) {
+                    // Frame finished and we produced bytes; return them (if another frame exists or
+                    // EOF follows, the next call will handle it cleanly).
+                    break;
+                }
             }
         }
         return out.pos;

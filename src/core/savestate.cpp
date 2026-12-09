@@ -2,7 +2,9 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#include <array>
 #include <chrono>
+#include <limits>
 #include <sstream>
 #include <cryptopp/hex.h>
 #include <fmt/ranges.h>
@@ -161,6 +163,9 @@ void System::SaveState(u32 slot) const {
     const std::string& str{sstream.str()};
     const auto data = std::span<const u8>{reinterpret_cast<const u8*>(str.data()), str.size()};
     auto buffer = Common::Compression::CompressDataZSTDDefault(data);
+    if (buffer.empty()) {
+        throw std::runtime_error("Could not compress save state");
+    }
 
     const u64 movie_id = movie.GetCurrentMovieID();
     const auto path = GetSaveStatePath(title_id, movie_id, slot);
@@ -168,9 +173,12 @@ void System::SaveState(u32 slot) const {
         throw std::runtime_error("Could not create path " + path);
     }
 
-    FileUtil::IOFile file(path, "wb");
-    if (!file) {
-        throw std::runtime_error("Could not open file " + path);
+    const bool use_atomic_tmp = FileUtil::CanAtomicRename();
+    const std::string write_path = use_atomic_tmp ? (path + ".azahar_tmp") : path;
+
+    FileUtil::IOFile file(write_path, "wb");
+    if (!file.IsOpen()) {
+        throw std::runtime_error("Could not open file " + write_path);
     }
 
     CSTHeader header{};
@@ -188,9 +196,24 @@ void System::SaveState(u32 slot) const {
     std::memcpy(header.build_name.data(), build_fullname.c_str(),
                 std::min(build_fullname.length(), sizeof(header.build_name) - 1));
 
-    if (file.WriteBytes(&header, sizeof(header)) != sizeof(header) ||
-        file.WriteBytes(buffer.data(), buffer.size()) != buffer.size()) {
+    const bool wrote_ok =
+        file.WriteBytes(&header, sizeof(header)) == sizeof(header) &&
+        file.WriteBytes(buffer.data(), buffer.size()) == buffer.size() && file.IsGood() &&
+        file.Sync() && file.Close();
+    if (!wrote_ok) {
+        file.Close();
+        if (use_atomic_tmp) {
+            FileUtil::Delete(write_path);
+        }
         throw std::runtime_error("Could not write to file " + path);
+    }
+
+    if (use_atomic_tmp) {
+        if (!FileUtil::Rename(write_path, path)) {
+            FileUtil::Delete(write_path);
+            throw std::runtime_error("Could not atomically commit save state " + path);
+        }
+        FileUtil::SyncDirectory(std::string(FileUtil::GetParentPath(path)));
     }
 }
 
@@ -229,14 +252,31 @@ void System::LoadState(u32 slot) {
         throw std::runtime_error("Invalid savestate");
     }
 
+    // Verify compressed payload starts with a valid ZSTD frame magic before tearing down System.
+    constexpr std::array<u8, 4> zstd_magic{0x28, 0xB5, 0x2F, 0xFD};
+    std::array<u8, 4> payload_magic{};
+    if (file.ReadBytes(payload_magic.data(), payload_magic.size()) != payload_magic.size() ||
+        payload_magic != zstd_magic || !file.Seek(static_cast<s64>(sizeof(header)), SEEK_SET)) {
+        throw std::runtime_error("Corrupted or truncated savestate payload");
+    }
+
     const auto t_header = std::chrono::steady_clock::now();
     Common::Compression::ZstdIStreamBuf zstd_buf{
-        [&file](u8* dst, std::size_t len) -> std::size_t { return file.ReadBytes(dst, len); }};
+        [&file](u8* dst, std::size_t len) -> std::size_t {
+            const std::size_t n = file.ReadBytes(dst, len);
+            if (!file.IsGood()) {
+                return std::numeric_limits<std::size_t>::max();
+            }
+            return n;
+        }};
     std::istream sstream{&zstd_buf};
+    sstream.exceptions(std::ios_base::badbit);
 
     // Deserialize directly from streaming ZSTD decompression (zero full-state RAM copies)
     iarchive ia{sstream};
     ia&* this;
+    // Drain end-of-frame trailer so ZSTD always verifies the content checksum and frame completion.
+    zstd_buf.sgetc();
 
     const auto t_done = std::chrono::steady_clock::now();
     const auto total_ms =
@@ -258,6 +298,9 @@ std::vector<u8> System::SaveStateBuffer() const {
     const std::string& str{sstream.str()};
     const auto data = std::span<const u8>{reinterpret_cast<const u8*>(str.data()), str.size()};
     auto buffer = Common::Compression::CompressDataZSTDDefault(data);
+    if (buffer.empty()) {
+        throw std::runtime_error("Could not compress save state");
+    }
 
     CSTHeader header{};
     header.filetype = header_magic_bytes;
@@ -314,12 +357,21 @@ bool System::LoadStateBuffer(std::vector<u8> buffer) {
 
     const std::span<const u8> compressed{buffer.data() + sizeof(CSTHeader),
                                          buffer.size() - sizeof(CSTHeader)};
+    constexpr std::array<u8, 4> zstd_magic{0x28, 0xB5, 0x2F, 0xFD};
+    if (compressed.size() < zstd_magic.size() ||
+        !std::equal(zstd_magic.begin(), zstd_magic.end(), compressed.begin())) {
+        LOG_ERROR(Core, "Corrupted or truncated save state payload");
+        return false;
+    }
     Common::Compression::ZstdIStreamBuf zstd_buf{compressed};
     std::istream sstream{&zstd_buf};
+    sstream.exceptions(std::ios_base::badbit);
 
     // Deserialize
     iarchive ia{sstream};
     ia&* this;
+    // Drain end-of-frame trailer so ZSTD always verifies the content checksum and frame completion.
+    zstd_buf.sgetc();
 
     return true;
 }
