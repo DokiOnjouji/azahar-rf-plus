@@ -6,6 +6,7 @@
 #include <chrono>
 #include <limits>
 #include <sstream>
+#include <string_view>
 #include <cryptopp/hex.h>
 #include <fmt/ranges.h>
 #include "common/archives.h"
@@ -76,9 +77,13 @@ static bool ValidateSaveState(const CSTHeader& header, SaveStateInfo& info, u64 
         info.build_name = build_name;
         info.build_version = build_version;
 
-        info.status = Common::g_build_version == info.build_version
-                          ? SaveStateInfo::ValidationStatus::RevisionMismatch
-                          : SaveStateInfo::ValidationStatus::BuildMismatch;
+        const std::string_view current_build_version{Common::g_build_version};
+        // Pre-fix System::SaveState() left header.build_version zeroed (empty), so treat an empty
+        // build_version as compatible with untagged dev builds ("0").
+        const bool build_matches = current_build_version == info.build_version ||
+                                   (info.build_version.empty() && current_build_version == "0");
+        info.status = build_matches ? SaveStateInfo::ValidationStatus::RevisionMismatch
+                                    : SaveStateInfo::ValidationStatus::BuildMismatch;
     }
     return true;
 }
@@ -195,6 +200,11 @@ void System::SaveState(u32 slot) const {
     std::memset(header.build_name.data(), 0, sizeof(header.build_name));
     std::memcpy(header.build_name.data(), build_fullname.c_str(),
                 std::min(build_fullname.length(), sizeof(header.build_name) - 1));
+
+    const std::string build_version = Common::g_build_version;
+    std::memset(header.build_version.data(), 0, sizeof(header.build_version));
+    std::memcpy(header.build_version.data(), build_version.c_str(),
+                std::min(build_version.length(), sizeof(header.build_version) - 1));
 
     const bool wrote_ok =
         file.WriteBytes(&header, sizeof(header)) == sizeof(header) &&
