@@ -8,4 +8,23 @@
 
 Builds are on the [Releases](https://github.com/rfandango/azahar-rf/releases) page. They come with a Vulkan driver for Adreno GPUs, based on Mesa's Turnip, and install next to Azahar.
 
+## Built-in Mods
+
+Available per game from the **Mods** screen (long-press a game in the library).
+
+| Game | Mods | Regions |
+| --- | --- | --- |
+| Dragon Quest VIII: Journey of the Cursed King | 60 FPS, 120 FPS | EUR, USA, JPN |
+| Fire Emblem: Awakening | 60 FPS, 120 FPS, 16:9 | EUR, USA, JPN |
+| Kid Icarus: Uprising | 60 FPS, 120 FPS | EUR, USA |
+| Kirby: Planet Robobot | 120 FPS | EUR, USA, JPN, KOR |
+| Mario Kart 7 | 120 FPS, 16:9 | EUR, USA, JPN, KOR, TWN |
+| Metroid: Samus Returns | 60 FPS, 120 FPS | EUR, USA, JPN |
+| New Super Mario Bros. 2 | 120 FPS | EUR, USA, JPN, KOR |
+| Super Mario 3D Land | 60 FPS, 120 FPS, 16:9 | EUR, USA, JPN, KOR, TWN |
+| The Legend of Zelda: A Link Between Worlds | 120 FPS | EUR, USA |
+| The Legend of Zelda: Majora's Mask 3D | 60 FPS, 120 FPS | EUR, USA, KOR |
+| The Legend of Zelda: Ocarina of Time 3D | 60 FPS, 120 FPS, Free camera | EUR, USA, KOR |
+| Xenoblade Chronicles 3D | High detail models | EUR, JPN |
+
 *Azahar RF is not affiliated with or endorsed by Nintendo or the Azahar project.*
