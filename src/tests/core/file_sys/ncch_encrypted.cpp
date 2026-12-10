@@ -129,7 +129,7 @@ private:
 
         std::vector<u8> file(file_size, 0);
 
-        FileSys::NCCH_Header header{};
+        NCCH_Header header{};
         std::memcpy(header.signature, key_y.data(), key_y.size());
         header.magic = FileUtil::MakeMagic('N', 'C', 'C', 'H');
         header.content_size = 0x1234; // not the file size: this image is not a "proto" one
@@ -152,7 +152,7 @@ private:
 
         // Extended header: codeset info with the "code is compressed" bit set, then a jump id that
         // does not match the program id, so the exheader is really treated as encrypted.
-        FileSys::ExHeader_Header exheader{};
+        ExHeader_Header exheader{};
         std::memcpy(exheader.codeset_info.name, "TESTGAME", 8);
         exheader.codeset_info.flags.flag = 1; // claims .code is LZSS compressed
         exheader.codeset_info.text.address = 0x00100000;
@@ -162,14 +162,14 @@ private:
         exheader.codeset_info.bss_size = 0;
         exheader.system_info.jump_id = 0x0004000000000001ULL;
         {
-            auto* const at = file.data() + sizeof(FileSys::NCCH_Header);
+            auto* const at = file.data() + sizeof(NCCH_Header);
             std::memcpy(at, &exheader, sizeof(exheader));
             EncryptWithCtr(keys.primary, exheader_ctr, 0, at, kExHeaderSize);
         }
 
         // ExeFS: one .code section, stored decompressed, encrypted with the secondary key.
         {
-            FileSys::ExeFs_Header exefs_header{};
+            ExeFs_Header exefs_header{};
             std::memcpy(exefs_header.section[0].name, ".code", 6);
             exefs_header.section[0].offset = 0;
             exefs_header.section[0].size = static_cast<u32>(code.size());
