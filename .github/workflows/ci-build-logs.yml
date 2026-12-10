@@ -14,6 +14,10 @@ name: ci-build-logs
 on:
   push:
     branches: ['feature/**']
+    paths:
+      - 'src/**'
+      - '.github/workflows/ci-build-logs.yml'
+      - '.ci/publish-ci-log.sh'
   workflow_dispatch:
 
 permissions:
@@ -95,9 +99,18 @@ jobs:
 
       - name: Build everything
         run: |
-          set -o pipefail
           cd src
-          cmake --build build -- -k 0 2>&1 | tee "${LOG_DIR}/build-all-nogl.log"
+          set +e
+          cmake --build build -- -k 0 > "${LOG_DIR}/build-all-nogl.log" 2>&1
+          status=$?
+          set -e
+          {
+            echo
+            echo "=== cmake --build exit status: ${status} ==="
+            df -h / | tail -n 2
+            free -h | head -n 3
+          } | tee -a "${LOG_DIR}/build-all-nogl.log"
+          exit ${status}
 
       - name: Publish final log
         if: always()
