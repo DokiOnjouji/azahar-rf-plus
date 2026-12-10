@@ -68,11 +68,16 @@ jobs:
         run: |
           set -eu
           exec > >(tee -a "${LOG_DIR}/publish-apk.log") 2>&1
-          apk=$(find src/android/app/build/outputs -type f -name '*.apk' | head -n 1)
+          # The repository is cloned into $GITHUB_WORKSPACE/src, so from here the Gradle project
+          # of the app is src/android (the repository's own src/ directory).
+          cd src
+          apk=$(find src/android/app/build -type f -name '*.apk' 2>/dev/null | head -n 1)
           if [ -z "${apk}" ]; then
-            echo "The build produced no APK"
+            echo "The build produced no APK, the build directory holds:"
+            find src/android/app/build -maxdepth 3 -type d 2>/dev/null || true
             exit 1
           fi
+          apk=$(readlink -f "${apk}")
           size=$(stat -c %s "${apk}")
           sha256=$(sha256sum "${apk}" | cut -d' ' -f1)
           echo "APK: ${apk} (${size} bytes, sha256 ${sha256})"
@@ -86,7 +91,7 @@ jobs:
           mkdir -p apk
           # Split the APK so that no single blob can exceed the GitHub file size limit; reassemble
           # with: cat apk/azahar.apk.part* > azahar.apk
-          split -b 40M -d -a 2 "${GITHUB_WORKSPACE}/${apk}" /tmp/apk-part-
+          split -b 40M -d -a 2 "${apk}" /tmp/apk-part-
           for part in /tmp/apk-part-*; do
             cp "${part}" "apk/azahar.apk.part$(basename "${part}" | sed 's/.*-//')"
           done

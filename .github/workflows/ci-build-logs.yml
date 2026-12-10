@@ -112,6 +112,12 @@ jobs:
           } | tee -a "${LOG_DIR}/build-all-nogl.log"
           exit ${status}
 
+      - name: Run unit tests
+        run: |
+          set -o pipefail
+          cd src
+          ctest --test-dir build -C Release 2>&1 | tee "${LOG_DIR}/ctest.log"
+
       - name: Publish final log
         if: always()
         run: bash src/.ci/publish-ci-log.sh finished
