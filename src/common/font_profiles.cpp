@@ -131,9 +131,45 @@ std::string FindFontFileIn(const std::string& directory) {
 
 } // namespace
 
+namespace {
+
+/// Describes the folder layout to whoever opens the fonts directory with a file manager.
+constexpr std::string_view kReadMe = R"(Font profiles
+=============
+
+Put a font pack in a folder of its own here, for example:
+
+  fonts/MyFont/sysdata/shared_font.bin    0x80 byte header + CFNT/CFNU, as dumped from APT
+  fonts/MyFont/shared_font.bin            the same, without the sysdata level
+  fonts/MyFont/font.bin                   a bare BCFNT, or LZ11 compressed data
+  fonts/MyFont/*.bcfnt                    a bare BCFNT
+  fonts/MyFont/*.bcfnt.lz                 an LZ11 compressed BCFNT
+
+Then pick the folder in Settings -> General -> Font profile. The list is rebuilt
+every time the settings are opened, so a new folder shows up right away.
+
+Font packs that were put directly in the user folder are still found, so packs
+that were already set up that way keep working.
+)";
+
+/// Writes the explanation above into the fonts folder, once.
+void WriteReadMe(const std::string& directory) {
+    const std::string path = directory + "README.txt";
+    if (FileUtil::Exists(path)) {
+        return;
+    }
+    FileUtil::IOFile file(path, "wb");
+    if (file.IsOpen()) {
+        file.WriteBytes(kReadMe.data(), kReadMe.size());
+    }
+}
+
+} // namespace
+
 std::string GetProfilesDirectory() {
     const std::string path = UserDirectory() + std::string(kProfilesFolder);
     FileUtil::CreateFullPath(path);
+    WriteReadMe(path);
     return path;
 }
 

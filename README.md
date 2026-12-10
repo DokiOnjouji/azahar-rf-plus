@@ -59,13 +59,13 @@ be decrypted, the emulator logs which key or seed is missing.
 ## Custom fonts
 
 The 3DS system font can be replaced without touching the files the emulator keeps for itself. A font
-profile is a folder with 3DS shared font data, placed either in `<user folder>/fonts/<name>/` or
-directly in the user folder:
+profile is a folder with 3DS shared font data, kept in the `fonts` folder of the user folder, which
+the emulator creates the first time it starts (it also puts a `README.txt` in there):
 
 ```
-<user folder>/fonts/MyFont/sysdata/shared_font.bin   header + BCFNT, as dumped from a console
+<user folder>/fonts/MyFont/sysdata/shared_font.bin   header + CFNT/CFNU, as dumped from a console
 <user folder>/fonts/MyFont/shared_font.bin           the same, without the sysdata level
-<user folder>/fonts/MyFont/font.bin                  a bare BCFNT (or LZ11 compressed BCFNT)
+<user folder>/fonts/MyFont/font.bin                  a bare BCFNT, or LZ11 compressed BCFNT
 <user folder>/fonts/MyFont/*.bcfnt                   a bare BCFNT
 <user folder>/fonts/MyFont/*.bcfnt.lz                an LZ11 compressed BCFNT
 ```
@@ -74,3 +74,6 @@ Any number of profiles can be added, and a new folder shows up in the list witho
 app. Pick one in **Settings -> General -> Font profile** (the choice is remembered in
 `<user folder>/fonts/current.txt`), then restart the game. The selected profile is loaded instead of
 the system font; if it cannot be read, the emulator falls back to the system font and logs why.
+
+Font packs that were already put directly in the user folder are still found, so the packs that were
+set up that way do not have to be moved.
