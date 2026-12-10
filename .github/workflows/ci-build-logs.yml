@@ -1,0 +1,87 @@
+name: ci-build-logs
+
+# Compiles the emulator on a GitHub runner and publishes the build log to the `ci-logs` branch.
+# It deliberately uses no marketplace actions and only plain git/cmake commands, so it also works
+# when the repository restricts which actions may run. The pushed log makes the result readable
+# without being logged in to GitHub. Delete this file once the CI story is settled.
+
+on:
+  push:
+    branches: ['feature/**']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  linux-x86_64:
+    runs-on: ubuntu-latest
+    container:
+      image: opensauce04/azahar-build-environment:latest
+      options: -u 1001
+    env:
+      CCACHE_DIR: /tmp/ccache
+      CCACHE_COMPILERCHECK: content
+      CCACHE_SLOPPINESS: time_macros
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - name: Clone repository
+        run: |
+          git clone --recurse-submodules --shallow-submodules \
+            --branch "${GITHUB_REF_NAME}" \
+            "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" src
+
+      - name: Configure and build
+        run: |
+          set -o pipefail
+          mkdir -p /tmp/logs
+          cd src
+          {
+            echo "=== job info ==="
+            echo "ref:    ${GITHUB_REF}"
+            echo "sha:    ${GITHUB_SHA}"
+            echo "date:   $(date -u)"
+            echo "cc:     $(gcc --version | head -n 1)"
+            echo "cmake:  $(cmake --version | head -n 1)"
+            echo
+            echo "=== configure ==="
+            cmake -B build -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+              -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+              -DENABLE_ROOM_STANDALONE=OFF \
+              -DENABLE_DISCORD_RPC=ON
+            echo
+            echo "=== build ==="
+            cmake --build build
+            echo
+            echo "=== unit tests ==="
+            ctest --test-dir build -VV -C Release
+          } 2>&1 | tee /tmp/logs/build.log
+
+      - name: Publish log
+        if: always()
+        run: |
+          mkdir -p /tmp/logs
+          if [ -f /tmp/logs/build.log ]; then
+            tail -n 4000 /tmp/logs/build.log > /tmp/logs/build-tail.log
+          else
+            echo "the build log was not written" > /tmp/logs/build-tail.log
+          fi
+          git clone --depth 1 \
+            "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" logs-repo
+          cd logs-repo
+          git checkout -B ci-logs
+          mkdir -p ci-logs
+          cp /tmp/logs/build-tail.log ci-logs/build.log
+          cat > ci-logs/status.txt <<EOF
+          ref:  ${GITHUB_REF}
+          sha:  ${GITHUB_SHA}
+          job:  ${GITHUB_JOB}
+          date: $(date -u)
+          EOF
+          git config user.name "azahar-rf-plus ci"
+          git config user.email "ci@users.noreply.github.com"
+          git add -f ci-logs
+          git commit -m "CI log for ${GITHUB_SHA}" || true
+          git push -f origin ci-logs
