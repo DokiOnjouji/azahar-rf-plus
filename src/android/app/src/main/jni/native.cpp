@@ -30,6 +30,7 @@
 #include "common/dynamic_library.h"
 #include "common/file_derived.h"
 #include "common/file_util.h"
+#include "common/font_profiles.h"
 #include "common/hitch_tracker.h"
 #include "common/logging/backend.h"
 #include "common/logging/log.h"
@@ -1164,6 +1165,22 @@ jboolean Java_org_citra_citra_1emu_NativeLibrary_isShaderPresetSupported(
     // librashader, which runs them, is in the app only where it was built with it
     static const bool supported = dlopen("librashader.so", RTLD_LAZY) != nullptr;
     return supported;
+}
+
+jobjectArray Java_org_citra_citra_1emu_NativeLibrary_getFontProfiles(JNIEnv* env,
+                                                                    [[maybe_unused]] jobject obj) {
+    return ToJStringArray(env, FontProfiles::ListProfiles());
+}
+
+jstring Java_org_citra_citra_1emu_NativeLibrary_getSelectedFontProfile(
+    JNIEnv* env, [[maybe_unused]] jobject obj) {
+    return ToJString(env, FontProfiles::GetSelectedProfile());
+}
+
+jboolean Java_org_citra_citra_1emu_NativeLibrary_setFontProfile(JNIEnv* env,
+                                                               [[maybe_unused]] jobject obj,
+                                                               jstring j_name) {
+    return FontProfiles::SetSelectedProfile(GetJString(env, j_name)) ? JNI_TRUE : JNI_FALSE;
 }
 
 void Java_org_citra_citra_1emu_NativeLibrary_run__Ljava_lang_String_2(JNIEnv* env,

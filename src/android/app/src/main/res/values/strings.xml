@@ -395,6 +395,9 @@
     <string name="frame_limit_slider_description">Specifies the percentage to limit emulation speed. With the default of 100% emulation will be limited to normal speed. Values higher or lower will increase or decrease the speed limit.</string>
     <string name="android_hide_images">Hide 3DS Images from Android</string>
     <string name="android_hide_images_description">Prevent 3DS camera, screenshot, and custom texture images from being indexed by Android and displayed in the gallery. Your device may need to be rebooted after changing this setting to take effect.</string>
+    <string name="font_profile">Font profile</string>
+    <string name="font_profile_description">Replace the 3DS system font with a font pack from the user folder. A profile is a folder such as fonts/MyFont/sysdata/shared_font.bin (a shared_font.bin, a .bcfnt or a .bcfnt.lz also works); add as many as you like and pick one here. Restart the game for the change to take effect.</string>
+    <string name="font_profile_system">Use the system font</string>
     <string name="turbo_limit">Turbo Speed Limit</string>
     <string name="turbo_limit_description">Emulation speed limit used while the turbo hotkey is active.</string>
     <string name="expand_to_cutout_area">Expand to Cutout Area</string>

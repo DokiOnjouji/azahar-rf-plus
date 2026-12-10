@@ -238,6 +238,18 @@ object NativeLibrary {
     external fun getPostProcessingShaders(): Array<String>
 
     /**
+     * Names of the font profiles (folders with 3DS shared font data) in the user directory, so a
+     * custom font can be picked without having to ship it with the app.
+     */
+    external fun getFontProfiles(): Array<String>
+
+    /** Name of the font profile that replaces the system font, or "" for the system font. */
+    external fun getSelectedFontProfile(): String
+
+    /** Select a font profile by name; "" goes back to the system font. */
+    external fun setFontProfile(name: String): Boolean
+
+    /**
      * Sets the folder libretro's shader pack is in (RetroArch shader presets), a path the native
      * side can read with plain file access.
      */

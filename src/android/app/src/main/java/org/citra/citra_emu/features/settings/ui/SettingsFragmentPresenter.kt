@@ -341,6 +341,21 @@ class SettingsFragmentPresenter(
                         BooleanSetting.ANDROID_HIDE_IMAGES.defaultValue
                     )
                 )
+                add(
+                    StringSingleChoiceSetting(
+                        editingSettings,
+                        null,
+                        R.string.font_profile,
+                        R.string.font_profile_description,
+                        arrayOf(
+                            settingsActivity.getString(R.string.font_profile_system),
+                            *NativeLibrary.getFontProfiles()
+                        ),
+                        arrayOf("", *NativeLibrary.getFontProfiles()),
+                        getValue = { NativeLibrary.getSelectedFontProfile() },
+                        setValue = { NativeLibrary.setFontProfile(it) }
+                    )
+                )
             }
         }
     }

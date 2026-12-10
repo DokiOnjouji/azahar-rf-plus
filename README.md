@@ -39,7 +39,29 @@ Games that are still encrypted can be played directly, without being decrypted b
   dumped from a real 3DS is needed.
 - Encrypted CIA files can be installed with **File -> Install CIA...** as long as their ticket
   contains the title key of the contents.
+- Images whose extended header still claims that `.code` is compressed while the code is stored
+  uncompressed (several re-packed dumps are like that) are loaded as they are instead of being
+  rejected.
 
 The AES keys and the title seeds are the ones Azahar already ships with (they are embedded in the
 binary, see `ENABLE_BUILTIN_KEYBLOB`), so no `aes_keys.txt` is required either. If a title cannot
 be decrypted, the emulator logs which key or seed is missing.
+
+## Custom fonts
+
+The 3DS system font can be replaced without touching the files the emulator keeps for itself. A font
+profile is a folder with 3DS shared font data, placed either in `<user folder>/fonts/<name>/` or
+directly in the user folder:
+
+```
+<user folder>/fonts/MyFont/sysdata/shared_font.bin   header + BCFNT, as dumped from a console
+<user folder>/fonts/MyFont/shared_font.bin           the same, without the sysdata level
+<user folder>/fonts/MyFont/font.bin                  a bare BCFNT (or LZ11 compressed BCFNT)
+<user folder>/fonts/MyFont/*.bcfnt                   a bare BCFNT
+<user folder>/fonts/MyFont/*.bcfnt.lz                an LZ11 compressed BCFNT
+```
+
+Any number of profiles can be added, and a new folder shows up in the list without rebuilding the
+app. Pick one in **Settings -> General -> Font profile** (the choice is remembered in
+`<user folder>/fonts/current.txt`), then restart the game. The selected profile is loaded instead of
+the system font; if it cannot be read, the emulator falls back to the system font and logs why.
