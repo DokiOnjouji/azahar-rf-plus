@@ -742,8 +742,23 @@ Loader::ResultStatus NCCHContainer::LoadSectionExeFS(const char* name, std::vect
                                    temp_buffer.data(), section.size);
                 }
 
+                // Some images keep the "code is compressed" bit of the exheader while storing the
+                // code decompressed (tools that decrypt or trim a game do not always clear it).
+                // Only decompress when the LZSS header is plausible, so those images still load.
+                const u32 decompressed_size = LZSS_GetDecompressedSize(temp_buffer);
+                constexpr u32 max_decompressed_size = 512 * 1024 * 1024;
+                if (decompressed_size <= temp_buffer.size() ||
+                    decompressed_size > max_decompressed_size) {
+                    LOG_WARNING(Service_FS,
+                                ".code is marked as compressed but has no LZSS header (decompressed "
+                                "size 0x{:X}, section size 0x{:X}), using it as is",
+                                decompressed_size, temp_buffer.size());
+                    buffer = std::move(temp_buffer);
+                    return Loader::ResultStatus::Success;
+                }
+
                 // Decompress .code section...
-                buffer.resize(LZSS_GetDecompressedSize(temp_buffer));
+                buffer.resize(decompressed_size);
                 if (!LZSS_Decompress(temp_buffer, buffer)) {
                     return Loader::ResultStatus::ErrorInvalidFormat;
                 }
