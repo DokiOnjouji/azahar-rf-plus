@@ -7,6 +7,7 @@
 #include "common/archives.h"
 #include "common/common_paths.h"
 #include "common/file_util.h"
+#include "common/font_profiles.h"
 #include "common/logging/log.h"
 #include "common/settings.h"
 #include "core/core.h"
@@ -209,6 +210,17 @@ static u32 DecompressLZ11(const u8* in, u8* out) {
 }
 
 bool Module::LoadSharedFont() {
+    // A user supplied font profile wins over the fonts that come from the system title, so that the
+    // system font can be replaced without touching the emulator's own files.
+    if (const auto font = FontProfiles::GetSelectedFontFile()) {
+        if (LoadSharedFontFromFile(*font)) {
+            LOG_INFO(Service_APT, "Loaded the shared font from the selected profile: {}", *font);
+            return true;
+        }
+        LOG_WARNING(Service_APT, "Could not use the selected font profile ({}), using the system font",
+                    *font);
+    }
+
     auto cfg = Service::CFG::GetModule(system);
     u8 font_region_code;
     switch (cfg->GetRegionValue(false)) {
@@ -291,6 +303,81 @@ bool Module::LoadLegacySharedFont() {
     }
 
     return false;
+}
+
+bool Module::LoadSharedFontFromFile(const std::string& path) {
+    FileUtil::IOFile file(path, "rb");
+    if (!file.IsOpen()) {
+        return false;
+    }
+
+    const u64 size = file.GetSize();
+    if (size < 4 || size > shared_font_mem->GetSize()) {
+        LOG_WARNING(Service_APT, "The font file {} has an unusable size ({})", path, size);
+        return false;
+    }
+
+    std::vector<u8> data(static_cast<std::size_t>(size));
+    if (file.ReadBytes(data.data(), data.size()) != data.size()) {
+        return false;
+    }
+
+    // The format APT hands out: the 0x80 byte header followed by the CFNT data.
+    if (data.size() > 0x80 && std::memcmp(data.data() + 0x80, "CFNT", 4) == 0) {
+        std::memcpy(shared_font_mem->GetPointer(), data.data(), data.size());
+        *shared_font_mem->GetPointer(0x83) = 'U'; // APT expects the magic "CFNU" in memory
+        return true;
+    }
+
+    struct {
+        u32_le status;
+        u32_le region;
+        u32_le decompressed_size;
+        INSERT_PADDING_WORDS(0x1D);
+    } shared_font_header{};
+    static_assert(sizeof(shared_font_header) == 0x80, "shared_font_header has incorrect size");
+
+    auto cfg = Service::CFG::GetModule(system);
+    switch (cfg->GetRegionValue(false)) {
+    case 4: // CHN
+        shared_font_header.region = 2;
+        break;
+    case 5: // KOR
+        shared_font_header.region = 3;
+        break;
+    case 6: // TWN
+        shared_font_header.region = 4;
+        break;
+    default: // JPN/EUR/USA
+        shared_font_header.region = 1;
+        break;
+    }
+    shared_font_header.status = 2; // successfully loaded
+
+    if (data[0] == 0x11) {
+        // LZ11 compressed BCFNT
+        shared_font_header.decompressed_size =
+            DecompressLZ11(data.data(), shared_font_mem->GetPointer(0x80));
+        if (shared_font_header.decompressed_size == 0) {
+            LOG_WARNING(Service_APT, "Could not decompress the font data in {}", path);
+            return false;
+        }
+    } else if (std::memcmp(data.data(), "CFNT", 4) == 0) {
+        if (data.size() + 0x80 > shared_font_mem->GetSize()) {
+            LOG_WARNING(Service_APT, "The font file {} does not fit in the shared font memory",
+                        path);
+            return false;
+        }
+        std::memcpy(shared_font_mem->GetPointer(0x80), data.data(), data.size());
+        shared_font_header.decompressed_size = static_cast<u32>(data.size());
+    } else {
+        LOG_WARNING(Service_APT, "The font file {} is not a BCFNT font", path);
+        return false;
+    }
+
+    std::memcpy(shared_font_mem->GetPointer(), &shared_font_header, sizeof(shared_font_header));
+    *shared_font_mem->GetPointer(0x83) = 'U'; // APT expects the magic "CFNU" in memory
+    return true;
 }
 
 void Module::APTInterface::GetSharedFont(Kernel::HLERequestContext& ctx) {

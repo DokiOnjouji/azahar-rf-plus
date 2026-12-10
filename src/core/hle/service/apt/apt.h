@@ -1085,6 +1085,8 @@ public:
 private:
     bool LoadSharedFont();
     bool LoadLegacySharedFont();
+    /// Loads a font file that a user supplied (see FontProfiles) into the shared font memory.
+    bool LoadSharedFontFromFile(const std::string& path);
 
     Core::System& system;
 
