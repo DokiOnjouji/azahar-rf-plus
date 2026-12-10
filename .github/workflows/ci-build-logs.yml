@@ -1,9 +1,9 @@
 name: ci-build-logs
 
-# Compiles the emulator on a GitHub runner and publishes the build log to the `ci-logs` branch.
-# It deliberately uses no marketplace actions and only plain git/cmake commands, so it also works
-# when the repository restricts which actions may run. The pushed log makes the result readable
-# without being logged in to GitHub. Delete this file once the CI story is settled.
+# Compiles the emulator on a GitHub runner and publishes the build log to the `ci-logs` branch,
+# so the result can be read without being logged in to GitHub. It deliberately uses no marketplace
+# actions and only plain git/cmake/ctest commands, so it also works if the repository restricts
+# which actions are allowed. Delete this file once the CI story is settled.
 
 on:
   push:
@@ -16,6 +16,7 @@ permissions:
 jobs:
   linux-x86_64:
     runs-on: ubuntu-latest
+    timeout-minutes: 180
     container:
       image: opensauce04/azahar-build-environment:latest
       options: -u 1001
@@ -25,61 +26,87 @@ jobs:
       CCACHE_SLOPPINESS: time_macros
       GITHUB_TOKEN: ${{ github.token }}
     steps:
+      - name: Heartbeat
+        run: |
+          mkdir -p /tmp/logs
+          {
+            echo "ref:  ${GITHUB_REF}"
+            echo "sha:  ${GITHUB_SHA}"
+            echo "date: $(date -u)"
+            echo "job started"
+          } | tee -a /tmp/logs/status.txt
+          git clone --depth 1 \
+            "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" logs-repo
+          cd logs-repo
+          git checkout -B ci-logs
+          mkdir -p ci-logs
+          cp /tmp/logs/status.txt ci-logs/status.txt
+          git config user.name "azahar-rf-plus ci"
+          git config user.email "ci@users.noreply.github.com"
+          git add -f ci-logs
+          git commit -m "CI heartbeat for ${GITHUB_SHA}"
+          git push -f origin ci-logs
+
       - name: Clone repository
         run: |
           git clone --recurse-submodules --shallow-submodules \
             --branch "${GITHUB_REF_NAME}" \
             "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" src
 
-      - name: Configure and build
+      - name: Configure
         run: |
           set -o pipefail
-          mkdir -p /tmp/logs
           cd src
-          {
-            echo "=== job info ==="
-            echo "ref:    ${GITHUB_REF}"
-            echo "sha:    ${GITHUB_SHA}"
-            echo "date:   $(date -u)"
-            echo "cc:     $(gcc --version | head -n 1)"
-            echo "cmake:  $(cmake --version | head -n 1)"
-            echo
-            echo "=== configure ==="
-            cmake -B build -G Ninja \
-              -DCMAKE_BUILD_TYPE=Release \
-              -DCMAKE_C_COMPILER_LAUNCHER=ccache \
-              -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
-              -DENABLE_ROOM_STANDALONE=OFF \
-              -DENABLE_DISCORD_RPC=ON
-            echo
-            echo "=== build ==="
-            cmake --build build
-            echo
-            echo "=== unit tests ==="
-            ctest --test-dir build -VV -C Release
-          } 2>&1 | tee /tmp/logs/build.log
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DENABLE_ROOM_STANDALONE=OFF \
+            -DENABLE_DISCORD_RPC=ON 2>&1 | tee /tmp/logs/configure.log
+
+      - name: Build core
+        run: |
+          set -o pipefail
+          cd src
+          cmake --build build --target citra_core 2>&1 | tee /tmp/logs/build-core.log
+
+      - name: Build everything
+        run: |
+          set -o pipefail
+          cd src
+          cmake --build build 2>&1 | tee /tmp/logs/build-all.log
+
+      - name: Run unit tests
+        run: |
+          set -o pipefail
+          cd src
+          ctest --test-dir build -VV -C Release 2>&1 | tee /tmp/logs/ctest.log
 
       - name: Publish log
         if: always()
         run: |
           mkdir -p /tmp/logs
-          if [ -f /tmp/logs/build.log ]; then
-            tail -n 4000 /tmp/logs/build.log > /tmp/logs/build-tail.log
-          else
-            echo "the build log was not written" > /tmp/logs/build-tail.log
-          fi
+          cd /tmp/logs
+          for f in configure build-core build-all ctest; do
+            if [ -f "$f.log" ]; then
+              tail -n 2000 "$f.log" > "tail-$f.log"
+            fi
+          done
+          cd /
+          rm -rf logs-repo
           git clone --depth 1 \
             "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" logs-repo
           cd logs-repo
           git checkout -B ci-logs
           mkdir -p ci-logs
-          cp /tmp/logs/build-tail.log ci-logs/build.log
-          cat > ci-logs/status.txt <<EOF
-          ref:  ${GITHUB_REF}
-          sha:  ${GITHUB_SHA}
-          job:  ${GITHUB_JOB}
-          date: $(date -u)
-          EOF
+          cp /tmp/logs/tail-*.log ci-logs/ || true
+          {
+            echo "ref:  ${GITHUB_REF}"
+            echo "sha:  ${GITHUB_SHA}"
+            echo "date: $(date -u)"
+            echo "job:  ${GITHUB_JOB}"
+            echo "status: finished (see the tail-*.log files)"
+          } > ci-logs/status.txt
           git config user.name "azahar-rf-plus ci"
           git config user.email "ci@users.noreply.github.com"
           git add -f ci-logs
