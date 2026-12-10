@@ -97,7 +97,7 @@ jobs:
         run: |
           set -o pipefail
           cd src
-          cmake --build build 2>&1 | tee "${LOG_DIR}/build-all-nogl.log"
+          cmake --build build -- -k 0 2>&1 | tee "${LOG_DIR}/build-all-nogl.log"
 
       - name: Publish final log
         if: always()

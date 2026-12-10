@@ -629,20 +629,23 @@ bool Instance::CreateDevice() {
         },
         vk::PhysicalDeviceFeatures2{
             .features{
+                // The members have to be given in the order they are declared in
+                // VkPhysicalDeviceFeatures, GCC rejects any other order for C++20 designated
+                // initializers.
                 .robustBufferAccess = features.robustBufferAccess,
                 .geometryShader = features.geometryShader,
                 .sampleRateShading = features.sampleRateShading,
                 .logicOp = features.logicOp,
                 .samplerAnisotropy = features.samplerAnisotropy,
-                .fragmentStoresAndAtomics = features.fragmentStoresAndAtomics,
-                .shaderStorageImageMultisample = features.shaderStorageImageMultisample,
-                .shaderClipDistance = features.shaderClipDistance,
                 // ETC1 textures kept in their blocks (Instance::GetEtcBlockTraits)
                 .textureCompressionETC2 = features.textureCompressionETC2,
 #ifdef CITRA_ENABLE_TRACE_MARKERS
                 // Measuring: how often the pixels of a render pass are shaded (GpuPassMeter)
                 .pipelineStatisticsQuery = features.pipelineStatisticsQuery,
 #endif
+                .fragmentStoresAndAtomics = features.fragmentStoresAndAtomics,
+                .shaderStorageImageMultisample = features.shaderStorageImageMultisample,
+                .shaderClipDistance = features.shaderClipDistance,
             },
         },
         vk::PhysicalDevicePortabilitySubsetFeaturesKHR{},
