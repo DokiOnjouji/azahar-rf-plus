@@ -5,6 +5,9 @@ name: android-apk
 #
 # Without an ANDROID_KEYSTORE_B64 secret the release build falls back to the debug keystore, which
 # is fine for sideloading the artifact.
+#
+# The build log is published to the `ci-logs-android` branch (see .ci/publish-ci-log.sh) so that
+# failures can be read without access to the Actions API.
 
 on:
   push:
@@ -12,7 +15,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: android-apk-${{ github.ref }}
@@ -27,6 +30,9 @@ jobs:
       CCACHE_COMPILERCHECK: content
       CCACHE_SLOPPINESS: time_macros
       TARGET: vanilla
+      LOG_DIR: /tmp/logs
+      CI_LOG_BRANCH: ci-logs-android
+      GITHUB_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -43,13 +49,20 @@ jobs:
             android-vanilla-
       - name: Install tools
         run: |
+          mkdir -p "${LOG_DIR}"
           sudo apt-get update -y
           sudo apt-get install -y ccache
       - name: Update Android SDK CMake version
         run: echo "y" | ${ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager "cmake;3.30.3"
       - name: Build
-        run: JAVA_HOME=$JAVA_HOME_17_X64 ./.ci/android.sh
+        run: |
+          set -o pipefail
+          JAVA_HOME=$JAVA_HOME_17_X64 ./.ci/android.sh 2>&1 | tee "${LOG_DIR}/android.log"
+      - name: Publish log
+        if: always()
+        run: bash .ci/publish-ci-log.sh android
       - name: Upload APK and AAB
+        if: success()
         uses: actions/upload-artifact@v7
         with:
           name: android-vanilla-${{ github.sha }}

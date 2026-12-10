@@ -9,6 +9,8 @@ set -eu
 
 STEP="${1:-unknown}"
 LOG_DIR="${LOG_DIR:-/tmp/logs}"
+# Each workflow publishes to its own branch, otherwise they would overwrite each other.
+LOG_BRANCH="${CI_LOG_BRANCH:-ci-logs}"
 
 : "${GITHUB_TOKEN:?GITHUB_TOKEN is required}"
 : "${GITHUB_REPOSITORY:?GITHUB_REPOSITORY is required}"
@@ -32,7 +34,7 @@ rm -rf "${repo}"
 git clone --depth 1 \
     "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "${repo}"
 cd "${repo}"
-git checkout -B ci-logs
+git checkout -B "${LOG_BRANCH}"
 mkdir -p ci-logs
 
 for log in "${LOG_DIR}"/*.log; do
@@ -51,4 +53,4 @@ git config user.name "azahar-rf-plus ci"
 git config user.email "ci@users.noreply.github.com"
 git add -f ci-logs
 git commit -m "CI log (${STEP}) for ${GITHUB_SHA}" || true
-git push -f origin ci-logs
+git push -f origin "${LOG_BRANCH}"
