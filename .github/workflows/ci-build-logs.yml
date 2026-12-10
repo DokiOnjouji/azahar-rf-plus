@@ -116,7 +116,7 @@ jobs:
         run: |
           set -o pipefail
           cd src
-          ctest --test-dir build -C Release 2>&1 | tee "${LOG_DIR}/ctest.log"
+          ctest --test-dir build -C Release --output-on-failure 2>&1 | tee "${LOG_DIR}/ctest.log"
 
       - name: Publish final log
         if: always()

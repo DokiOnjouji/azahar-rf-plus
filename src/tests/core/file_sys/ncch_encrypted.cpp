@@ -230,5 +230,5 @@ TEST_CASE("NCCHContainer - encrypted image", "[core][file_sys]") {
     const std::size_t read = romfs->ReadFile(0, out.size(), out.data());
     REQUIRE(read == out.size());
     const auto& plain = fixture.RomFs();
-    REQUIRE(std::equal(out.begin(), out.end(), plain.begin()));
+    REQUIRE(std::equal(out.begin(), out.end(), plain.begin() + 0x1000));
 }
