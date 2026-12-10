@@ -239,6 +239,14 @@ android {
             versionNameSuffix = "-googleplay"
             applicationId = "io.github.lime3ds.android"
         }
+        register("rfplus") {
+            dimension = "version"
+            versionNameSuffix = "-rfplus"
+            // The same app as the vanilla flavor, but under an application id of its own, so that it
+            // can be installed next to Azahar RF (and next to Azahar) instead of replacing it. Its
+            // name is in src/rfplus/res.
+            applicationId = "io.github.dokionjouji.azaharplus"
+        }
     }
 
     externalNativeBuild {

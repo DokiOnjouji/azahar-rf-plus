@@ -77,16 +77,12 @@ jobs:
           # The repository is cloned into $GITHUB_WORKSPACE/src, so from here the Gradle project
           # of the app is src/android (the repository's own src/ directory).
           cd src
-          apk=$(find src/android/app/build -type f -name '*.apk' 2>/dev/null | head -n 1)
-          if [ -z "${apk}" ]; then
+          mapfile -t apks < <(find src/android/app/build -type f -name '*.apk' 2>/dev/null | sort)
+          if [ "${#apks[@]}" -eq 0 ]; then
             echo "The build produced no APK, the build directory holds:"
             find src/android/app/build -maxdepth 3 -type d 2>/dev/null || true
             exit 1
           fi
-          apk=$(readlink -f "${apk}")
-          size=$(stat -c %s "${apk}")
-          sha256=$(sha256sum "${apk}" | cut -d' ' -f1)
-          echo "APK: ${apk} (${size} bytes, sha256 ${sha256})"
           rm -rf /tmp/apk-repo
           git clone --depth 1 \
             "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" /tmp/apk-repo
@@ -95,22 +91,35 @@ jobs:
           git rm -rf --cached . > /dev/null 2>&1 || true
           git rm -rf . > /dev/null 2>&1 || true
           mkdir -p apk
-          # Split the APK so that no single blob can exceed the GitHub file size limit; reassemble
-          # with: cat apk/azahar.apk.part* > azahar.apk
-          split -b 40M -d -a 2 "${apk}" /tmp/apk-part-
-          for part in /tmp/apk-part-*; do
-            cp "${part}" "apk/azahar.apk.part$(basename "${part}" | sed 's/.*-//')"
+          # Every flavor is published in its own folder. The APKs are split so that no single blob
+          # can exceed the GitHub file size limit; reassemble one with:
+          #   cat apk/<flavor>/azahar.apk.part* > azahar.apk
+          for apk in "${apks[@]}"; do
+            apk=$(readlink -f "${apk}")
+            name=$(basename "${apk}" .apk)
+            flavor=${name#app-}
+            flavor=${flavor%-release}
+            size=$(stat -c %s "${apk}")
+            sha256=$(sha256sum "${apk}" | cut -d' ' -f1)
+            echo "APK (${flavor}): ${apk} (${size} bytes, sha256 ${sha256})"
+            mkdir -p "apk/${flavor}"
+            rm -f /tmp/apk-part-*
+            split -b 40M -d -a 2 "${apk}" /tmp/apk-part-
+            for part in /tmp/apk-part-*; do
+              cp "${part}" "apk/${flavor}/azahar.apk.part$(basename "${part}" | sed 's/.*-//')"
+            done
+            {
+              echo "flavor: ${flavor}"
+              echo "sha:    ${GITHUB_SHA}"
+              echo "ref:    ${GITHUB_REF}"
+              echo "date:   $(date -u)"
+              echo "source: ${apk}"
+              echo "size:   ${size} bytes"
+              echo "sha256: ${sha256}"
+              echo "parts:  $(ls "apk/${flavor}" | grep -c part || true)"
+            } > "apk/${flavor}/info.txt"
           done
-          ls -l apk/
-          {
-            echo "sha:    ${GITHUB_SHA}"
-            echo "ref:    ${GITHUB_REF}"
-            echo "date:   $(date -u)"
-            echo "source: ${apk}"
-            echo "size:   ${size} bytes"
-            echo "sha256: ${sha256}"
-            echo "parts:  $(ls apk | wc -l)"
-          } > apk/info.txt
+          find apk -type f | sort
           git config user.name "azahar-rf-plus ci"
           git config user.email "ci@users.noreply.github.com"
           git add -f apk

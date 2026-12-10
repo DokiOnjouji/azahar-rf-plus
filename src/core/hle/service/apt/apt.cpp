@@ -322,8 +322,13 @@ bool Module::LoadSharedFontFromFile(const std::string& path) {
         return false;
     }
 
-    // The format APT hands out: the 0x80 byte header followed by the CFNT data.
-    if (data.size() > 0x80 && std::memcmp(data.data() + 0x80, "CFNT", 4) == 0) {
+    // The format APT hands out: the 0x80 byte header followed by the CFNT data. Fonts dumped from
+    // memory carry the "CFNU" magic instead, which is what the header below is built for.
+    const auto has_font_magic = [&data](std::size_t offset) {
+        return data.size() > offset + 4 && (std::memcmp(data.data() + offset, "CFNT", 4) == 0 ||
+                                            std::memcmp(data.data() + offset, "CFNU", 4) == 0);
+    };
+    if (has_font_magic(0x80)) {
         std::memcpy(shared_font_mem->GetPointer(), data.data(), data.size());
         *shared_font_mem->GetPointer(0x83) = 'U'; // APT expects the magic "CFNU" in memory
         return true;

@@ -8,6 +8,15 @@
 
 Builds are on the [Releases](https://github.com/rfandango/azahar-rf/releases) page. They come with a Vulkan driver for Adreno GPUs, based on Mesa's Turnip, and install next to Azahar.
 
+## Package names
+
+Two variants are built from this tree, and they can be installed next to each other:
+
+| Variant | Application id | App name |
+| --- | --- | --- |
+| `vanilla` | `io.github.rfandango.azahar` | Azahar RF |
+| `rfplus` | `io.github.dokionjouji.azaharplus` | Azahar RF+ |
+
 ## Built-in Mods
 
 Available per game from the **Mods** screen (long-press a game in the library).

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The rfplus flavor: the same app as the vanilla flavor under its own application id, so it
+         installs next to Azahar RF instead of replacing it (see build.gradle.kts). -->
+    <string name="app_name" translatable="false">Azahar RF+</string>
+</resources>
