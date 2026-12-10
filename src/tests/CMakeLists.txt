@@ -39,6 +39,9 @@ if (BSD STREQUAL "NetBSD")
 endif()
 
 target_link_libraries(tests PRIVATE citra_common citra_core video_core audio_core)
+# The NCCH encryption tests build encrypted images themselves, so they need Crypto++'s headers
+# (citra_core links it privately).
+target_link_libraries(tests PRIVATE cryptopp)
 target_link_libraries(tests PRIVATE ${PLATFORM_LIBRARIES} catch2 nihstro-headers Threads::Threads)
 
 if (ENABLE_LIBRETRO)
