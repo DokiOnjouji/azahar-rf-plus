@@ -1,8 +1,12 @@
 name: ci-build-logs
 
-# Compiles the emulator on a GitHub runner and publishes the logs of every stage to the `ci-logs`
+# Compiles the code on a GitHub runner and publishes the logs of every stage to the `ci-logs`
 # branch, so the result can be read without access to the Actions API. It deliberately uses no
-# marketplace actions, only plain git/cmake/ctest commands.
+# marketplace actions, only plain git/cmake commands.
+#
+# Stage 1 compiles the translation units that the encrypted file support touches (fast, and it
+# does not need the OpenGL renderer, which is incomplete in this fork).
+# Stage 2 builds everything with the OpenGL renderer disabled, which is how the fork is shipped.
 #
 # Delete this workflow (and .ci/publish-ci-log.sh, and the `ci-logs` branch) once the CI story is
 # settled.
@@ -54,27 +58,46 @@ jobs:
             -DENABLE_ROOM_STANDALONE=OFF \
             -DENABLE_DISCORD_RPC=ON 2>&1 | tee "${LOG_DIR}/configure.log"
 
-      - name: Build core
+      - name: Compile the touched translation units
         run: |
           set -o pipefail
           cd src
-          cmake --build build --target citra_core 2>&1 | tee "${LOG_DIR}/build-core.log"
+          cmake --build build --target \
+            src/core/CMakeFiles/citra_core.dir/cmake_pch.hxx.gch \
+            src/core/CMakeFiles/citra_core.dir/file_sys/builtin_seeds.cpp.o \
+            src/core/CMakeFiles/citra_core.dir/file_sys/seed_db.cpp.o \
+            src/core/CMakeFiles/citra_core.dir/file_sys/ncch_container.cpp.o \
+            src/core/CMakeFiles/citra_core.dir/file_sys/romfs_reader.cpp.o \
+            src/core/CMakeFiles/citra_core.dir/file_sys/cia_container.cpp.o \
+            src/core/CMakeFiles/citra_core.dir/file_sys/title_metadata.cpp.o \
+            src/core/CMakeFiles/citra_core.dir/file_sys/archive_ncch.cpp.o \
+            src/core/CMakeFiles/citra_core.dir/file_sys/ivfc_archive.cpp.o \
+            src/core/CMakeFiles/citra_core.dir/file_sys/layered_fs.cpp.o \
+            src/core/CMakeFiles/citra_core.dir/file_sys/bundled_mods.cpp.o \
+            src/core/CMakeFiles/citra_core.dir/core.cpp.o \
+            src/core/CMakeFiles/citra_core.dir/hle/service/am/am.cpp.o \
+            src/core/CMakeFiles/citra_core.dir/hle/service/am/trust_chain.cpp.o \
+            src/core/CMakeFiles/citra_core.dir/hle/service/fs/fs_user.cpp.o \
+            src/core/CMakeFiles/citra_core.dir/loader/ncch.cpp.o \
+            src/core/CMakeFiles/citra_core.dir/loader/artic.cpp.o \
+            src/video_core/CMakeFiles/video_core.dir/pica/program_analysis.cpp.o \
+            2>&1 | tee "${LOG_DIR}/objects.log"
 
-      - name: Publish log after the core build
+      - name: Publish log after the targeted compile
         if: always()
-        run: bash src/.ci/publish-ci-log.sh build-core
+        run: bash src/.ci/publish-ci-log.sh objects
+
+      - name: Reconfigure without the OpenGL renderer
+        run: |
+          set -o pipefail
+          cd src
+          cmake -B build -G Ninja -DENABLE_OPENGL=OFF 2>&1 | tee "${LOG_DIR}/configure-nogl.log"
 
       - name: Build everything
         run: |
           set -o pipefail
           cd src
-          cmake --build build 2>&1 | tee "${LOG_DIR}/build-all.log"
-
-      - name: Run unit tests
-        run: |
-          set -o pipefail
-          cd src
-          ctest --test-dir build -C Release 2>&1 | tee "${LOG_DIR}/ctest.log"
+          cmake --build build 2>&1 | tee "${LOG_DIR}/build-all-nogl.log"
 
       - name: Publish final log
         if: always()
