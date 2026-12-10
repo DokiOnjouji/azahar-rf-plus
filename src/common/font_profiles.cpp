@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cstring>
 #include <string_view>
 #include "common/file_util.h"
@@ -19,16 +20,23 @@ constexpr std::string_view kProfilesFolder = "fonts/";
 constexpr std::string_view kSelectionFile = "current.txt";
 
 // Files that are checked inside a profile folder before the folder is scanned for a font.
-constexpr std::array<std::string_view, 3> kFontFileNames = {"sysdata/shared_font.bin",
-                                                            "shared_font.bin", "font.bin"};
-// Extensions that count as a font when a profile uses a different file name.
-constexpr std::array<std::string_view, 2> kFontFileExtensions = {".bcfnt", ".bcfnt.lz"};
+constexpr std::array<std::string_view, 4> kFontFileNames = {"sysdata/shared_font.bin",
+                                                            "shared_font.bin", "font.bin",
+                                                            "fonts/shared_font.bin"};
+// Folders inside a profile that are searched when the profile does not have a font at its top.
+constexpr std::array<std::string_view, 3> kFontFolders = {"sysdata/", "fonts/", ""};
+// Extensions that count as a font.
+constexpr std::array<std::string_view, 4> kFontFileExtensions = {".bcfnt", ".bcfnt.lz", ".cfnt",
+                                                                 ".lz"};
+// A font file is bigger than this; smaller files in a profile folder are not fonts.
+constexpr u64 kSmallestFontFile = 0x4000;
 
-/// The user directory with a trailing separator, so paths can be concatenated directly.
+/// The user directory with a trailing separator, so paths can be concatenated directly. On Android
+/// the user directory is "/", because paths are resolved against the SAF folder the user picked.
 std::string UserDirectory() {
     std::string path = FileUtil::GetUserPath(FileUtil::UserPath::UserDir);
     if (path.empty()) {
-        return path;
+        return "/";
     }
     if (path.back() != '/' && path.back() != '\\') {
         path.push_back('/');
@@ -36,28 +44,54 @@ std::string UserDirectory() {
     return path;
 }
 
-/// A font file is the APT format (0x80 byte header followed by CFNT), a bare CFNT, or LZ11 data.
+bool EndsWith(std::string_view value, std::string_view suffix) {
+    return value.size() >= suffix.size() &&
+           value.compare(value.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+/// A font is the APT format (0x80 byte header followed by CFNT/CFNU), a bare BCFNT, or LZ11 data.
+/// A file that is large enough and named like a font is accepted as well: the loader reports why a
+/// file cannot be used, and being strict here would hide profiles that are actually fine.
 bool LooksLikeFont(const std::string& path) {
     FileUtil::IOFile file(path, "rb");
     if (!file.IsOpen()) {
         return false;
     }
+    const u64 size = file.GetSize();
     std::array<u8, 0x84> head{};
     const std::size_t read = file.ReadBytes(head.data(), head.size());
-    if (read < 4) {
+    if (read >= 4) {
+        // "CFNT" is the BCFNT magic; fonts dumped from memory carry "CFNU" instead.
+        if (std::memcmp(head.data(), "CFNT", 4) == 0 || std::memcmp(head.data(), "CFNU", 4) == 0) {
+            return true;
+        }
+        if (read >= 0x84 && (std::memcmp(head.data() + 0x80, "CFNT", 4) == 0 ||
+                             std::memcmp(head.data() + 0x80, "CFNU", 4) == 0)) {
+            return true;
+        }
+        // LZ11 compressed font data
+        if (head[0] == 0x11) {
+            return true;
+        }
+    }
+    if (size < kSmallestFontFile) {
         return false;
     }
-    if (std::memcmp(head.data(), "CFNT", 4) == 0) {
+    std::string lower = path;
+    std::transform(lower.begin(), lower.end(), lower.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (lower.find("font") != std::string::npos) {
         return true;
     }
-    if (read >= 0x84 && std::memcmp(head.data() + 0x80, "CFNT", 4) == 0) {
-        return true;
+    for (const auto extension : kFontFileExtensions) {
+        if (EndsWith(lower, extension)) {
+            return true;
+        }
     }
-    // LZ11 compressed font data
-    return head[0] == 0x11;
+    return false;
 }
 
-/// Font file of a profile folder (with a trailing separator), or an empty string.
+/// Font file of a folder (with a trailing separator), or an empty string.
 std::string FindFontFileIn(const std::string& directory) {
     for (const auto name : kFontFileNames) {
         const std::string candidate = directory + std::string(name);
@@ -66,47 +100,33 @@ std::string FindFontFileIn(const std::string& directory) {
         }
     }
 
-    std::string found;
-    u64 entries = 0;
-    FileUtil::ForeachDirectoryEntry(
-        &entries, directory, [&found](u64*, const std::string& dir, const std::string& name) {
-            if (!found.empty()) {
-                return false;
-            }
-            for (const auto extension : kFontFileExtensions) {
-                if (name.size() <= extension.size() ||
-                    name.compare(name.size() - extension.size(), extension.size(), extension) !=
-                        0) {
-                    continue;
+    for (const auto folder : kFontFolders) {
+        const std::string root = directory + std::string(folder);
+        std::string found;
+        u64 entries = 0;
+        FileUtil::ForeachDirectoryEntry(
+            &entries, root, [&found](u64*, const std::string& dir, const std::string& name) {
+                if (!found.empty()) {
+                    return false;
                 }
                 const std::string candidate = dir + name;
-                if (FileUtil::Exists(candidate) && LooksLikeFont(candidate)) {
+                if (!FileUtil::Exists(candidate) || FileUtil::IsDirectory(candidate)) {
+                    return true;
+                }
+                if (LooksLikeFont(candidate)) {
                     found = candidate;
                     return false;
                 }
-            }
-            return true;
-        });
-    return found;
-}
-
-/// Adds every folder directly inside root that holds a font to profiles.
-void ScanForProfiles(const std::string& root, std::vector<std::string>& profiles) {
-    if (root.empty() || !FileUtil::IsDirectory(root)) {
-        return;
-    }
-    u64 entries = 0;
-    FileUtil::ForeachDirectoryEntry(
-        &entries, root, [&profiles](u64*, const std::string& dir, const std::string& name) {
-            const std::string candidate = dir + name;
-            if (!FileUtil::IsDirectory(candidate)) {
                 return true;
-            }
-            if (!FindFontFileIn(candidate + "/").empty()) {
-                profiles.emplace_back(name);
-            }
-            return true;
-        });
+            });
+        if (!found.empty()) {
+            return found;
+        }
+        if (folder.empty()) {
+            break;
+        }
+    }
+    return {};
 }
 
 } // namespace
@@ -123,14 +143,35 @@ std::string GetSelectionFile() {
 
 std::vector<std::string> ListProfiles() {
     std::vector<std::string> profiles;
-    // <user directory>/fonts/<name>/ is the documented place, and the top level of the user
-    // directory is scanned as well so that packs that were dropped next to the emulator's folders
-    // keep working.
-    ScanForProfiles(GetProfilesDirectory(), profiles);
-    ScanForProfiles(UserDirectory(), profiles);
+
+    // Profiles are folders that hold a font, either in <user>/fonts/ or directly in the user
+    // directory (which is how existing font packs are laid out).
+    const auto scan = [&profiles](const std::string& root) {
+        if (root.empty() || !FileUtil::IsDirectory(root)) {
+            return;
+        }
+        u64 entries = 0;
+        FileUtil::ForeachDirectoryEntry(
+            &entries, root, [&profiles](u64*, const std::string& dir, const std::string& name) {
+                const std::string candidate = dir + name;
+                if (!FileUtil::IsDirectory(candidate)) {
+                    return true;
+                }
+                const std::string font = FindFontFileIn(candidate + "/");
+                if (!font.empty()) {
+                    LOG_INFO(Common_Filesystem, "Font profile '{}': {}", name, font);
+                    profiles.emplace_back(name);
+                }
+                return true;
+            });
+    };
+    scan(GetProfilesDirectory());
+    scan(UserDirectory());
 
     std::sort(profiles.begin(), profiles.end());
     profiles.erase(std::unique(profiles.begin(), profiles.end()), profiles.end());
+    LOG_INFO(Common_Filesystem, "Found {} font profile(s) in '{}'", profiles.size(),
+             UserDirectory());
     return profiles;
 }
 
@@ -139,7 +180,8 @@ std::string GetProfileDirectory(const std::string& name) {
         return {};
     }
 
-    const std::string candidates[] = {GetProfilesDirectory() + name + "/", UserDirectory() + name + "/"};
+    const std::string candidates[] = {GetProfilesDirectory() + name + "/",
+                                      UserDirectory() + name + "/"};
     for (const auto& candidate : candidates) {
         if (!FileUtil::IsDirectory(candidate)) {
             continue;
@@ -197,6 +239,7 @@ bool SetSelectedProfile(const std::string& name) {
         LOG_ERROR(Common_Filesystem, "Could not write the font profile selection to {}", path);
         return false;
     }
+    LOG_INFO(Common_Filesystem, "Font profile set to '{}'", name);
     return file.WriteBytes(name.data(), name.size()) == name.size();
 }
 
@@ -205,7 +248,12 @@ std::optional<std::string> GetSelectedFontFile() {
     if (selected.empty()) {
         return std::nullopt;
     }
-    return GetProfileFontFile(selected);
+    auto font = GetProfileFontFile(selected);
+    if (!font) {
+        LOG_WARNING(Common_Filesystem, "The selected font profile '{}' has no usable font file",
+                    selected);
+    }
+    return font;
 }
 
 } // namespace FontProfiles
