@@ -47,6 +47,15 @@ class DirectRomFSReader : public RomFSReader {
 public:
     DirectRomFSReader(std::unique_ptr<FileUtil::IOFileBase>&& file) : file(std::move(file)) {}
 
+    // Creates a reader for a RomFS whose data is encrypted (AES-CTR). crypto_offset is the offset
+    // of the start of the data, in the CTR stream that starts at the beginning of the RomFS
+    // partition of the NCCH.
+    DirectRomFSReader(std::unique_ptr<FileUtil::IOFileBase>&& file,
+                      const std::array<u8, 16>& key, const std::array<u8, 16>& ctr,
+                      std::size_t crypto_offset)
+        : is_encrypted(true), file(std::move(file)), key(key), ctr(ctr),
+          crypto_offset(crypto_offset) {}
+
     ~DirectRomFSReader() override = default;
 
     std::size_t GetSize() const override {
@@ -60,7 +69,11 @@ public:
     bool CacheReady(std::size_t file_offset, std::size_t length) override;
 
 private:
+    bool is_encrypted = false;
     std::unique_ptr<FileUtil::IOFileBase> file;
+    std::array<u8, 16> key{};
+    std::array<u8, 16> ctr{};
+    u64 crypto_offset = 0;
 
     // Total cache size: 128KB
     static constexpr std::size_t cache_line_size = (1 << 13); // About 8KB
@@ -82,7 +95,11 @@ private:
     template <class Archive>
     void serialize(Archive& ar, const unsigned int) {
         ar& boost::serialization::base_object<RomFSReader>(*this);
+        ar & is_encrypted;
         ar & file;
+        ar & key;
+        ar & ctr;
+        ar & crypto_offset;
     }
     friend class boost::serialization::access;
 };

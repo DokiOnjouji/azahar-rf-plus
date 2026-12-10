@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <memory>
 #include <string>
@@ -389,6 +390,21 @@ public:
     ExHeader_Header exheader_header;
 
 private:
+    /**
+     * Derives the AES keys and the CTR values used to decrypt the sections of an encrypted NCCH.
+     * @return false if the keys or the seed required to decrypt this NCCH are missing
+     */
+    bool DetermineCryptoKeys();
+
+    /**
+     * Decrypts a chunk of an encrypted NCCH section.
+     * @param key Normal key of the section
+     * @param ctr Initial counter of the section
+     * @param stream_offset Offset of the chunk in the section's CTR stream
+     */
+    static void DecryptSection(const std::array<u8, 16>& key, const std::array<u8, 16>& ctr,
+                               std::size_t stream_offset, u8* data, std::size_t length);
+
     bool has_header = false;
     bool has_exheader = false;
     bool has_exefs = false;
@@ -401,6 +417,17 @@ private:
     bool is_tainted = false; // Are there parts of this container being overridden?
     bool is_loaded = false;
     bool is_compressed = false;
+
+    bool is_encrypted = false;
+    // The ExeFS was replaced by an already decrypted split-off file, so its sections must not be
+    // decrypted again.
+    bool exefs_from_override = false;
+    // Keys used to decrypt the encrypted sections of the NCCH
+    std::array<u8, 16> primary_key{};   // exheader, ExeFS header, icon and banner sections
+    std::array<u8, 16> secondary_key{}; // .code section and RomFS
+    std::array<u8, 16> exheader_ctr{};
+    std::array<u8, 16> exefs_ctr{};
+    std::array<u8, 16> romfs_ctr{};
 
     u32 partition = 0;
 

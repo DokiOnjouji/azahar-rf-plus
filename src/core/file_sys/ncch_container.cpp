@@ -2,8 +2,10 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#include <algorithm>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <sstream>
 #include <cryptopp/aes.h>
@@ -39,6 +41,11 @@ u64 GetModId(u64 program_id) {
 }
 
 namespace {
+
+// The AES key slots of the emulated console are global state, and NCCH containers can be loaded
+// from several threads (the emulation thread, plus the game list thread when it reads an icon).
+// Each container keeps its own copy of the keys, so only the derivation has to be serialized.
+std::mutex crypto_key_mutex;
 
 /// Enabled managed external mod folders for a game: (mod_id, full directory path with trailing '/')
 std::vector<std::pair<std::string, std::string>> GetEnabledExternalModDirs(u64 program_id) {
@@ -263,6 +270,144 @@ Loader::ResultStatus NCCHContainer::OpenFile(const std::string& filepath_, u32 n
     return Loader::ResultStatus::Success;
 }
 
+bool NCCHContainer::DetermineCryptoKeys() {
+    std::scoped_lock lock{crypto_key_mutex};
+
+    is_encrypted = true;
+
+    bool keys_available = true;
+
+    // Find primary and secondary keys
+    if (ncch_header.fixed_key) {
+        LOG_DEBUG(Service_FS, "Fixed-key crypto");
+        primary_key.fill(0);
+        secondary_key.fill(0);
+    } else {
+        using namespace HW::AES;
+        InitKeys();
+        std::array<u8, 16> key_y_primary{}, key_y_secondary{};
+
+        std::copy(ncch_header.signature, ncch_header.signature + key_y_primary.size(),
+                  key_y_primary.begin());
+
+        if (!ncch_header.seed_crypto) {
+            key_y_secondary = key_y_primary;
+        } else {
+            auto opt{GetSeed(ncch_header.program_id)};
+            if (!opt.has_value()) {
+                LOG_ERROR(Service_FS, "Seed for program {:016X} not found",
+                          ncch_header.program_id);
+                keys_available = false;
+            } else {
+                auto seed{*opt};
+                std::array<u8, 32> input;
+                std::memcpy(input.data(), key_y_primary.data(), key_y_primary.size());
+                std::memcpy(input.data() + key_y_primary.size(), seed.data(), seed.size());
+                CryptoPP::SHA256 sha;
+                std::array<u8, CryptoPP::SHA256::DIGESTSIZE> hash;
+                sha.CalculateDigest(hash.data(), input.data(), input.size());
+                std::memcpy(key_y_secondary.data(), hash.data(), key_y_secondary.size());
+            }
+        }
+
+        SetKeyY(KeySlotID::NCCHSecure1, key_y_primary);
+        if (!IsNormalKeyAvailable(KeySlotID::NCCHSecure1)) {
+            LOG_ERROR(Service_FS, "Secure1 KeyX missing");
+            keys_available = false;
+        }
+        primary_key = GetNormalKey(KeySlotID::NCCHSecure1);
+
+        switch (ncch_header.secondary_key_slot) {
+        case 0:
+            LOG_DEBUG(Service_FS, "Secure1 crypto");
+            SetKeyY(KeySlotID::NCCHSecure1, key_y_secondary);
+            if (!IsNormalKeyAvailable(KeySlotID::NCCHSecure1)) {
+                LOG_ERROR(Service_FS, "Secure1 KeyX missing");
+                keys_available = false;
+            }
+            secondary_key = GetNormalKey(KeySlotID::NCCHSecure1);
+            break;
+        case 1:
+            LOG_DEBUG(Service_FS, "Secure2 crypto");
+            SetKeyY(KeySlotID::NCCHSecure2, key_y_secondary);
+            if (!IsNormalKeyAvailable(KeySlotID::NCCHSecure2)) {
+                LOG_ERROR(Service_FS, "Secure2 KeyX missing");
+                keys_available = false;
+            }
+            secondary_key = GetNormalKey(KeySlotID::NCCHSecure2);
+            break;
+        case 10:
+            LOG_DEBUG(Service_FS, "Secure3 crypto");
+            SetKeyY(KeySlotID::NCCHSecure3, key_y_secondary);
+            if (!IsNormalKeyAvailable(KeySlotID::NCCHSecure3)) {
+                LOG_ERROR(Service_FS, "Secure3 KeyX missing");
+                keys_available = false;
+            }
+            secondary_key = GetNormalKey(KeySlotID::NCCHSecure3);
+            break;
+        case 11:
+            LOG_DEBUG(Service_FS, "Secure4 crypto");
+            SetKeyY(KeySlotID::NCCHSecure4, key_y_secondary);
+            if (!IsNormalKeyAvailable(KeySlotID::NCCHSecure4)) {
+                LOG_ERROR(Service_FS, "Secure4 KeyX missing");
+                keys_available = false;
+            }
+            secondary_key = GetNormalKey(KeySlotID::NCCHSecure4);
+            break;
+        }
+    }
+
+    // Find CTR for each section
+    // Written with reference to
+    // https://github.com/d0k3/GodMode9/blob/99af6a73be48fa7872649aaa7456136da0df7938/arm9/source/game/ncch.c#L34-L52
+    if (ncch_header.version == 0 || ncch_header.version == 2) {
+        // In this version, CTR for each section is a magic number prefixed by partition ID
+        // (reverse order)
+        std::reverse_copy(ncch_header.partition_id, ncch_header.partition_id + 8,
+                          exheader_ctr.begin());
+        exefs_ctr = romfs_ctr = exheader_ctr;
+        exheader_ctr[8] = 1;
+        exefs_ctr[8] = 2;
+        romfs_ctr[8] = 3;
+    } else if (ncch_header.version == 1) {
+        // In this version, CTR for each section is the section offset prefixed by partition
+        // ID, as if the entire NCCH image is encrypted using a single CTR stream.
+        std::copy(ncch_header.partition_id, ncch_header.partition_id + 8, exheader_ctr.begin());
+        exefs_ctr = romfs_ctr = exheader_ctr;
+        auto u32ToBEArray = [](u32 value) -> std::array<u8, 4> {
+            return std::array<u8, 4>{
+                static_cast<u8>(value >> 24),
+                static_cast<u8>((value >> 16) & 0xFF),
+                static_cast<u8>((value >> 8) & 0xFF),
+                static_cast<u8>(value & 0xFF),
+            };
+        };
+        auto offset_exheader = u32ToBEArray(0x200); // exheader offset
+        auto offset_exefs = u32ToBEArray(ncch_header.exefs_offset * kBlockSize);
+        auto offset_romfs = u32ToBEArray(ncch_header.romfs_offset * kBlockSize);
+        std::copy(offset_exheader.begin(), offset_exheader.end(), exheader_ctr.begin() + 12);
+        std::copy(offset_exefs.begin(), offset_exefs.end(), exefs_ctr.begin() + 12);
+        std::copy(offset_romfs.begin(), offset_romfs.end(), romfs_ctr.begin() + 12);
+    } else {
+        LOG_ERROR(Service_FS, "Unknown NCCH version {}", ncch_header.version);
+        keys_available = false;
+    }
+
+    return keys_available;
+}
+
+void NCCHContainer::DecryptSection(const std::array<u8, 16>& key, const std::array<u8, 16>& ctr,
+                                   std::size_t stream_offset, u8* data, std::size_t length) {
+    if (length == 0) {
+        return;
+    }
+    CryptoPP::CTR_Mode<CryptoPP::AES>::Decryption d(key.data(), key.size(), ctr.data());
+    if (stream_offset != 0) {
+        d.Seek(stream_offset);
+    }
+    d.ProcessData(data, data, length);
+}
+
 Loader::ResultStatus NCCHContainer::LoadHeader() {
     if (has_header) {
         return Loader::ResultStatus::Success;
@@ -302,11 +447,6 @@ Loader::ResultStatus NCCHContainer::LoadHeader() {
 
     LOG_DEBUG(Service_FS, "NCCH type: {}", file->GetType().to_string());
 
-    if (!ncch_header.no_crypto) {
-        // Encrypted NCCH are not supported
-        return Loader::ResultStatus::ErrorEncrypted;
-    }
-
     has_header = true;
     return Loader::ResultStatus::Success;
 }
@@ -327,15 +467,18 @@ Loader::ResultStatus NCCHContainer::Load() {
             return header_res;
         }
 
+        bool keys_available = true;
+        if (!ncch_header.no_crypto) {
+            keys_available = DetermineCryptoKeys();
+        } else {
+            LOG_DEBUG(Service_FS, "No crypto");
+            is_encrypted = false;
+        }
+
         if (ncch_header.content_size == file->GetSize()) {
             // The NCCH is a proto version, which does not use media size units
             is_proto = true;
             block_size = 1;
-        }
-
-        if (!ncch_header.no_crypto) {
-            // Encrypted NCCH are not supported
-            return Loader::ResultStatus::ErrorEncrypted;
         }
 
         // System archives and DLC don't have an extended header but have RomFS
@@ -349,6 +492,25 @@ Loader::ResultStatus NCCHContainer::Load() {
             file->Seek(sizeof(NCCH_Header), SEEK_SET);
             if (!read_exheader(file.get())) {
                 return Loader::ResultStatus::Error;
+            }
+
+            if (is_encrypted) {
+                // This ID check is masked to low 32-bit as a toleration to ill-formed ROM created
+                // by merging games and its updates.
+                if ((exheader_header.system_info.jump_id & 0xFFFFFFFF) ==
+                    (ncch_header.program_id & 0xFFFFFFFF)) {
+                    LOG_WARNING(Service_FS, "NCCH is marked as encrypted but with decrypted "
+                                            "exheader. Force no crypto scheme.");
+                    is_encrypted = false;
+                } else {
+                    if (!keys_available) {
+                        LOG_ERROR(Service_FS, "Failed to decrypt {}", filepath);
+                        return Loader::ResultStatus::ErrorEncrypted;
+                    }
+                    DecryptSection(primary_key, exheader_ctr, 0,
+                                   reinterpret_cast<u8*>(&exheader_header),
+                                   sizeof(exheader_header));
+                }
             }
 
             const auto mods_path =
@@ -411,6 +573,12 @@ Loader::ResultStatus NCCHContainer::Load() {
             has_exheader = true;
         }
 
+        if (is_encrypted && !keys_available) {
+            LOG_ERROR(Service_FS, "Failed to decrypt {}, the required keys or seed are missing",
+                      filepath);
+            return Loader::ResultStatus::ErrorEncrypted;
+        }
+
         // DLC can have an ExeFS and a RomFS but no extended header
         if (ncch_header.exefs_size) {
             u32 exefs_offset = ncch_header.exefs_offset * block_size;
@@ -425,6 +593,11 @@ Loader::ResultStatus NCCHContainer::Load() {
             if (exefs_file->ReadAtBytes(&exefs_header, sizeof(ExeFs_Header), 0) !=
                 sizeof(ExeFs_Header))
                 return Loader::ResultStatus::Error;
+
+            if (is_encrypted) {
+                DecryptSection(primary_key, exefs_ctr, 0,
+                               reinterpret_cast<u8*>(&exefs_header), sizeof(exefs_header));
+            }
 
             has_exefs = true;
         }
@@ -460,6 +633,8 @@ Loader::ResultStatus NCCHContainer::LoadOverrides() {
             LOG_DEBUG(Service_FS, "Loading ExeFS section from {}", exefs_override);
             is_tainted = true;
             has_exefs = true;
+            // The split-off ExeFS is already decrypted, don't decrypt its sections again.
+            exefs_from_override = true;
         } else {
             exefs_file = file->OpenCopy();
         }
@@ -546,6 +721,13 @@ Loader::ResultStatus NCCHContainer::LoadSectionExeFS(const char* name, std::vect
                 is_proto ? section.offset : (section.offset + sizeof(ExeFs_Header));
             exefs_file->Seek(section_offset, SEEK_SET);
 
+            std::array<u8, 16> key;
+            if (strcmp(section.name, "icon") == 0 || strcmp(section.name, "banner") == 0) {
+                key = primary_key;
+            } else {
+                key = secondary_key;
+            }
+
             size_t section_size = is_proto ? Common::AlignUp(section.size, 0x10) : section.size;
 
             if (strcmp(section.name, ".code") == 0 && is_compressed) {
@@ -554,6 +736,11 @@ Loader::ResultStatus NCCHContainer::LoadSectionExeFS(const char* name, std::vect
                 if (exefs_file->ReadBytes(temp_buffer.data(), temp_buffer.size()) !=
                     temp_buffer.size())
                     return Loader::ResultStatus::Error;
+
+                if (is_encrypted && !exefs_from_override) {
+                    DecryptSection(key, exefs_ctr, static_cast<std::size_t>(section_offset),
+                                   temp_buffer.data(), section.size);
+                }
 
                 // Decompress .code section...
                 buffer.resize(LZSS_GetDecompressedSize(temp_buffer));
@@ -565,6 +752,10 @@ Loader::ResultStatus NCCHContainer::LoadSectionExeFS(const char* name, std::vect
                 buffer.resize(section_size);
                 if (exefs_file->ReadBytes(buffer.data(), section_size) != section_size)
                     return Loader::ResultStatus::Error;
+                if (is_encrypted && !exefs_from_override) {
+                    DecryptSection(key, exefs_ctr, static_cast<std::size_t>(section_offset),
+                                   buffer.data(), section.size);
+                }
             }
 
             return Loader::ResultStatus::Success;
@@ -782,9 +973,17 @@ Loader::ResultStatus NCCHContainer::ReadRomFS(std::shared_ptr<RomFSReader>& romf
     if (!romfs_file_inner->IsOpen())
         return Loader::ResultStatus::Error;
 
-    std::shared_ptr<RomFSReader> direct_romfs =
-        std::make_shared<DirectRomFSReader>(std::make_unique<FileUtil::SubIOFile>(
-            std::move(romfs_file_inner), romfs_offset, romfs_size));
+    std::shared_ptr<RomFSReader> direct_romfs;
+    auto romfs_sub_file = std::make_unique<FileUtil::SubIOFile>(std::move(romfs_file_inner),
+                                                                romfs_offset, romfs_size);
+    if (is_encrypted) {
+        // The RomFS data starts 0x1000 bytes into the RomFS partition of the NCCH, while the
+        // section's CTR stream starts at the beginning of the partition.
+        direct_romfs = std::make_shared<DirectRomFSReader>(std::move(romfs_sub_file),
+                                                           secondary_key, romfs_ctr, 0x1000);
+    } else {
+        direct_romfs = std::make_shared<DirectRomFSReader>(std::move(romfs_sub_file));
+    }
 
     std::shared_ptr<RomFSReader> current_romfs = std::move(direct_romfs);
     if (!is_proto && use_layered_fs) {

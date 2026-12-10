@@ -270,6 +270,14 @@ public:
 
     void AuthorizeDecryptionFromHLE();
 
+    /// Allows the installation of encrypted contents for an install that was started by the
+    /// frontend from a file picked by the user. The contents can only be decrypted if the ticket
+    /// of the CIA contains their title key, so this does not allow decrypting CDN contents that
+    /// the user does not own.
+    void AuthorizeDecryptionFromFrontend() {
+        decryption_authorized = true;
+    }
+
     bool SignatureChecksEnabed() const {
         return do_signature_checks;
     }

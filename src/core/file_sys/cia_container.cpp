@@ -2,7 +2,11 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#include <algorithm>
+#include <cryptopp/aes.h>
+#include <cryptopp/modes.h>
 #include <cryptopp/sha.h>
+#include <fmt/format.h>
 #include "common/alignment.h"
 #include "common/file_derived.h"
 #include "common/file_util.h"
@@ -305,17 +309,113 @@ std::unique_ptr<FileUtil::IOFileBase> CIAContainer::GetContentFile(std::size_t i
         LOG_ERROR(Service_FS, "missing cia_io_file");
         return std::make_unique<FileUtil::NullIOFile>();
     }
-    if (cia_tmd.HasEncryptedContent(&cia_header)) {
-        LOG_ERROR(Service_FS, "not supported for encrypted CIA files");
-        return std::make_unique<FileUtil::NullIOFile>();
-    }
     u64 size = GetContentSize(index);
     u64 offset = GetContentOffset(index);
     if (!size) {
         LOG_ERROR(Service_FS, "index {} not found", index);
         return std::make_unique<FileUtil::NullIOFile>();
     }
+    if (cia_tmd.HasEncryptedContent(&cia_header)) {
+        return GetDecryptedContentFile(index, size, offset);
+    }
     return std::make_unique<FileUtil::SubIOFile>(cia_io_file->OpenCopy(), offset, size);
+}
+
+std::unique_ptr<FileUtil::IOFileBase> CIAContainer::GetDecryptedContentFile(
+    std::size_t index, u64 size, u64 offset) const {
+    const auto title_key = GetTicket().GetTitleKey();
+    if (!title_key.has_value()) {
+        LOG_ERROR(Service_FS, "Could not read the title key from the ticket, the encrypted "
+                              "content {} of title {:016X} cannot be decrypted",
+                  index, cia_tmd.GetTitleID());
+        return std::make_unique<FileUtil::NullIOFile>();
+    }
+
+    // Contents are encrypted with AES-CBC, using the content's IV from the TMD. The decrypted
+    // contents are kept in a private cache folder so that they only have to be decrypted once.
+    // The NCCH sections inside the content are still encrypted at this point, they are decrypted
+    // on demand when the content is read.
+    const std::string cache_path =
+        fmt::format("{}dec/{:016X}.{}.{:08X}.{:X}.dec",
+                    FileUtil::GetUserPath(FileUtil::UserPath::UserDir), cia_tmd.GetTitleID(),
+                    index, cia_tmd.GetContentIDByIndex(index), size);
+
+    if (FileUtil::Exists(cache_path)) {
+        return std::make_unique<FileUtil::IOFile>(cache_path, "rb");
+    }
+
+    const std::string tmp_path = cache_path + ".tmp";
+    if (!FileUtil::CreateFullPath(tmp_path)) {
+        LOG_ERROR(Service_FS, "Failed to create the path of {}", tmp_path);
+        return std::make_unique<FileUtil::NullIOFile>();
+    }
+    FileUtil::Delete(tmp_path);
+
+    const auto ctr = cia_tmd.GetContentCTRByIndex(index);
+    CryptoPP::CBC_Mode<CryptoPP::AES>::Decryption decryption;
+    decryption.SetKeyWithIV(title_key->data(), title_key->size(), ctr.data());
+
+    // The decrypted content is compressed, as it is only a cache.
+    std::array<u8, 4> magic = {'N', 'C', 'C', 'H'};
+    {
+        std::unique_ptr<FileUtil::IOFileBase> cache_file =
+            std::make_unique<FileUtil::IOFile>(tmp_path, "wb");
+        if (!cache_file->IsOpen()) {
+            LOG_ERROR(Service_FS, "Failed to open {} for writing", tmp_path);
+            return std::make_unique<FileUtil::NullIOFile>();
+        }
+        cache_file = std::make_unique<FileUtil::Z3DSWriteIOFile>(
+            std::move(cache_file), magic, FileUtil::Z3DSWriteIOFile::DEFAULT_FRAME_SIZE);
+
+        constexpr std::size_t chunk_size = 0x100000; // Multiple of the AES block size
+        std::vector<u8> buffer(chunk_size);
+        u64 decrypted = 0;
+        bool failed = false;
+        while (decrypted < size) {
+            const std::size_t to_read =
+                static_cast<std::size_t>(std::min<u64>(size - decrypted, buffer.size()));
+            const std::size_t read =
+                cia_io_file->ReadAtBytes(buffer.data(), to_read, offset + decrypted);
+            if (read == 0) {
+                LOG_ERROR(Service_FS, "Failed to read the encrypted content {} at 0x{:X}", index,
+                          decrypted);
+                failed = true;
+                break;
+            }
+            // CBC decryption requires whole blocks. Contents are block aligned, but be defensive
+            // and only decrypt the complete blocks of the chunk that was read.
+            const std::size_t decryptable = read & ~static_cast<std::size_t>(0xF);
+            if (decryptable != 0) {
+                decryption.ProcessData(buffer.data(), buffer.data(), decryptable);
+            }
+            if (decryptable != read) {
+                LOG_WARNING(Service_FS, "Content {} is not block aligned at 0x{:X}, the last {} "
+                                        "bytes are left untouched",
+                            index, decrypted, read - decryptable);
+            }
+            if (cache_file->WriteBytes(buffer.data(), read) != read) {
+                LOG_ERROR(Service_FS, "Failed to write the decrypted content {} to {}", index,
+                          tmp_path);
+                failed = true;
+                break;
+            }
+            decrypted += read;
+        }
+
+        if (failed) {
+            cache_file.reset();
+            FileUtil::Delete(tmp_path);
+            return std::make_unique<FileUtil::NullIOFile>();
+        }
+    }
+
+    if (!FileUtil::Rename(tmp_path, cache_path)) {
+        LOG_ERROR(Service_FS, "Failed to rename {} to {}", tmp_path, cache_path);
+        FileUtil::Delete(tmp_path);
+        return std::make_unique<FileUtil::NullIOFile>();
+    }
+
+    return std::make_unique<FileUtil::IOFile>(cache_path, "rb");
 }
 
 void CIAContainer::Print() const {

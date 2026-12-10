@@ -1508,8 +1508,16 @@ InstallStatus InstallCIA(const std::string& path,
                 Service::AM::GetTitleMediaType(container.GetTitleMetadata().GetTitleID()));
 
             if (container.GetTitleMetadata().HasEncryptedContent(container.GetHeader())) {
-                LOG_ERROR(Service_AM, "File {} is encrypted! Aborting...", path);
-                return InstallStatus::ErrorEncrypted;
+                // Encrypted CIAs can be installed as long as their ticket contains the title key
+                // that is needed to decrypt the contents.
+                if (!container.GetTicket().GetTitleKey().has_value()) {
+                    LOG_ERROR(Service_AM,
+                              "File {} is encrypted and its ticket has no title key! Aborting...",
+                              path);
+                    return InstallStatus::ErrorEncrypted;
+                }
+                LOG_INFO(Service_AM, "Installing encrypted CIA {}.", path);
+                installFile.AuthorizeDecryptionFromFrontend();
             }
 
             std::vector<u8> buffer;
@@ -1629,7 +1637,11 @@ InstallStatus CheckCIAToInstall(const std::string& path, bool& is_compressed, bo
         in_file->Seek(0, SEEK_SET);
         const FileSys::TitleMetadata& tmd = container.GetTitleMetadata();
 
-        if (tmd.HasEncryptedContent(container.GetHeader())) {
+        const bool title_key_available = container.GetTicket().GetTitleKey().has_value();
+
+        // Encrypted CIAs can be installed if their ticket contains the title key that is needed
+        // to decrypt the contents.
+        if (tmd.HasEncryptedContent(container.GetHeader()) && !title_key_available) {
             return InstallStatus::ErrorEncrypted;
         }
 
@@ -1643,7 +1655,7 @@ InstallStatus CheckCIAToInstall(const std::string& path, bool& is_compressed, bo
             if (ncch.magic != FileUtil::MakeMagic('N', 'C', 'C', 'H')) {
                 return InstallStatus::ErrorInvalid;
             }
-            if (!ncch.no_crypto) {
+            if (!ncch.no_crypto && !title_key_available) {
                 return InstallStatus::ErrorEncrypted;
             }
         }

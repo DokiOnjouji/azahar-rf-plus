@@ -5,6 +5,7 @@
 #include <fmt/format.h>
 #include "common/file_util.h"
 #include "common/logging/log.h"
+#include "core/file_sys/builtin_seeds.h"
 #include "core/file_sys/seed_db.h"
 
 namespace FileSys {
@@ -138,14 +139,15 @@ bool AddSeed(const Seed& seed) {
 
 std::optional<Seed::Data> GetSeed(u64 title_id) {
     SeedDB db;
-    if (!db.Load()) {
-        return std::nullopt;
+    if (db.Load()) {
+        const auto found_seed_iter{db.FindSeedByTitleID(title_id)};
+        if (found_seed_iter != db.seeds.end()) {
+            return found_seed_iter->data;
+        }
     }
-    const auto found_seed_iter{db.FindSeedByTitleID(title_id)};
-    if (found_seed_iter != db.seeds.end()) {
-        return found_seed_iter->data;
-    }
-    return std::nullopt;
+    // Fall back to the seeds that are built into the emulator, so that seed crypto titles can be
+    // decrypted without a seeddb.bin dumped from a real console.
+    return GetBuiltInSeed(title_id);
 }
 
 bool DeleteSeed(u64 title_id) {
@@ -164,11 +166,16 @@ bool DeleteSeed(u64 title_id) {
 }
 
 u32 GetSeedCount() {
+    std::size_t count = GetBuiltInSeedCount();
     SeedDB db;
-    if (!db.Load()) {
-        return 0;
+    if (db.Load()) {
+        for (const auto& seed : db.seeds) {
+            if (!GetBuiltInSeed(seed.title_id)) {
+                count++;
+            }
+        }
     }
-    return static_cast<u32>(db.GetCount());
+    return static_cast<u32>(count);
 }
 
 } // namespace FileSys

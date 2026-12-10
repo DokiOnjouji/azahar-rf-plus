@@ -28,3 +28,18 @@ Available per game from the **Mods** screen (long-press a game in the library).
 | Xenoblade Chronicles 3D | High detail models | EUR, JPN |
 
 *Azahar RF is not affiliated with or endorsed by Nintendo or the Azahar project.*
+
+## Encrypted games
+
+Games that are still encrypted can be played directly, without being decrypted beforehand:
+
+- Encrypted NCCH based images (`.cxi`, `.cci`/`.3ds`, `.zcci`, or an NCCH inside a bundle) are
+  decrypted while they are read: the extended header, ExeFS and RomFS are decrypted on the fly.
+- Seed crypto titles work as well, the seeds are built into the emulator, so no `seeddb.bin`
+  dumped from a real 3DS is needed.
+- Encrypted CIA files can be installed with **File -> Install CIA...** as long as their ticket
+  contains the title key of the contents.
+
+The AES keys and the title seeds are the ones Azahar already ships with (they are embedded in the
+binary, see `ENABLE_BUILTIN_KEYBLOB`), so no `aes_keys.txt` is required either. If a title cannot
+be decrypted, the emulator logs which key or seed is missing.

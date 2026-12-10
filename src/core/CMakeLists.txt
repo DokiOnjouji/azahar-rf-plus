@@ -67,6 +67,8 @@ add_library(citra_core STATIC EXCLUDE_FROM_ALL
     file_sys/artic_cache.h
     file_sys/bundled_mods.cpp
     file_sys/bundled_mods.h
+    file_sys/builtin_seeds.cpp
+    file_sys/builtin_seeds.h
     file_sys/certificate.cpp
     file_sys/certificate.h
     file_sys/cia_container.cpp

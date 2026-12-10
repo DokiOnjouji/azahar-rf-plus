@@ -104,6 +104,14 @@ public:
     void Print() const;
 
 private:
+    /**
+     * Returns the file of a content that is encrypted in the CIA. The content is decrypted (only
+     * the outer AES-CBC layer, the NCCH sections are still encrypted) into a cache file, which is
+     * then returned. An empty file is returned if the content cannot be decrypted.
+     */
+    std::unique_ptr<FileUtil::IOFileBase> GetDecryptedContentFile(std::size_t index, u64 size,
+                                                                  u64 offset) const;
+
     struct Metadata {
         std::array<u64_le, 0x30> dependencies;
         std::array<u8, 0x180> reserved;
