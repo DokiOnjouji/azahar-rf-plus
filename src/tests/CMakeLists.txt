@@ -5,6 +5,7 @@ add_executable(tests
     common/slot_vector.cpp
     core/core_timing.cpp
     core/file_sys/builtin_seeds.cpp
+    core/file_sys/ncch_encrypted.cpp
     core/file_sys/path_parser.cpp
     core/hle/kernel/hle_ipc.cpp
     core/memory/gpu_guard.cpp

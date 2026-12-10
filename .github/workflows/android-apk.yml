@@ -13,6 +13,12 @@ name: android-apk
 on:
   push:
     branches: ['feature/**']
+    paths:
+      # Only rebuild the app when something that ends up in it changed; a test or CI change does
+      # not affect the APK.
+      - 'src/**'
+      - '!.github/**'
+      - '!src/tests/**'
   workflow_dispatch:
 
 permissions:
