@@ -3,11 +3,12 @@ name: android-apk
 # Builds the Android app with the NDK, which is how this fork is shipped: the Gradle build passes
 # -DENABLE_OPENGL=OFF, so the (incomplete) desktop OpenGL renderer is not compiled.
 #
-# Without an ANDROID_KEYSTORE_B64 secret the release build falls back to the debug keystore, which
-# is fine for sideloading the artifact.
+# It uses no marketplace actions on purpose (only plain git/gradle commands), so that it also runs
+# where the repository does not allow them. The build log is published to the `ci-logs-android`
+# branch, and the APK to the `apk-android` branch.
 #
-# The build log is published to the `ci-logs-android` branch (see .ci/publish-ci-log.sh) so that
-# failures can be read without access to the Actions API.
+# Without an ANDROID_KEYSTORE_B64 secret the release build falls back to the debug keystore, which
+# is fine for sideloading the result.
 
 on:
   push:
@@ -24,9 +25,9 @@ concurrency:
 jobs:
   vanilla:
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    timeout-minutes: 180
     env:
-      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_DIR: /tmp/ccache
       CCACHE_COMPILERCHECK: content
       CCACHE_SLOPPINESS: time_macros
       TARGET: vanilla
@@ -34,39 +35,62 @@ jobs:
       CI_LOG_BRANCH: ci-logs-android
       GITHUB_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v6
-        with:
-          submodules: recursive
-      - name: Set up cache
-        uses: actions/cache@v5
-        with:
-          path: |
-            ~/.gradle/caches
-            ~/.gradle/wrapper
-            ${{ env.CCACHE_DIR }}
-          key: android-vanilla-${{ github.sha }}
-          restore-keys: |
-            android-vanilla-
-      - name: Install tools
+      - name: Clone repository
         run: |
           mkdir -p "${LOG_DIR}"
+          git clone --recurse-submodules --shallow-submodules \
+            --branch "${GITHUB_REF_NAME}" \
+            "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" src
+
+      - name: Heartbeat
+        run: bash src/.ci/publish-ci-log.sh heartbeat
+
+      - name: Install tools
+        run: |
           sudo apt-get update -y
           sudo apt-get install -y ccache
+
       - name: Update Android SDK CMake version
         run: echo "y" | ${ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager "cmake;3.30.3"
+
       - name: Build
         run: |
           set -o pipefail
+          cd src
           JAVA_HOME=$JAVA_HOME_17_X64 ./.ci/android.sh 2>&1 | tee "${LOG_DIR}/android.log"
+
       - name: Publish log
         if: always()
-        run: bash .ci/publish-ci-log.sh android
-      - name: Upload APK and AAB
+        run: bash src/.ci/publish-ci-log.sh android
+
+      - name: Publish APK
         if: success()
-        uses: actions/upload-artifact@v7
-        with:
-          name: android-vanilla-${{ github.sha }}
-          path: |
-            src/android/app/build/outputs/apk/**/*.apk
-            src/android/app/build/outputs/bundle/**/*.aab
-          if-no-files-found: warn
+        run: |
+          set -eu
+          apk=$(find src/android/app/build/outputs -name '*.apk' | head -n 1)
+          if [ -z "${apk}" ]; then
+            echo "The build produced no APK" | tee -a "${LOG_DIR}/android.log"
+            exit 1
+          fi
+          ls -l "${apk}" | tee -a "${LOG_DIR}/android.log"
+          cp "${apk}" /tmp/azahar.apk
+          rm -rf /tmp/apk-repo
+          git clone --depth 1 \
+            "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" /tmp/apk-repo
+          cd /tmp/apk-repo
+          git checkout --orphan apk-android
+          git rm -rf --cached . > /dev/null 2>&1 || true
+          git rm -rf . > /dev/null 2>&1 || true
+          mkdir -p apk
+          cp /tmp/azahar.apk apk/azahar.apk
+          {
+            echo "sha:  ${GITHUB_SHA}"
+            echo "ref:  ${GITHUB_REF}"
+            echo "date: $(date -u)"
+            echo "size: $(stat -c %s apk/azahar.apk) bytes"
+          } > apk/info.txt
+          git config user.name "azahar-rf-plus ci"
+          git config user.email "ci@users.noreply.github.com"
+          git add -f apk
+          git commit -m "APK for ${GITHUB_SHA}"
+          git push -f origin apk-android
