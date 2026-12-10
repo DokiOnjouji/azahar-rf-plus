@@ -1,0 +1,59 @@
+name: android-apk
+
+# Builds the Android app with the NDK, which is how this fork is shipped: the Gradle build passes
+# -DENABLE_OPENGL=OFF, so the (incomplete) desktop OpenGL renderer is not compiled.
+#
+# Without an ANDROID_KEYSTORE_B64 secret the release build falls back to the debug keystore, which
+# is fine for sideloading the artifact.
+
+on:
+  push:
+    branches: ['feature/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  vanilla:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_COMPILERCHECK: content
+      CCACHE_SLOPPINESS: time_macros
+      TARGET: vanilla
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+      - name: Set up cache
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+            ${{ env.CCACHE_DIR }}
+          key: android-vanilla-${{ github.sha }}
+          restore-keys: |
+            android-vanilla-
+      - name: Install tools
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y ccache
+      - name: Update Android SDK CMake version
+        run: echo "y" | ${ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager "cmake;3.30.3"
+      - name: Build
+        run: JAVA_HOME=$JAVA_HOME_17_X64 ./.ci/android.sh
+      - name: Upload APK and AAB
+        uses: actions/upload-artifact@v7
+        with:
+          name: android-vanilla-${{ github.sha }}
+          path: |
+            src/android/app/build/outputs/apk/**/*.apk
+            src/android/app/build/outputs/bundle/**/*.aab
+          if-no-files-found: warn
