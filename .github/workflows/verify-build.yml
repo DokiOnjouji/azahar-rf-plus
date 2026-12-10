@@ -1,0 +1,54 @@
+name: verify-encrypted-files
+
+# Small verification build for the encrypted file support.
+# It compiles the whole emulator (Linux, GCC) and runs the unit tests, including the built-in
+# title seed database test. It does no bundling, no artifact attesting and needs no secrets, so it
+# can run on a fork as is. The regular `citra-build` workflow is still the one that produces the
+# release artifacts.
+
+on:
+  push:
+    branches: ['feature/**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-encrypted-files-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-x86_64:
+    runs-on: ubuntu-latest
+    container:
+      image: opensauce04/azahar-build-environment:latest
+      options: -u 1001
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_COMPILERCHECK: content
+      CCACHE_SLOPPINESS: time_macros
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+      - name: Set up cache
+        uses: actions/cache@v5
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: verify-${{ github.sha }}
+          restore-keys: |
+            verify-
+      - name: Configure
+        run: |
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DENABLE_ROOM_STANDALONE=OFF \
+            -DENABLE_DISCORD_RPC=ON
+      - name: Build
+        run: cmake --build build
+      - name: Run unit tests
+        run: ctest --test-dir build -VV -C Release
