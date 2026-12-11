@@ -402,6 +402,9 @@ void Module::APTInterface::GetSharedFont(Kernel::HLERequestContext& ctx) {
     IPC::RequestBuilder rb = rp.MakeBuilder(2, 2);
 
     if (!apt->shared_font_loaded) {
+        // Says which titles depend on the shared font, which is what a custom font profile (see
+        // FontProfiles) can change; games that bring their own font never get here.
+        LOG_INFO(Service_APT, "The title asked for the shared system font");
         // On real 3DS, font loading happens on booting. However, we load it on demand to coordinate
         // with CFG region auto configuration, which happens later than APT initialization.
         if (apt->LoadSharedFont()) {
