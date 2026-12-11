@@ -8,6 +8,7 @@
 #include <array>
 #include <cctype>
 #include <cstring>
+#include <iomanip>
 #include <sstream>
 #include <string_view>
 #include "common/file_util.h"
