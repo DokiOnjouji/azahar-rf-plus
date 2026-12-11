@@ -34,12 +34,21 @@
   `dec/`，压缩的 CIA 走 z3ds 路径
 - **密钥来源**：内置 keyblob（`ENABLE_BUILTIN_KEYBLOB`），不需要 `aes_keys.txt`
 
-### `.code` 「谎报压缩」兜底
+### `.code` 压缩标志的容错处理
 
-不少重新打包/二次处理的镜像里，exheader 的 `codeset_info.flags.flag` 声称 `.code` 是 LZSS 压缩，
-但实际存的是**未压缩的裸 ARM 代码**（例如 MH4G / MH4U 这类镜像：exheader 写 13.4 MB，实际只有
-9 MB 数据）。这种镜像以前会直接报 `Invalid application format`，现在会检测到无效的 LZSS 头并
-直接使用原始数据。
+零售镜像的 `.code` 通常是 LZSS 压缩的，`exheader` 的 `codeset_info.flags.flag` bit0 置位表示
+“压缩”。有些工具处理过的镜像（解密、重打包、裁剪）会把压缩标志保留下来，但数据其实已经是
+未压缩的代码，或者 LZSS 尾部信息被清零。
+
+加载器在这里做了一个容错：读取 `.code` 后先按 LZSS 的尾部信息推算解压后大小，如果这个值
+**不合理**（小于等于节大小，或大于 512 MB）就认为不是有效的 LZSS 流，直接把这一节当作代码使用，
+而不是报 `Invalid application format`；只有数值合理时才真正去解压。
+
+正常镜像不受影响（仍走标准 LZSS 解压），这个容错只在标志与数据不一致的镜像上起作用。
+
+> 说明：早期版本的说明里曾把 MH4G / MH4U 的镜像当成“压缩标志与数据不一致”的例子，那是错误的
+> ——MH4U 的 `.code` 确实是标准 LZSS 压缩（解压后约 16 MB），MH4G 解密版的尾部信息全为 0，
+> 标准流程对它是空操作，同样能正常加载。
 
 ## 二、自定义字库（Font profile）
 

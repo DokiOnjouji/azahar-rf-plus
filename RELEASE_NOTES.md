@@ -32,9 +32,10 @@
 - **seed crypto** 标题可用，种子内置（1861 条），不需要 dump `seeddb.bin`。
 - **加密 CIA** 可用 `File → Install CIA...` 安装（ticket 带 title key 即可），内容在安装时用
   AES-CBC 解密并缓存到 `dec/`；压缩 CIA 走 z3ds 路径。
-- **`.code`「谎报压缩」兜底**：不少重新打包的镜像 exheader 声称 `.code` 是 LZSS 压缩，实际存的是
-  未压缩的裸 ARM 代码（例如 MH4G / MH4U 这类镜像：exheader 说 13.4 MB，实际只有 9 MB 数据）。
-  这类镜像以前直接报 `Invalid application format`，现在会识别出无效的 LZSS 头并直接使用原始数据。
+- **`.code` 压缩标志容错**：零售镜像的 `.code` 一般是 LZSS 压缩，exheader 的 flag bit0 表示压缩。
+  有些工具处理过的镜像会把标志留下、数据却已解压（或尾部信息被清零），这时按 LZSS 推算出的解压
+  大小不合理，加载器就直接把这一节当代码用，而不是报 `Invalid application format`。正常镜像
+  仍走标准 LZSS 解压，不受影响。
 - 密钥使用内置 keyblob（`ENABLE_BUILTIN_KEYBLOB`），不需要 `aes_keys.txt`。
 
 ### 自定义字库（Font profile）
