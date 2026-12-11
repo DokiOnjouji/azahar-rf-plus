@@ -15,9 +15,10 @@ on:
     branches: ['feature/**']
     paths:
       # Only rebuild the app when something that ends up in it changed; a test or CI change does
-      # not affect the APK.
+      # not affect the APK. The workflow file itself is listed so that fixing the build or the
+      # publishing steps can trigger a run.
       - 'src/**'
-      - '!.github/**'
+      - '.github/workflows/android-apk.yml'
       - '!src/tests/**'
   workflow_dispatch:
 
@@ -77,12 +78,18 @@ jobs:
           # The repository is cloned into $GITHUB_WORKSPACE/src, so from here the Gradle project
           # of the app is src/android (the repository's own src/ directory).
           cd src
-          mapfile -t apks < <(find src/android/app/build -type f -name '*.apk' 2>/dev/null | sort)
+          # Resolve the paths while the build tree is still reachable: the publishing below happens
+          # in a separate clone, where these relative paths do not exist.
+          apks=()
+          while IFS= read -r apk; do
+            apks+=("$(readlink -f "${apk}")")
+          done < <(find src/android/app/build -type f -name '*.apk' 2>/dev/null | sort)
           if [ "${#apks[@]}" -eq 0 ]; then
             echo "The build produced no APK, the build directory holds:"
             find src/android/app/build -maxdepth 3 -type d 2>/dev/null || true
             exit 1
           fi
+          printf 'APK to publish: %s\n' "${apks[@]}"
           rm -rf /tmp/apk-repo
           git clone --depth 1 \
             "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" /tmp/apk-repo
@@ -95,7 +102,6 @@ jobs:
           # can exceed the GitHub file size limit; reassemble one with:
           #   cat apk/<flavor>/azahar.apk.part* > azahar.apk
           for apk in "${apks[@]}"; do
-            apk=$(readlink -f "${apk}")
             name=$(basename "${apk}" .apk)
             flavor=${name#app-}
             flavor=${flavor%-release}
