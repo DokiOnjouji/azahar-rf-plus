@@ -17,10 +17,17 @@ permissions:
 jobs:
   publish:
     runs-on: ubuntu-latest
+    env:
+      # The commands below use git and curl directly, so the token has to be in the environment.
+      GITHUB_TOKEN: ${{ github.token }}
+      LOG_DIR: /tmp/logs
+      CI_LOG_BRANCH: ci-logs-release
     steps:
       - name: Collect the APKs built for this commit
         run: |
+          mkdir -p "${LOG_DIR}"
           set -eu
+          exec > >(tee -a "${LOG_DIR}/collect.log") 2>&1
           tag="${GITHUB_REF_NAME}"
           # The notes are taken from the tagged commit, and the commit the APKs were built from has
           # to be that commit or one of its ancestors (the release notes and the CI files can be
@@ -52,6 +59,7 @@ jobs:
       - name: Create the release
         run: |
           set -eu
+          exec > >(tee -a "${LOG_DIR}/release.log") 2>&1
           tag="${GITHUB_REF_NAME}"
           api="https://api.github.com/repos/${GITHUB_REPOSITORY}"
           auth="Authorization: Bearer ${GITHUB_TOKEN}"
@@ -92,3 +100,10 @@ jobs:
               > /dev/null
             echo "Uploaded ${name}"
           done
+
+      - name: Publish the log
+        if: always()
+        run: |
+          git clone --quiet --depth 1 \
+            "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" publish-src
+          bash publish-src/.ci/publish-ci-log.sh release
