@@ -47,6 +47,11 @@ jobs:
       LOG_DIR: /tmp/logs
       CI_LOG_BRANCH: ci-logs-android
       GITHUB_TOKEN: ${{ github.token }}
+      # The signing key, so that the APKs of every run share one signature. Without these the
+      # build falls back to the debug keystore, which changes from run to run.
+      ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+      ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+      ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
     steps:
       - name: Clone repository
         run: |
