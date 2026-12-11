@@ -1,7 +1,14 @@
-# Azahar RF+ — 加密镜像支持与自定义字库
+# Azahar RF+ v0.01-rc — 加密镜像支持与自定义字库
 
 基于 [rfandango/azahar-rf](https://github.com/rfandango/azahar-rf) 的 `experimental` 分支
-`b36570a5a`（2026-12-09），在其之上加入加密镜像支持、自定义字库与 `rfplus` 变体。
+`b36570a5a`（对应 RF 发布标签 **`b36570a5a-rc`**，2026-12-09），在其之上加入加密镜像支持、
+自定义字库与 `rfplus` 变体。
+
+| | 版本 |
+| --- | --- |
+| 本 fork | **v0.01-rc**（首个测试版） |
+| 对应 RF 上游 | **`b36570a5a`**（RF `b36570a5a-rc`） |
+| 上一次整合包基于 | `9399f2793`（RF `9399f2793`） |
 
 ## 本 fork 新增
 
@@ -44,14 +51,14 @@
 - 新增加密 NCCH 的端到端回归测试：构造一个合成加密镜像（version 2、Secure2、exheader 谎报压缩），
   验证 exheader / ExeFS / `.code` / RomFS 都能正确解出，CI 每次都会跑。
 
-## 原 RF 的更新（`9399f2793` → `b36570a5a`，37 个提交）
+## 原 RF 的更新（RF `9399f2793` → RF `b36570a5a` / `b36570a5a-rc`，37 个提交）
 
 | 类别 | 内容 |
 | --- | --- |
-| 内置 Mods | 新增/扩充：DQ8（EUR/USA/JPN 60/120）、Metroid: Samus Returns、Kirby: Planet Robobot KOR、A Link Between Worlds EUR、NSMB2（JP/US/KR 120）、Mario Kart 7 多区、Super Mario 3D Land 多区、Fire Emblem: Awakening（USA/JPN 60/120/16:9）、Kid Icarus: Uprising（USA Rev 1）、Xenoblade JPN 高精度模型、Majora's Mask 多区、Ocarina of Time USA/KOR、16:9 设置与内置 mod 同步 |
-| Mod 系统 | 外部 mod 管理器 + 冲突检测 + Majora's Mask PR 支持；游戏卡片显示 60/120 FPS 徽章；统一内置 mod 描述 |
-| 修复 | NSMB2 120fps 天空/相机闪烁、Kirby 120fps 地形/相机闪烁、ARM64 PICA shader JIT 的 CALL/RET/END 栈处理、per-screen scale 显示传输按目标范围匹配、savestate `build_version` 写入 |
-| 稳定性 | save/load 错误检查 + ZSTD 校验 + 原子存档；AM `DeleteContents` / `IsDataTitleInUse`；异常时停止 CPU；Vulkan 快速全 TEV stand-in、direct SPIR-V VS/GS emitter；存档加载加速；加固（checked build、策略隔离） |
+| 内置 Mods | （RF `b36570a5a`）新增/扩充：DQ8（EUR/USA/JPN 60/120）、Metroid: Samus Returns、Kirby: Planet Robobot KOR、A Link Between Worlds EUR、NSMB2（JP/US/KR 120）、Mario Kart 7 多区、Super Mario 3D Land 多区、Fire Emblem: Awakening（USA/JPN 60/120/16:9）、Kid Icarus: Uprising（USA Rev 1）、Xenoblade JPN 高精度模型、Majora's Mask 多区、Ocarina of Time USA/KOR、16:9 设置与内置 mod 同步 |
+| Mod 系统 | （RF `b36570a5a`）外部 mod 管理器 + 冲突检测 + Majora's Mask PR 支持；游戏卡片显示 60/120 FPS 徽章；统一内置 mod 描述 |
+| 修复 | （RF `b36570a5a`）NSMB2 120fps 天空/相机闪烁、Kirby 120fps 地形/相机闪烁、ARM64 PICA shader JIT 的 CALL/RET/END 栈处理、per-screen scale 显示传输按目标范围匹配、savestate `build_version` 写入 |
+| 稳定性 | （RF `b36570a5a`）save/load 错误检查 + ZSTD 校验 + 原子存档；AM `DeleteContents` / `IsDataTitleInUse`；异常时停止 CPU；Vulkan 快速全 TEV stand-in、direct SPIR-V VS/GS emitter；存档加载加速；加固（checked build、策略隔离） |
 
 ## 安装
 
