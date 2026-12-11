@@ -1,4 +1,4 @@
-# Azahar RF+ v0.01-rc — 加密镜像支持与自定义字库
+# Azahar RF+ v0.01-rc2 — 加密镜像支持与自定义字库
 
 基于 [rfandango/azahar-rf](https://github.com/rfandango/azahar-rf) 的 `experimental` 分支
 `b36570a5a`（对应 RF 发布标签 **`b36570a5a-rc`**，2026-12-09），在其之上加入加密镜像支持、
@@ -6,9 +6,21 @@
 
 | | 版本 |
 | --- | --- |
-| 本 fork | **v0.01-rc**（首个测试版） |
+| 本 fork | **v0.01-rc2**（第二个测试版） |
+| 上一版 | `v0.01-rc`（首个测试版） |
 | 对应 RF 上游 | **`b36570a5a`**（RF `b36570a5a-rc`） |
 | 上一次整合包基于 | `9399f2793`（RF `9399f2793`） |
+
+## 相比 v0.01-rc 的改动
+
+- 字库改为**按游戏生效**：长按游戏弹出的面板里的「字体/字库」写入该游戏自己的配置
+  （`config/custom/<游戏ID>.ini` 的 `[Core] font_profile`），只在这个游戏启动时覆盖，
+  其他游戏仍用全局设置或系统字库；设置里的 General → Font profile 仍是**全局默认**。
+- 新增两项选择：「使用全局设置」（删除本游戏的覆盖）、「使用系统字体」（`@system`，
+  优先级高于全局字库）。
+- 日志新增 `The title asked for the shared system font`，用来判断某个游戏是否真的用系统字库
+  （自带字体的游戏不会出现这一行，换字库也不会有变化）。
+- 构建侧：Gradle 堆内存 1.5 GB → 6 GB，两个 flavor 分开构建（修 R8 内存溢出）。
 
 ## 本 fork 新增
 
