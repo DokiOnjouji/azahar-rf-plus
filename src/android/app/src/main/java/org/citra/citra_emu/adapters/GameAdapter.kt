@@ -617,6 +617,24 @@ class GameAdapter(
                 )
             }
 
+        // Font profile: the shared font is a system wide setting, but it is handy to reach it from
+        // a game. The list is read on every click, so a newly added pack shows up right away.
+        bottomSheetView.findViewById<MaterialButton>(R.id.font_profile).setOnClickListener {
+            val profiles = NativeLibrary.getFontProfiles()
+            val labels = arrayOf(context.getString(R.string.font_profile_system)) + profiles
+            val values = arrayOf("") + profiles
+            val checked = values.indexOf(NativeLibrary.getSelectedFontProfile()).coerceAtLeast(0)
+
+            MaterialAlertDialogBuilder(context)
+                .setTitle(R.string.font_profile)
+                .setSingleChoiceItems(labels, checked) { dialog, which ->
+                    NativeLibrary.setFontProfile(values[which])
+                    dialog.dismiss()
+                }
+                .setNegativeButton(android.R.string.cancel, null)
+                .show()
+        }
+
         bottomSheetView.findViewById<MaterialButton>(R.id.game_shortcut).setOnClickListener {
             val preferences = PreferenceManager.getDefaultSharedPreferences(context)
 
