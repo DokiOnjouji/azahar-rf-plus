@@ -617,18 +617,29 @@ class GameAdapter(
                 )
             }
 
-        // Font profile: the shared font is a system wide setting, but it is handy to reach it from
-        // a game. The list is read on every click, so a newly added pack shows up right away.
+        // Font profile: the shared font is a system wide setting, but a game can override it. The
+        // list is read on every click, so a newly added pack shows up right away.
         bottomSheetView.findViewById<MaterialButton>(R.id.font_profile).setOnClickListener {
             val profiles = NativeLibrary.getFontProfiles()
-            val labels = arrayOf(context.getString(R.string.font_profile_system)) + profiles
-            val values = arrayOf("") + profiles
-            val checked = values.indexOf(NativeLibrary.getSelectedFontProfile()).coerceAtLeast(0)
+            val gameOverride = NativeLibrary.getFontProfileForGame(game.titleId)
+            val globalProfile = NativeLibrary.getSelectedFontProfile()
+            val globalLabel = if (globalProfile.isEmpty()) {
+                context.getString(R.string.font_profile_use_global) + " (" +
+                    context.getString(R.string.font_profile_system) + ")"
+            } else {
+                context.getString(R.string.font_profile_use_global) + " ($globalProfile)"
+            }
+            val labels = arrayOf(
+                globalLabel,
+                context.getString(R.string.font_profile_system)
+            ) + profiles
+            val values = arrayOf("@global", "@system") + profiles
+            val checked = values.indexOf(gameOverride).coerceAtLeast(0)
 
             MaterialAlertDialogBuilder(context)
                 .setTitle(R.string.font_profile)
                 .setSingleChoiceItems(labels, checked) { dialog, which ->
-                    NativeLibrary.setFontProfile(values[which])
+                    NativeLibrary.setFontProfileForGame(game.titleId, values[which])
                     dialog.dismiss()
                 }
                 .setNegativeButton(android.R.string.cancel, null)

@@ -52,4 +52,19 @@ bool SetSelectedProfile(const std::string& name);
 /// Font file of the selected profile, if a usable one is selected.
 std::optional<std::string> GetSelectedFontFile();
 
+/// Sentinel returned by GetPerGameProfile when a game has no override of its own.
+inline constexpr char kGlobalSentinel[] = "@global";
+
+/// Sentinel that makes a game use the system font even when a global profile is selected.
+inline constexpr char kSystemSentinel[] = "@system";
+
+/// The profile a single game overrides the global setting with, read from that game's own ini
+/// (<config>/custom/<TID>.ini). Returns kGlobalSentinel when the game has no entry, an empty
+/// string when it explicitly asks for the system font, and the profile name otherwise.
+std::string GetPerGameProfile(u64 title_id);
+
+/// Set (or, with kGlobalSentinel or an empty name, remove) the per-game override. False when the
+/// ini cannot be written.
+bool SetPerGameProfile(u64 title_id, const std::string& name);
+
 } // namespace FontProfiles

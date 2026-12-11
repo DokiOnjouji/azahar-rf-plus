@@ -21,6 +21,7 @@ foreach(KEY IN ITEMS
     "compress_cia_installs"
     "async_fs_operations"
     "region_value"
+    "font_profile"
     "init_clock"
     "init_time"
     "init_time_offset"

@@ -631,6 +631,10 @@ struct Values {
     /// External mod folders enabled for a game (under load/mods/<TID>/external/, joined by '+'),
     /// set per game on the Mods screen
     Setting<std::string> external_mods{"", Keys::external_mods};
+    /// Font profile that replaces the system font (a folder with 3DS shared font data, see
+    /// FontProfiles), empty when the emulator's own font is used. Set globally in the settings, or
+    /// per game from the game sheet, which writes it into the game's own ini.
+    Setting<std::string> font_profile{"", Keys::font_profile};
     SwitchableSetting<u16, true> delay_game_render_thread_us{0, 0, 65000,
                                                              Keys::delay_game_render_thread_us};
     SwitchableSetting<bool> simulate_3ds_gpu_timings{false, Keys::simulate_3ds_gpu_timings};

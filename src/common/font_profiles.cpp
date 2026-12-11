@@ -8,6 +8,7 @@
 #include <array>
 #include <cctype>
 #include <cstring>
+#include <sstream>
 #include <string_view>
 #include "common/file_util.h"
 #include "common/logging/log.h"
@@ -290,6 +291,149 @@ std::optional<std::string> GetSelectedFontFile() {
                     selected);
     }
     return font;
+}
+
+namespace {
+
+constexpr std::string_view kPerGameSection = "Core";
+constexpr std::string_view kProfileKey = "font_profile";
+
+/// The ini of one game, the same file the rest of the per-game settings live in.
+std::string PerGameConfigPath(u64 title_id) {
+    if (title_id == 0) {
+        return {};
+    }
+    std::ostringstream name;
+    name << std::uppercase << std::hex << std::setw(16) << std::setfill('0') << title_id;
+    return FileUtil::GetUserPath(FileUtil::UserPath::ConfigDir) + "custom/" + name.str() + ".ini";
+}
+
+std::vector<std::string> ReadLines(const std::string& path) {
+    std::vector<std::string> lines;
+    FileUtil::IOFile file(path, "rb");
+    if (!file.IsOpen()) {
+        return lines;
+    }
+    std::string content;
+    content.resize(static_cast<std::size_t>(file.GetSize()));
+    const std::size_t read = file.ReadBytes(content.data(), content.size());
+    content.resize(read);
+    std::istringstream stream(content);
+    std::string line;
+    while (std::getline(stream, line)) {
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        lines.push_back(line);
+    }
+    return lines;
+}
+
+bool WriteLines(const std::string& path, const std::vector<std::string>& lines) {
+    FileUtil::CreateFullPath(path);
+    FileUtil::IOFile file(path, "wb");
+    if (!file.IsOpen()) {
+        LOG_ERROR(Common_Filesystem, "Could not write the per game font profile to {}", path);
+        return false;
+    }
+    for (const auto& line : lines) {
+        const std::string with_newline = line + "\n";
+        if (file.WriteBytes(with_newline.data(), with_newline.size()) != with_newline.size()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string Trim(const std::string& value) {
+    const auto first = value.find_first_not_of(" \t");
+    if (first == std::string::npos) {
+        return {};
+    }
+    const auto last = value.find_last_not_of(" \t");
+    return value.substr(first, last - first + 1);
+}
+
+} // namespace
+
+std::string GetPerGameProfile(u64 title_id) {
+    const std::string path = PerGameConfigPath(title_id);
+    if (path.empty()) {
+        return std::string(kGlobalSentinel);
+    }
+
+    bool in_section = false;
+    for (const auto& line : ReadLines(path)) {
+        if (!line.empty() && line.front() == '[') {
+            in_section = line.compare(1, kPerGameSection.size(), kPerGameSection) == 0 &&
+                         line.find(']') == kPerGameSection.size() + 1;
+            continue;
+        }
+        if (!in_section) {
+            continue;
+        }
+        const auto equals = line.find('=');
+        if (equals == std::string::npos) {
+            continue;
+        }
+        if (Trim(line.substr(0, equals)) != kProfileKey) {
+            continue;
+        }
+        return Trim(line.substr(equals + 1));
+    }
+    return std::string(kGlobalSentinel);
+}
+
+bool SetPerGameProfile(u64 title_id, const std::string& name) {
+    const std::string path = PerGameConfigPath(title_id);
+    if (path.empty()) {
+        return false;
+    }
+
+    const bool remove = name == kGlobalSentinel;
+    auto lines = ReadLines(path);
+    if (lines.empty() && remove) {
+        // Nothing to clear, and no ini to create just for that.
+        return true;
+    }
+    // Drop the existing entry, then put the new one right after the section header (or at the end
+    // of the file when the section header is not there yet).
+    std::vector<std::string> output;
+    output.reserve(lines.size() + 2);
+    bool in_section = false;
+    bool section_seen = false;
+    for (const auto& line : lines) {
+        if (!line.empty() && line.front() == '[') {
+            in_section = line.compare(1, kPerGameSection.size(), kPerGameSection) == 0 &&
+                         line.find(']') == kPerGameSection.size() + 1;
+            output.push_back(line);
+            if (in_section) {
+                section_seen = true;
+                if (!remove) {
+                    output.push_back(std::string(kProfileKey) + "=" + name);
+                }
+            }
+            continue;
+        }
+        if (in_section) {
+            const auto equals = line.find('=');
+            if (equals != std::string::npos && Trim(line.substr(0, equals)) == kProfileKey) {
+                continue; // replaced above, or removed when clearing the override
+            }
+        }
+        output.push_back(line);
+    }
+    if (!section_seen && !remove) {
+        output.emplace_back("[" + std::string(kPerGameSection) + "]");
+        output.emplace_back(std::string(kProfileKey) + "=" + name);
+    }
+
+    if (!WriteLines(path, output)) {
+        return false;
+    }
+    LOG_INFO(Common_Filesystem, "Font profile of {:016X} set to '{}'", title_id,
+             remove ? "the global setting" : name);
+    return true;
 }
 
 } // namespace FontProfiles

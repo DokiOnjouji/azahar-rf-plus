@@ -71,10 +71,12 @@ the emulator creates the first time it starts (it also puts a `README.txt` in th
 ```
 
 Any number of profiles can be added, and a new folder shows up in the list without rebuilding the
-app. Pick one in **Settings -> General -> Font profile**, or from the sheet that a long press on a
-game opens (the choice is remembered in `<user folder>/fonts/current.txt`), then restart the game.
-The selected profile is loaded instead of the system font; if it cannot be read, the emulator falls
-back to the system font and logs why.
+app. The global default is picked in **Settings -> General -> Font profile** (remembered in
+`<user folder>/fonts/current.txt`); a single game can override it from the sheet that a long press on
+the game opens, which writes `[Core] font_profile` into that game's own ini
+(`config/custom/<title id>.ini`) and also offers "use the global setting" and "use the system font".
+Restart the game for a change to take effect. The selected profile is loaded instead of the system
+font; if it cannot be read, the emulator falls back to the system font and logs why.
 
 Font packs that were already put directly in the user folder are still found, so the packs that were
 set up that way do not have to be moved.

@@ -210,15 +210,27 @@ static u32 DecompressLZ11(const u8* in, u8* out) {
 }
 
 bool Module::LoadSharedFont() {
-    // A user supplied font profile wins over the fonts that come from the system title, so that the
-    // system font can be replaced without touching the emulator's own files.
-    if (const auto font = FontProfiles::GetSelectedFontFile()) {
-        if (LoadSharedFontFromFile(*font)) {
-            LOG_INFO(Service_APT, "Loaded the shared font from the selected profile: {}", *font);
-            return true;
+    // A font profile wins over the fonts that come from the system title, so that the system font
+    // can be replaced without touching the emulator's own files. The profile of the game being
+    // started (Settings::values.font_profile, which the game's own ini can set) comes first, then
+    // the one chosen globally.
+    std::string profile = Settings::values.font_profile.GetValue();
+    if (profile == FontProfiles::kSystemSentinel) {
+        // The game asked for the system font even though a global profile is selected.
+        profile.clear();
+    } else if (profile.empty()) {
+        profile = FontProfiles::GetSelectedProfile();
+    }
+    if (!profile.empty()) {
+        if (const auto font = FontProfiles::GetProfileFontFile(profile)) {
+            if (LoadSharedFontFromFile(*font)) {
+                LOG_INFO(Service_APT, "Loaded the shared font from the font profile '{}'",
+                         profile);
+                return true;
+            }
         }
-        LOG_WARNING(Service_APT, "Could not use the selected font profile ({}), using the system font",
-                    *font);
+        LOG_WARNING(Service_APT, "Could not use the font profile '{}', using the system font",
+                    profile);
     }
 
     auto cfg = Service::CFG::GetModule(system);

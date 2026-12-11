@@ -1187,6 +1187,19 @@ jboolean Java_org_citra_citra_1emu_NativeLibrary_setFontProfile(JNIEnv* env,
     return FontProfiles::SetSelectedProfile(GetJString(env, j_name)) ? JNI_TRUE : JNI_FALSE;
 }
 
+jstring Java_org_citra_citra_1emu_NativeLibrary_getFontProfileForGame(JNIEnv* env,
+                                                                     [[maybe_unused]] jobject obj,
+                                                                     jlong title_id) {
+    return ToJString(env, FontProfiles::GetPerGameProfile(static_cast<u64>(title_id)));
+}
+
+jboolean Java_org_citra_citra_1emu_NativeLibrary_setFontProfileForGame(
+    JNIEnv* env, [[maybe_unused]] jobject obj, jlong title_id, jstring j_name) {
+    return FontProfiles::SetPerGameProfile(static_cast<u64>(title_id), GetJString(env, j_name))
+               ? JNI_TRUE
+               : JNI_FALSE;
+}
+
 void Java_org_citra_citra_1emu_NativeLibrary_run__Ljava_lang_String_2(JNIEnv* env,
                                                                       [[maybe_unused]] jobject obj,
                                                                       jstring j_path) {

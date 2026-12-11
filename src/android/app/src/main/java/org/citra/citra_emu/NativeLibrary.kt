@@ -250,6 +250,15 @@ object NativeLibrary {
     external fun setFontProfile(name: String): Boolean
 
     /**
+     * The font profile a single game overrides the global one with: "@global" when the game has no
+     * setting of its own, "" when it asks for the system font, the profile name otherwise.
+     */
+    external fun getFontProfileForGame(titleId: Long): String
+
+    /** Set (or, with "@global", clear) the font profile override of a single game. */
+    external fun setFontProfileForGame(titleId: Long, name: String): Boolean
+
+    /**
      * Sets the folder libretro's shader pack is in (RetroArch shader presets), a path the native
      * side can read with plain file access.
      */

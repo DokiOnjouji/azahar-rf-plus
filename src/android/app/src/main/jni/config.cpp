@@ -197,6 +197,8 @@ void Config::ReadValues() {
     ReadSetting("Core", Settings::values.use_fastinterp);
     ReadSetting("Core", Settings::values.use_native_execution);
     ReadSetting("Core", Settings::values.cpu_clock_percentage);
+    // Empty unless the game's own ini overrides it, in which case that profile wins.
+    ReadSetting("Core", Settings::values.font_profile);
 
     // Renderer
     ReadSetting("Renderer", Settings::values.use_gles);
