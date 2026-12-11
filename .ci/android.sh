@@ -46,8 +46,10 @@ if [[ "$TARGET" == "googleplay" ]]; then
     ./gradlew bundleGooglePlayRelease
 else
     # vanilla is the RF package name, rfplus has an application id of its own so that it can be
-    # installed next to it; both are published.
-    ./gradlew assembleVanillaRelease assembleRfplusRelease
+    # installed next to it; both are published. They are built one at a time: shrinking both in a
+    # single invocation needs a lot more heap than R8 gets.
+    ./gradlew assembleVanillaRelease
+    ./gradlew assembleRfplusRelease
     ./gradlew bundleVanillaRelease
 fi
 
