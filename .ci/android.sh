@@ -4,7 +4,22 @@ export NDK_CCACHE=$(which ccache)
 
 if [ ! -z "${ANDROID_KEYSTORE_B64}" ]; then
     export ANDROID_KEYSTORE_FILE="${GITHUB_WORKSPACE}/ks.jks"
-    base64 --decode <<< "${ANDROID_KEYSTORE_B64}" > "${ANDROID_KEYSTORE_FILE}"
+    decoded="${GITHUB_WORKSPACE}/ks-decoded"
+    base64 --decode <<< "${ANDROID_KEYSTORE_B64}" > "${decoded}"
+    # The secret may hold either a JKS or a PKCS#12 keystore; Gradle is always handed a JKS. The
+    # trace is turned off here so that the password does not end up in the published build log.
+    keytool="${JAVA_HOME:+${JAVA_HOME}/bin/}keytool"
+    set +x
+    if ! "${keytool}" -importkeystore -noprompt \
+            -srckeystore "${decoded}" -srcstoretype PKCS12 \
+            -srcstorepass "${ANDROID_KEYSTORE_PASS}" \
+            -destkeystore "${ANDROID_KEYSTORE_FILE}" -deststoretype JKS \
+            -deststorepass "${ANDROID_KEYSTORE_PASS}"; then
+        echo "The keystore is not PKCS#12, using it as it is"
+        cp "${decoded}" "${ANDROID_KEYSTORE_FILE}"
+    fi
+    set -x
+    rm -f "${decoded}"
 fi
 
 cd src/android
