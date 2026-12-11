@@ -2,6 +2,8 @@
 
 **Azahar RF is an experimental fork of Azahar, the Nintendo 3DS emulator. It targets Adreno GPUs only.**
 
+中文说明见 [README.zh-CN.md](README.zh-CN.md)。
+
 - **Adreno only:** it is made for Android devices with a Qualcomm Adreno GPU. Other GPUs are neither supported nor tested.
 - **Experimental:** expect bugs, and things that change from one build to the next.
 - **Not an official Azahar release:** please don't report problems with it to the Azahar project.
