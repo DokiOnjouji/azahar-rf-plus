@@ -1,0 +1,94 @@
+name: release
+
+# Publishes a GitHub release for a tag, with the APKs that the android-apk workflow built for that
+# same commit, and with the notes from RELEASE_NOTES.md.
+#
+# Start it by pushing a tag onto a commit that has already been built for Android:
+#   git tag v1.0 && git push <remote> v1.0
+# It uses no marketplace actions, only git, jq and curl.
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Collect the APKs built for this commit
+        run: |
+          set -eu
+          tag="${GITHUB_REF_NAME}"
+          # The notes are taken from the tagged commit, and the commit the APKs were built from has
+          # to be that commit or one of its ancestors (the release notes and the CI files can be
+          # committed after the build without rebuilding the app).
+          git clone --quiet --filter=blob:none --no-checkout \
+            "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" notes-src
+          git -C notes-src show "${GITHUB_SHA}:RELEASE_NOTES.md" > RELEASE_NOTES.md
+          # The APKs come from the branch the Android workflow publishes them to.
+          git clone --quiet --depth 1 --branch apk-android \
+            "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" apk-src
+          short="$(printf '%s' "${GITHUB_SHA}" | cut -c1-9)"
+          for flavor in rfplus vanilla; do
+            dir="apk-src/apk/${flavor}"
+            if [ ! -d "${dir}" ]; then
+              echo "No ${flavor} APK was published; run the android-apk workflow first"
+              exit 1
+            fi
+            built="$(sed -n 's/^sha: *//p' "${dir}/info.txt")"
+            if ! git -C notes-src merge-base --is-ancestor "${built}" "${GITHUB_SHA}"; then
+              echo "The ${flavor} APK was built from ${built}, which is not part of ${GITHUB_SHA}"
+              exit 1
+            fi
+            echo "${flavor} APK was built from ${built}"
+            cat "${dir}"/azahar.apk.part* > "azahar-rf-${flavor}-${short}.apk"
+          done
+          sha256sum azahar-rf-*.apk > SHA256SUMS
+          ls -l azahar-rf-*.apk SHA256SUMS
+
+      - name: Create the release
+        run: |
+          set -eu
+          tag="${GITHUB_REF_NAME}"
+          api="https://api.github.com/repos/${GITHUB_REPOSITORY}"
+          auth="Authorization: Bearer ${GITHUB_TOKEN}"
+          payload="$(jq -n \
+            --arg tag "${tag}" \
+            --arg name "Azahar RF+ ${tag}" \
+            --arg sha "${GITHUB_SHA}" \
+            --rawfile body RELEASE_NOTES.md \
+            '{tag_name: $tag, target_commitish: $sha, name: $name, body: $body,
+              draft: false, prerelease: false}')"
+
+          release_id="$(curl -sS -H "${auth}" -H "Accept: application/vnd.github+json" \
+            "${api}/releases/tags/${tag}" | jq -r '.id // empty')"
+          if [ -z "${release_id}" ]; then
+            release_id="$(curl -sS -X POST -H "${auth}" -H "Accept: application/vnd.github+json" \
+              -d "${payload}" "${api}/releases" | jq -r '.id // empty')"
+          else
+            curl -sS -X PATCH -H "${auth}" -H "Accept: application/vnd.github+json" \
+              -d "${payload}" "${api}/releases/${release_id}" > /dev/null
+          fi
+          if [ -z "${release_id}" ]; then
+            echo "Could not create the release"
+            exit 1
+          fi
+          echo "Release id: ${release_id}"
+
+          for file in azahar-rf-*.apk SHA256SUMS; do
+            name="$(basename "${file}")"
+            # Replace an asset of the same name, so that re-running the job works.
+            existing="$(curl -sS -H "${auth}" "${api}/releases/${release_id}/assets" \
+              | jq -r --arg name "${name}" '.[] | select(.name == $name) | .id' | head -n 1)"
+            if [ -n "${existing}" ] && [ "${existing}" != "null" ]; then
+              curl -sS -X DELETE -H "${auth}" "${api}/releases/assets/${existing}" > /dev/null
+            fi
+            curl -sS -X POST -H "${auth}" -H "Content-Type: application/octet-stream" \
+              --data-binary "@${file}" \
+              "https://uploads.github.com/repos/${GITHUB_REPOSITORY}/releases/${release_id}/assets?name=${name}" \
+              > /dev/null
+            echo "Uploaded ${name}"
+          done
