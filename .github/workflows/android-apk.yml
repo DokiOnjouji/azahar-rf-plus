@@ -8,7 +8,13 @@ name: android-apk
 # branch, and the APK to the `apk-android` branch.
 #
 # Without an ANDROID_KEYSTORE_B64 secret the release build falls back to the debug keystore, which
-# is fine for sideloading the result.
+# is fine for sideloading the result, but every build then has a different signature, so it cannot
+# be installed over the previous one. With the three secrets below the build is signed with a stable
+# key instead, and the APKs install over each other:
+#
+#   ANDROID_KEYSTORE_B64   base64 of a JKS or PKCS#12 keystore
+#   ANDROID_KEY_ALIAS      the alias inside it
+#   ANDROID_KEYSTORE_PASS  its password (used for the key as well)
 
 on:
   push:
