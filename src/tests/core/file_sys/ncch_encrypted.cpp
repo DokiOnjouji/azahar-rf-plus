@@ -3,10 +3,8 @@
 // Refer to the misc/licenses/gplv2.txt file included.
 
 // Builds a synthetic encrypted NCCH and loads it through NCCHContainer, so the whole encrypted
-// path is exercised without needing a dumped game: key derivation, the per section CTR values, the
-// ExeFS/RomFS decryption, and the fallback for images whose extended header claims that .code is
-// compressed while it is stored decompressed (which is what several decrypted or re-packed dumps
-// look like).
+// path is exercised without needing a dumped game: key derivation, the per section CTR values, and
+// the ExeFS/RomFS decryption.
 
 #include <algorithm>
 #include <array>
@@ -150,11 +148,11 @@ private:
         header.romfs_size = static_cast<u32>(romfs_size / kBlockSize);
         std::memcpy(file.data(), &header, sizeof(header));
 
-        // Extended header: codeset info with the "code is compressed" bit set, then a jump id that
+        // Extended header: codeset info, then a jump id that
         // does not match the program id, so the exheader is really treated as encrypted.
         ExHeader_Header exheader{};
         std::memcpy(exheader.codeset_info.name, "TESTGAME", 8);
-        exheader.codeset_info.flags.flag = 1; // claims .code is LZSS compressed
+        exheader.codeset_info.flags.flag = 0; // .code is stored uncompressed
         exheader.codeset_info.text.address = 0x00100000;
         exheader.codeset_info.text.num_max_pages = 0x10;
         exheader.codeset_info.text.code_size = static_cast<u32>(code.size());
@@ -167,7 +165,7 @@ private:
             EncryptWithCtr(keys.primary, exheader_ctr, 0, at, kExHeaderSize);
         }
 
-        // ExeFS: one .code section, stored decompressed, encrypted with the secondary key.
+        // ExeFS: one uncompressed .code section, encrypted with the secondary key.
         {
             ExeFs_Header exefs_header{};
             std::memcpy(exefs_header.section[0].name, ".code", 6);
@@ -217,8 +215,7 @@ TEST_CASE("NCCHContainer - encrypted image", "[core][file_sys]") {
     FileSys::NCCHContainer container(fixture.Path());
     REQUIRE(container.Load() == Loader::ResultStatus::Success);
 
-    // The ExeFS header and .code are decrypted, and the "compressed" flag that lies about the
-    // section is tolerated: the code comes back exactly as it was written.
+    // The ExeFS header and .code are decrypted, so the code comes back exactly as it was written.
     std::vector<u8> code;
     REQUIRE(container.LoadSectionExeFS(".code", code) == Loader::ResultStatus::Success);
     REQUIRE(code == fixture.Code());

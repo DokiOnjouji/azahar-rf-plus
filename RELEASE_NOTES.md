@@ -32,10 +32,7 @@
 - **seed crypto** 标题可用，种子内置（1861 条），不需要 dump `seeddb.bin`。
 - **加密 CIA** 可用 `File → Install CIA...` 安装（ticket 带 title key 即可），内容在安装时用
   AES-CBC 解密并缓存到 `dec/`；压缩 CIA 走 z3ds 路径。
-- **`.code` 压缩标志容错**：零售镜像的 `.code` 一般是 LZSS 压缩，exheader 的 flag bit0 表示压缩。
-  有些工具处理过的镜像会把标志留下、数据却已解压（或尾部信息被清零），这时按 LZSS 推算出的解压
-  大小不合理，加载器就直接把这一节当代码用，而不是报 `Invalid application format`。正常镜像
-  仍走标准 LZSS 解压，不受影响。
+
 - 密钥使用内置 keyblob（`ENABLE_BUILTIN_KEYBLOB`），不需要 `aes_keys.txt`。
 
 ### 自定义字库（Font profile）
@@ -64,7 +61,7 @@
 - 新增 `rfplus` 变体：包名 `io.github.dokionjouji.azaharplus`（显示名 **Azahar RF+**），可与
   `Azahar RF`、官方 Azahar 同时安装。
 - CI 使用固定密钥签名，之后版本可**覆盖安装**（不用卸载）。
-- 新增加密 NCCH 的端到端回归测试：构造一个合成加密镜像（version 2、Secure2、exheader 谎报压缩），
+- 新增加密 NCCH 的端到端回归测试：构造一个合成加密镜像（version 2、Secure2），
   验证 exheader / ExeFS / `.code` / RomFS 都能正确解出，CI 每次都会跑。
 
 ## 原 RF 的更新（RF `9399f2793` → RF `b36570a5a` / `b36570a5a-rc`，37 个提交）

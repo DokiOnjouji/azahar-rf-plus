@@ -50,9 +50,6 @@ Games that are still encrypted can be played directly, without being decrypted b
   dumped from a real 3DS is needed.
 - Encrypted CIA files can be installed with **File -> Install CIA...** as long as their ticket
   contains the title key of the contents.
-- Images whose extended header keeps the "code is compressed" bit while the code is already
-  decompressed (tools that decrypt or trim a game do not always clear it) are loaded as they are
-  instead of being rejected; images with normal LZSS compressed code are decompressed as usual.
 
 The AES keys and the title seeds are the ones Azahar already ships with (they are embedded in the
 binary, see `ENABLE_BUILTIN_KEYBLOB`), so no `aes_keys.txt` is required either. If a title cannot
