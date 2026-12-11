@@ -25,6 +25,8 @@ on:
       # publishing steps can trigger a run.
       - 'src/**'
       - '.github/workflows/android-apk.yml'
+      # The build script is a build input too (it prepares the signing keystore).
+      - '.ci/android.sh'
       - '!src/tests/**'
   workflow_dispatch:
 
