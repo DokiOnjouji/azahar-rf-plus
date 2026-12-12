@@ -45,12 +45,13 @@ if [[ "$TARGET" == "googleplay" ]]; then
     ./gradlew assembleGooglePlayRelease
     ./gradlew bundleGooglePlayRelease
 else
-    # vanilla is the RF package name, rfplus has an application id of its own so that it can be
-    # installed next to it; both are published. They are built one at a time: shrinking both in a
-    # single invocation needs a lot more heap than R8 gets.
-    ./gradlew assembleVanillaRelease
+    # rfplus has an application id of its own, so it installs next to Azahar RF; that is the build
+    # people install, and building the vanilla flavor as well would double the native build. Set
+    # CI_BUILD_VANILLA=1 to get it too.
+    if [[ "${CI_BUILD_VANILLA:-0}" == "1" ]]; then
+        ./gradlew assembleVanillaRelease
+    fi
     ./gradlew assembleRfplusRelease
-    ./gradlew bundleVanillaRelease
 fi
 
 ccache -s -v

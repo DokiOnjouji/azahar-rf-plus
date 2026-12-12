@@ -49,6 +49,11 @@ jobs:
       LOG_DIR: /tmp/logs
       CI_LOG_BRANCH: ci-logs-android
       GITHUB_TOKEN: ${{ github.token }}
+      # Build only what the devices that run this need: arm64 only (half the native build and half
+      # the APK), no R8 pass, and only the rfplus flavor. A release build for other purposes can
+      # leave these out.
+      CI_ABIS: arm64-v8a
+      CI_SKIP_MINIFY: "1"
       # The signing key, so that the APKs of every run share one signature. Without these the
       # build falls back to the debug keystore, which changes from run to run.
       ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
@@ -70,6 +75,18 @@ jobs:
           sudo apt-get update -y
           sudo apt-get install -y ccache
 
+      # The native build is the slow part, and ccache makes a rebuild of the same sources almost
+      # free. Gradle's own caches help the Kotlin side.
+      - name: Restore the compiler cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            /tmp/ccache
+            ~/.gradle/caches
+          key: android-ccache-${{ github.sha }}
+          restore-keys: |
+            android-ccache-
+
       - name: Update Android SDK CMake version
         run: echo "y" | ${ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager "cmake;3.30.3"
 
@@ -78,6 +95,15 @@ jobs:
           set -o pipefail
           cd src
           JAVA_HOME=$JAVA_HOME_17_X64 ./.ci/android.sh 2>&1 | tee "${LOG_DIR}/android.log"
+
+      - name: Save the compiler cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            /tmp/ccache
+            ~/.gradle/caches
+          key: android-ccache-${{ github.sha }}
 
       - name: Publish log
         if: always()

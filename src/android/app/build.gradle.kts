@@ -21,7 +21,15 @@ plugins {
  * next 680 years.
  */
 val autoVersion = (((System.currentTimeMillis() / 1000) - 1451606400) / 10).toInt()
-val abiFilter = listOf("arm64-v8a", "x86_64")
+// Which ABIs the app is built for. The CI build sets CI_ABIS=arm64-v8a, which halves the native
+// build time and the APK size; a local build keeps x86_64 for the emulator.
+val abiFilter = (System.getenv("CI_ABIS") ?: "arm64-v8a,x86_64")
+    .split(',')
+    .map { it.trim() }
+    .filter { it.isNotEmpty() }
+// The CI build turns this off to save the R8 pass (and the heap it needs); a release for people to
+// install should keep it on.
+val skipMinify = System.getenv("CI_SKIP_MINIFY") != null
 
 val downloadedJniLibsPath = "${layout.buildDirectory.get().asFile.path}/downloadedJniLibs"
 
@@ -130,8 +138,8 @@ android {
             } else {
                 signingConfigs.getByName("debug")
             }
-            isMinifyEnabled = true
-            isShrinkResources = true
+            isMinifyEnabled = !skipMinify
+            isShrinkResources = !skipMinify
             proguardFiles(
                 getDefaultProguardFile("proguard-android.txt"),
                 "proguard-rules.pro"

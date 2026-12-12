@@ -39,11 +39,13 @@ jobs:
           git clone --quiet --depth 1 --branch apk-android \
             "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" apk-src
           short="$(printf '%s' "${GITHUB_SHA}" | cut -c1-9)"
+          published=0
           for flavor in rfplus vanilla; do
             dir="apk-src/apk/${flavor}"
             if [ ! -d "${dir}" ]; then
-              echo "No ${flavor} APK was published; run the android-apk workflow first"
-              exit 1
+              # The CI build only makes the rfplus flavor unless it was asked for both.
+              echo "No ${flavor} APK was published, skipping it"
+              continue
             fi
             built="$(sed -n 's/^sha: *//p' "${dir}/info.txt")"
             if ! git -C notes-src merge-base --is-ancestor "${built}" "${GITHUB_SHA}"; then
@@ -52,7 +54,12 @@ jobs:
             fi
             echo "${flavor} APK was built from ${built}"
             cat "${dir}"/azahar.apk.part* > "azahar-rf-${flavor}-${short}.apk"
+            published=$((published + 1))
           done
+          if [ "${published}" -eq 0 ]; then
+            echo "No APK was published for this commit; run the android-apk workflow first"
+            exit 1
+          fi
           sha256sum azahar-rf-*.apk > SHA256SUMS
           ls -l azahar-rf-*.apk SHA256SUMS
 
