@@ -1,4 +1,4 @@
-# Azahar RF+ v0.01-rc3 — 加密镜像支持与自定义字库
+# Azahar RF+ v0.01-rc4 — 加密镜像支持与自定义字库
 
 基于 [rfandango/azahar-rf](https://github.com/rfandango/azahar-rf) 的 `experimental` 分支
 `b36570a5a`（对应 RF 发布标签 **`b36570a5a-rc`**，2026-12-09），在其之上加入加密镜像支持、
@@ -6,10 +6,23 @@
 
 | | 版本 |
 | --- | --- |
-| 本 fork | **v0.01-rc3**（第三个测试版） |
-| 上一版 | `v0.01-rc2`（第二个测试版，含按游戏字库） |
+| 本 fork | **v0.01-rc4**（第四个测试版） |
+| 上一版 | `v0.01-rc3` |
 | 对应 RF 上游 | **`b36570a5a`**（RF `b36570a5a-rc`） |
 | 上一次整合包基于 | `9399f2793`（RF `9399f2793`） |
+
+## 相比 v0.01-rc3 的改动
+
+- **修复闪退**：选择用户文件夹后立刻崩溃。原因是新增的 `font_profile` 设置键没有在
+  `default_ini.h` 里声明，而 `Config::Reload()` 有一条断言要求每个键都必须声明，于是
+  `createConfigFile()` 阶段直接 abort（日志：`Assertion Failed: Missing declaration for key
+  'font_profile'`）。已在 `[Core]` 段补上 `font_profile =` 声明。
+- **移除无意义的加固**：回退了上一版为排查该闪退而加的「按需创建 fonts 目录」改动——那是基于
+  错误判断写的代码，闪退与它无关。
+- **构建加速**：只构建 arm64-v8a（原先 arm64 + x86_64）、CI 只出 `rfplus` 一个 flavor（原先两个）、
+  不再打 AAB、CI 关闭 R8 压缩、原生编译启用 ccache/Gradle 缓存。构建时间约 50 → 20 分钟，
+  APK 52.7 → 39.9 MB。需要 `vanilla`（RF 同包名）时可用 `CI_BUILD_VANILLA=1` 再出。
+- **Release 工作流**：允许只发布 `rfplus` 一个 flavor（缺少 vanilla 不再报错）。
 
 ## 相比 v0.01-rc2 的改动
 
