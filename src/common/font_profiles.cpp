@@ -170,7 +170,12 @@ void WriteReadMe(const std::string& directory) {
 
 std::string GetProfilesDirectory() {
     const std::string path = UserDirectory() + std::string(kProfilesFolder);
-    FileUtil::CreateFullPath(path);
+    // The user directory itself exists by the time this is called, so the folder is created with a
+    // single call: CreateFullPath asks for the creation of an empty name first when the path starts
+    // with a separator, which the Android frontend does not expect.
+    if (!FileUtil::IsDirectory(path)) {
+        FileUtil::CreateDir(path);
+    }
     WriteReadMe(path);
     return path;
 }

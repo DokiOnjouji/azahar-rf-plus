@@ -1098,10 +1098,9 @@ void Java_org_citra_citra_1emu_NativeLibrary_logUserDirectory(JNIEnv* env,
     std::string_view path = env->GetStringUTFChars(j_path, 0);
     LOG_INFO(Frontend, "User directory path: {}", path);
     env->ReleaseStringUTFChars(j_path, path.data());
-
-    // Create the fonts folder (with its explanation) up front, so that a font pack has an obvious
-    // place to be dropped into.
-    FontProfiles::GetProfilesDirectory();
+    // The fonts folder (with its explanation) is created on demand, when the font profiles are
+    // listed for the first time, rather than here: at this point the native user directory is not
+    // necessarily usable yet.
 }
 
 void Java_org_citra_citra_1emu_NativeLibrary_reloadSettings([[maybe_unused]] JNIEnv* env,
