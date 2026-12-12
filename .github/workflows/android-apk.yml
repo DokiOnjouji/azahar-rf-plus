@@ -78,6 +78,7 @@ jobs:
       # The native build is the slow part, and ccache makes a rebuild of the same sources almost
       # free. Gradle's own caches help the Kotlin side.
       - name: Restore the compiler cache
+        continue-on-error: true
         uses: actions/cache/restore@v4
         with:
           path: |
@@ -98,6 +99,7 @@ jobs:
 
       - name: Save the compiler cache
         if: always()
+        continue-on-error: true
         uses: actions/cache/save@v4
         with:
           path: |
