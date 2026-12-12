@@ -145,6 +145,11 @@ static const char* android_config_default_file_content = (BOOST_HANA_STRING(R"(
 # Range is any positive integer (but we suspect 25 - 400 is a good idea) Default is 100
 )") DECLARE_KEY(cpu_clock_percentage) BOOST_HANA_STRING(R"(
 
+[Core]
+# Font profile that replaces the 3DS system font: the name of a folder under fonts/
+# Empty (default): use the profile picked in the settings, kept in fonts/current.txt
+)") DECLARE_KEY(font_profile) BOOST_HANA_STRING(R"(
+
 [Renderer]
 # Whether to render using OpenGL
 # 1: OpenGL ES, 2: Vulkan (default)
