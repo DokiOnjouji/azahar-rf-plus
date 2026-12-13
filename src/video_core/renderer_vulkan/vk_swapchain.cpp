@@ -89,6 +89,8 @@ void Swapchain::Create(u32 width_, u32 height_, vk::SurfaceKHR surface_, bool lo
     needs_recreation = false;
 
     Destroy();
+    // The new swapchain may have fewer images than the last one
+    frame_index = 0;
 
     SetPresentMode();
     if (needs_recreation) {
