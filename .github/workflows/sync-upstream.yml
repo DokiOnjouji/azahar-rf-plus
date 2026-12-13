@@ -1,0 +1,92 @@
+name: sync-upstream
+
+# Once a day, merges new commits of the upstream RF branch into this fork's branch, and only when
+# the merge is clean: a conflict changes nothing and leaves the log (and an issue) behind. After a
+# successful merge it starts the APK build through the API, because a push made with the workflow
+# token does not start other workflows.
+#
+# Notes: scheduled runs use UTC and may start late; GitHub disables the schedule when the repository
+# has had no activity for 60 days, in which case a manual run brings it back.
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      GITHUB_TOKEN: ${{ github.token }}
+      UPSTREAM: rfandango/azahar-rf
+      UPSTREAM_BRANCH: experimental
+      TARGET_BRANCH: feature/encrypted-files
+      LOG_DIR: /tmp/logs
+      CI_LOG_BRANCH: ci-logs-sync
+    steps:
+      - name: Merge the upstream commits
+        run: |
+          mkdir -p "${LOG_DIR}"
+          set -eu
+          exec > >(tee -a "${LOG_DIR}/sync.log") 2>&1
+          base="https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git clone --quiet --branch "${TARGET_BRANCH}" "${base}" fork
+          cd fork
+          git config user.name "azahar-rf-plus ci"
+          git config user.email "ci@users.noreply.github.com"
+          git remote add upstream "https://github.com/${UPSTREAM}.git"
+          git fetch --quiet upstream "${UPSTREAM_BRANCH}"
+          if git merge-base --is-ancestor "upstream/${UPSTREAM_BRANCH}" HEAD; then
+            echo "Upstream has nothing new since $(git rev-parse --short HEAD)"
+            exit 0
+          fi
+          echo "Upstream commits to merge:"
+          git log --oneline "HEAD..upstream/${UPSTREAM_BRANCH}"
+          if ! git merge --no-edit "upstream/${UPSTREAM_BRANCH}"; then
+            echo "The merge conflicts, so nothing was pushed"
+            git diff --name-only --diff-filter=U | tee "${LOG_DIR}/conflicts.txt" || true
+            git merge --abort || true
+            exit 2
+          fi
+          git push origin "HEAD:${TARGET_BRANCH}"
+          echo "Merged upstream into ${TARGET_BRANCH} at $(git rev-parse HEAD)"
+          echo "SYNCED_SHA=$(git rev-parse HEAD)" >> "${GITHUB_ENV}"
+
+      - name: Start the APK build
+        if: env.SYNCED_SHA != ''
+        run: |
+          set -eu
+          curl -sS -X POST \
+            -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/workflows/android-apk.yml/dispatches" \
+            -d '{"ref":"feature/encrypted-files"}'
+          echo "Asked the android-apk workflow to build ${SYNCED_SHA}"
+
+      - name: Leave a note when the merge conflicted
+        if: failure()
+        run: |
+          set -eu
+          [ -s "${LOG_DIR}/conflicts.txt" ] || exit 0
+          body="$(printf 'The daily upstream merge conflicted in:\n\n```\n%s\n```\nSee the `ci-logs-sync` branch for the log.' "$(cat "${LOG_DIR}/conflicts.txt")")"
+          payload="$(jq -n --arg title "Upstream sync needs a manual merge" --arg body "${body}" \
+            '{title: $title, body: $body}')"
+          curl -sS -X POST -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+            -H "Accept: application/vnd.github+json" -d "${payload}" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/issues"
+
+      - name: Publish the log
+        if: always()
+        run: |
+          git clone --quiet --depth 1 \
+            "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" publish-src
+          bash publish-src/.ci/publish-ci-log.sh sync || true
