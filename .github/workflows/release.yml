@@ -95,12 +95,13 @@ jobs:
 
           for file in azahar-rf-*.apk SHA256SUMS; do
             name="$(basename "${file}")"
-            # Replace an asset of the same name, so that re-running the job works.
-            existing="$(curl -sS -H "${auth}" "${api}/releases/${release_id}/assets" \
-              | jq -r --arg name "${name}" '.[] | select(.name == $name) | .id' | head -n 1)"
-            if [ -n "${existing}" ] && [ "${existing}" != "null" ]; then
-              curl -sS -X DELETE -H "${auth}" "${api}/releases/assets/${existing}" > /dev/null
-            fi
+            # Drop the APKs of an earlier run of this release, so that only the current ones stay.
+            curl -sS -H "${auth}" "${api}/releases/${release_id}/assets" \
+              | jq -r '.[] | select(.name | (startswith("azahar-rf-") or . == "SHA256SUMS")) | .id' \
+              | while read -r old; do
+                  [ -n "${old}" ] && curl -sS -X DELETE -H "${auth}" \
+                    "${api}/releases/assets/${old}" > /dev/null
+                done
             curl -sS -X POST -H "${auth}" -H "Content-Type: application/octet-stream" \
               --data-binary "@${file}" \
               "https://uploads.github.com/repos/${GITHUB_REPOSITORY}/releases/${release_id}/assets?name=${name}" \

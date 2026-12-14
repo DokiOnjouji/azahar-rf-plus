@@ -91,6 +91,16 @@ jobs:
       - name: Update Android SDK CMake version
         run: echo "y" | ${ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager "cmake;3.30.3"
 
+      # The app shows a version derived from the nearest tag. Without a tag on the commit being
+      # built that is the old tag plus a count, so the tag reachable from this commit is used.
+      - name: Determine the version name
+        run: |
+          tag="$(git -C src describe --tags --abbrev=0 2>/dev/null || true)"
+          if [ -n "${tag}" ]; then
+            echo "GIT_TAG_NAME=${tag}" >> "${GITHUB_ENV}"
+            echo "Version name: ${tag}"
+          fi
+
       - name: Build
         run: |
           set -o pipefail
