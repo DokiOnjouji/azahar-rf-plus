@@ -93,15 +93,17 @@ jobs:
           fi
           echo "Release id: ${release_id}"
 
+          # Drop the assets of an earlier run of this release once, before uploading, so that the
+          # current ones are not removed again by a later round of the loop.
+          curl -sS -H "${auth}" "${api}/releases/${release_id}/assets" \
+            | jq -r '.[] | select(.name | (startswith("azahar-rf-") or . == "SHA256SUMS")) | .id' \
+            | while read -r old; do
+                if [ -n "${old}" ] && [ "${old}" != "null" ]; then
+                  curl -sS -X DELETE -H "${auth}" "${api}/releases/assets/${old}" > /dev/null
+                fi
+              done
           for file in azahar-rf-*.apk SHA256SUMS; do
             name="$(basename "${file}")"
-            # Drop the APKs of an earlier run of this release, so that only the current ones stay.
-            curl -sS -H "${auth}" "${api}/releases/${release_id}/assets" \
-              | jq -r '.[] | select(.name | (startswith("azahar-rf-") or . == "SHA256SUMS")) | .id' \
-              | while read -r old; do
-                  [ -n "${old}" ] && curl -sS -X DELETE -H "${auth}" \
-                    "${api}/releases/assets/${old}" > /dev/null
-                done
             curl -sS -X POST -H "${auth}" -H "Content-Type: application/octet-stream" \
               --data-binary "@${file}" \
               "https://uploads.github.com/repos/${GITHUB_REPOSITORY}/releases/${release_id}/assets?name=${name}" \
