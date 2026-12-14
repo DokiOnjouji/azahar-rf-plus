@@ -16,10 +16,10 @@
 
 | | 版本 |
 | --- | --- |
-| 本 fork | **v0.01-rc2**（第二个测试版） |
-| 对应 RF 上游 | **`b36570a5a`**（RF `b36570a5a-rc`，2026-12-09） |
+| 本 fork | **v0.03-rc1** |
+| 对应 RF 上游 | **`32ffb276`**（RF `experimental`，2026-12-10） |
 | RF 上一版（部分整合包基于） | `9399f2793` |
-| 当前内置 Mods | 沿用 RF `b36570a5a` 的列表，见 [README.md](README.md#built-in-mods) |
+| 当前内置 Mods | 沿用 RF `32ffb276` 的列表，见 [README.md](README.md#built-in-mods) |
 
 ## 一、加密游戏直接运行
 
@@ -85,7 +85,19 @@ The title asked for the shared system font
 字库文件必须是 **3DS 的 BCFNT 共享字体**（`shared_font.bin` / `.bcfnt`），**不是** Windows 的
 `.ttf/.otf`。想用 PC 字体需要先转换成 BCFNT。
 
-## 三、安装与升级
+## 三、绘制兼容（移植自 [Azahar-RF-GP](https://github.com/BaruaBee/Azahar-RF-GP)）
+
+RF 为了性能会跳过一些重复绘制，个别游戏依赖这些绘制：角色会闪烁/拖影，模型或贴图会短暂消失。
+**设置 → 图形 → 渲染器** 里有两个开关（默认关闭，**重启游戏生效**，也可以长按游戏单独设置）：
+
+| 选项 | 作用 | 适用情况 | 代价 |
+| --- | --- | --- | --- |
+| **保留双遍绘制** | 不跳过「双遍相似绘制」的合并优化 | 人物闪烁、动作后残影（如《大逆转裁判》） | 绘制量增加，帧率可能下降 |
+| **关闭绘制跳过优化** | 关闭全部重复绘制跳过优化（含上一项） | 模型或贴图仍会短暂消失 | 可能明显降低性能 |
+
+画面正常时保持默认（都不开）。日志里会打印 `[RF-Draw] title=... keep_twin=... keep_all=...`。
+
+## 四、安装与升级
 
 | 文件 | 应用名 | 包名 |
 | --- | --- | --- |
@@ -104,7 +116,7 @@ The title asked for the shared system font
   “加载器拿不到文件”和“格式不对”）
 - 如果已经这样传过，用 MTP / `adb push` 重新复制一份覆盖即可
 
-## 四、构建
+## 五、构建
 
 本仓库用 GitHub Actions 构建，不使用 marketplace action，只需要仓库自身的 `GITHUB_TOKEN`：
 
@@ -124,7 +136,7 @@ ANDROID_KEYSTORE_PASS   keystore 密码（store 与 key 共用）
 
 没有这些 Secret 时构建会退回 debug 签名（每个 APK 签名都不同，无法覆盖升级）。
 
-## 五、常见问题
+## 六、常见问题
 
 | 现象 | 原因 / 处理 |
 | --- | --- |

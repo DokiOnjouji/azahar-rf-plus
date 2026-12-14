@@ -1184,6 +1184,28 @@ class SettingsFragmentPresenter(
                     IntSetting.STAND_IN_SHADERS.defaultValue
                 )
             )
+            // Draw compatibility, ported from Azahar-RF-GP: for games that flicker or lose models
+            // and textures when the repeated draws are skipped.
+            add(
+                SwitchSetting(
+                    editingSettings,
+                    BooleanSetting.KEEP_TWIN_DRAWS,
+                    R.string.keep_twin_draws,
+                    R.string.keep_twin_draws_description,
+                    BooleanSetting.KEEP_TWIN_DRAWS.key,
+                    BooleanSetting.KEEP_TWIN_DRAWS.defaultValue
+                )
+            )
+            add(
+                SwitchSetting(
+                    editingSettings,
+                    BooleanSetting.KEEP_ALL_DRAWS,
+                    R.string.keep_all_draws,
+                    R.string.keep_all_draws_description,
+                    BooleanSetting.KEEP_ALL_DRAWS.key,
+                    BooleanSetting.KEEP_ALL_DRAWS.defaultValue
+                )
+            )
             add(
                 SingleChoiceSetting(
                     editingSettings,

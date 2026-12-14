@@ -1,0 +1,6 @@
+<resources>
+    <string name="keep_twin_draws">保留双遍绘制</string>
+    <string name="keep_twin_draws_description">完整绘制两遍相似的画面，可缓解闪烁和残影。开启后可能降低性能，重启游戏生效。</string>
+    <string name="keep_all_draws">关闭绘制跳过优化</string>
+    <string name="keep_all_draws_description">关闭包括双遍绘制优化在内的四项优化。若模型或贴图仍会消失，可开启此项。可能明显降低性能，重启游戏生效。</string>
+</resources>

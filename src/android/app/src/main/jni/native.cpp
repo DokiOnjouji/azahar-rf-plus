@@ -58,6 +58,7 @@
 #include "jni/applets/swkbd.h"
 #include "jni/camera/ndk_camera.h"
 #include "jni/camera/still_image_camera.h"
+#include "common/rf_render_compat.h"
 #include "jni/config.h"
 #include "jni/driver_probe.h"
 #include "network/announce_multiplayer_session.h"
@@ -311,6 +312,9 @@ static Core::System::ResultStatus RunCitra(const std::string& filepath) {
 
     // Forces a config reload on game boot, if the user changed settings in the UI
     Config game_config(program_id);
+    game_config.ApplyDrawSettings();
+    LOG_INFO(HW_GPU, "[RF-Draw] title={:016X} keep_twin={} keep_all={}", program_id,
+             RFCompat::KeepTwin(), RFCompat::KeepDraws());
     system.ApplySettings();
     Settings::LogSettings();
 

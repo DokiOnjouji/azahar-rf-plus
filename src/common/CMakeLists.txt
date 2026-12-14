@@ -38,6 +38,7 @@ add_library(citra_common STATIC EXCLUDE_FROM_ALL
     file_util.h
     font_profiles.cpp
     font_profiles.h
+    rf_render_compat.h
     hash.h
     hacks/hack_list.h
     hacks/hack_list.cpp

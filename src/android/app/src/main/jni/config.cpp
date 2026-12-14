@@ -14,6 +14,7 @@
 #include "common/logging/backend.h"
 #include "common/logging/log.h"
 #include "common/param_package.h"
+#include "common/rf_render_compat.h"
 #include "common/setting_keys.h"
 #include "common/settings.h"
 #include "core/core.h"
@@ -429,6 +430,12 @@ void Config::Reload() {
         }
     }
     LoadINI(DefaultINI::android_config_default_file_content);
+}
+
+// Global settings with the usual per-game overrides, latched before GPU creation.
+void Config::ApplyDrawSettings() {
+    RFCompat::keep_twin_draws = GetSettingFromKey<bool>("Renderer", "keep_twin_draws", false);
+    RFCompat::keep_all_draws = GetSettingFromKey<bool>("Renderer", "keep_all_draws", false);
 }
 
 void Config::LoadPerGameConfig(u64 title_id) {

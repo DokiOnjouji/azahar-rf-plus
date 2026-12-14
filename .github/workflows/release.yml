@@ -48,8 +48,9 @@ jobs:
               continue
             fi
             built="$(sed -n 's/^sha: *//p' "${dir}/info.txt")"
-            if ! git -C notes-src merge-base --is-ancestor "${built}" "${GITHUB_SHA}"; then
-              echo "The ${flavor} APK was built from ${built}, which is not part of ${GITHUB_SHA}"
+            if [ "${built}" != "${GITHUB_SHA}" ]; then
+              echo "The ${flavor} APK was built from ${built}, not from ${GITHUB_SHA}"
+              echo "Let the android-apk workflow finish for this commit, then push the tag again"
               exit 1
             fi
             echo "${flavor} APK was built from ${built}"

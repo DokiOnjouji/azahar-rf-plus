@@ -14,6 +14,9 @@ enum class BooleanSetting(
     EXPAND_TO_CUTOUT_AREA(SettingKeys.expand_to_cutout_area(), CitraSettings.SECTION_LAYOUT, false),
     SPIRV_SHADER_GEN(SettingKeys.spirv_shader_gen(), CitraSettings.SECTION_RENDERER, true),
     ASYNC_SHADERS(SettingKeys.async_shader_compilation(), CitraSettings.SECTION_RENDERER, true),
+    // Ported from Azahar-RF-GP: keep the draws the game relies on (default off, restart to apply).
+    KEEP_TWIN_DRAWS("keep_twin_draws", CitraSettings.SECTION_RENDERER, false),
+    KEEP_ALL_DRAWS("keep_all_draws", CitraSettings.SECTION_RENDERER, false),
     DISABLE_SPIRV_OPTIMIZER(
         SettingKeys.disable_spirv_optimizer(),
         CitraSettings.SECTION_RENDERER,
@@ -209,6 +212,8 @@ enum class BooleanSetting(
             PLUGIN_LOADER,
             ALLOW_PLUGIN_LOADER,
             ASYNC_SHADERS,
+            KEEP_TWIN_DRAWS,
+            KEEP_ALL_DRAWS,
             DELAY_START_LLE_MODULES,
             DETERMINISTIC_ASYNC_OPERATIONS,
             REQUIRED_ONLINE_LLE_MODULES,

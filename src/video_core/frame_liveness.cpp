@@ -10,6 +10,7 @@
 #include <tuple>
 #include "common/alignment.h"
 #include "common/assert.h"
+#include "common/rf_render_compat.h"
 #include "common/logging/log.h"
 #include "common/settings.h"
 #include "common/trace_markers.h"
@@ -72,8 +73,8 @@ void FrameLiveness::UpdateActive() {
     const bool stereo_shown =
         Settings::values.render_3d.GetValue() != Settings::StereoRenderOption::Off &&
         Settings::values.render_3d_which_display.GetValue() != Settings::StereoWhichDisplay::None;
-    const bool wanted = allowed && Settings::values.disable_right_eye_render.GetValue() &&
-                        !stereo_shown;
+    const bool wanted = allowed && !RFCompat::KeepDraws() &&
+                        Settings::values.disable_right_eye_render.GetValue() && !stereo_shown;
     if (wanted != active) {
         active = wanted;
         Forget();

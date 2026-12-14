@@ -1,0 +1,6 @@
+<resources>
+    <string name="keep_twin_draws">Keep both rendering passes</string>
+    <string name="keep_twin_draws_description">Draws both passes even when they look alike. May reduce flicker or ghosting at a performance cost. Restart the game to apply.</string>
+    <string name="keep_all_draws">Disable draw skipping optimizations</string>
+    <string name="keep_all_draws_description">Disables four optimizations, including the one above. Try this if objects still disappear. May significantly reduce performance. Restart the game to apply.</string>
+</resources>

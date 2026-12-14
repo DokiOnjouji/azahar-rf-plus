@@ -14,10 +14,10 @@
 #include <vector>
 #include "common/archives.h"
 #include "common/checked.h"
-#include "common/checked.h"
 #include "common/hacks/hack_manager.h"
 #include "common/hitch_tracker.h"
 #include "common/microprofile.h"
+#include "common/rf_render_compat.h"
 #include "common/settings.h"
 #include "common/thread.h"
 #include "common/trace_markers.h"
@@ -370,10 +370,17 @@ GPU::GPU(Core::System& system, Frontend::EmuWindow& emu_window,
     // rules are given nobody to ask, and nothing of it is in their way)
     rule_verify = std::make_unique<TargetCheck>(*this);
 #endif
-    work_rules->Add(std::make_unique<RepeatedEyeRule>(rule_verify.get()));
-    work_rules->Add(std::make_unique<RepeatedRunRule>(rule_verify.get()));
-    work_rules->Add(std::make_unique<TwinPassRule>(
-        [this](const DrawPixelCopy& copy) { CarryOutPixelCopy(copy); }, rule_verify.get()));
+    // The draw skipping rules below are performance optimisations some games rely on being carried
+    // out (their characters flicker, models or textures disappear); the two compatibility switches
+    // turn them off for such a game.
+    if (!RFCompat::KeepDraws()) {
+        work_rules->Add(std::make_unique<RepeatedEyeRule>(rule_verify.get()));
+        work_rules->Add(std::make_unique<RepeatedRunRule>(rule_verify.get()));
+        if (!RFCompat::KeepTwin()) {
+            work_rules->Add(std::make_unique<TwinPassRule>(
+                [this](const DrawPixelCopy& copy) { CarryOutPixelCopy(copy); }, rule_verify.get()));
+        }
+    }
 
     impl->vblank_event = impl->timing.RegisterEvent(
         "GPU::VBlankCallback",
