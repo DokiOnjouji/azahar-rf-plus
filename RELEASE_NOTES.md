@@ -1,15 +1,23 @@
-# Azahar RF+ v0.01-rc4 — 加密镜像支持与自定义字库
+# Azahar RF+ v0.02 — 加密镜像支持与自定义字库
 
 基于 [rfandango/azahar-rf](https://github.com/rfandango/azahar-rf) 的 `experimental` 分支
-`b36570a5a`（对应 RF 发布标签 **`b36570a5a-rc`**，2026-12-09），在其之上加入加密镜像支持、
-自定义字库与 `rfplus` 变体。
+`32ffb276`（2026-12-10），在其之上加入加密镜像支持、自定义字库与 `rfplus` 变体。
 
 | | 版本 |
 | --- | --- |
-| 本 fork | **v0.01-rc4**（第四个测试版） |
-| 上一版 | `v0.01-rc3` |
-| 对应 RF 上游 | **`b36570a5a`**（RF `b36570a5a-rc`） |
+| 本 fork | **v0.02**（沿用上游不带 rc 的版本号习惯） |
+| 上一版 | `v0.01-rc4`（最后一个带 rc 的测试版） |
+| 对应 RF 上游 | **`32ffb276`**（RF `experimental`，2026-12-10） |
 | 上一次整合包基于 | `9399f2793`（RF `9399f2793`） |
+
+## 相比 v0.01-rc4 的改动
+
+- **同步 RF `32ffb276`**（"Bundled mods: match decompressed .code hash across dump formats"）：
+  内置 Mod 原先按 exheader 的 SHA-256 匹配游戏版本，不同 dump 格式（压缩/解压、不同打包工具）
+  即使内容一致也匹配不上；现在额外支持按**解压后 `.code` 的 SHA-256** 匹配（`mod.ini` 新增
+  `code_hash` 键，`BundledMods::Begin()` 多了一个 `code` 参数），所以 60/120 FPS 等 Mod 能跨
+  dump 格式生效。
+- 版本号改为 **v0.02**（与上游发布风格一致，不再带 `-rc`）。
 
 ## 相比 v0.01-rc3 的改动
 
