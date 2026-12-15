@@ -1813,7 +1813,88 @@ void FragmentModule::DefineTexUnitSampler(u32 texture_unit) {
         switch (config.texture.texture0_type) {
         case TexturingRegs::TextureConfig::Texture2D: {
             const std::string tc = coord_of("texcoord0");
-            if (config.texture.single_level & 1u) {
+            if (config.texture.ReconstructGlyph()) {
+                // Fit a C1 Catmull-Rom alpha field. Each column of rows holds
+                // one horizontal scanline, in increasing texture coordinates.
+                out += fmt::format("vec2 glyphUv = {};\n", tc);
+                out += R"glyph(
+vec2 size0 = vec2(textureSize(tex0, 0));
+vec2 p = glyphUv * size0 - 0.5;
+vec2 px = dFdx(p), py = dFdy(p);
+vec2 origin = floor(p);
+vec4 tl = textureGather(tex0, origin / size0, 3);
+vec4 tr = textureGather(tex0, (origin + vec2(2, 0)) / size0, 3);
+vec4 bl = textureGather(tex0, (origin + vec2(0, 2)) / size0, 3);
+vec4 br = textureGather(tex0, (origin + 2.0) / size0, 3);
+mat4 rows = mat4(vec4(tl.wz, tr.wz), vec4(tl.xy, tr.xy),
+                 vec4(bl.wz, br.wz), vec4(bl.xy, br.xy));
+vec2 t = fract(p);
+vec2 t2 = t * t;
+vec2 t3 = t2 * t;
+vec2 w0 = -0.5 * t + t2 - 0.5 * t3;
+vec2 w1 = 1.0 - 2.5 * t2 + 1.5 * t3;
+vec2 w2 = 0.5 * t + 2.0 * t2 - 1.5 * t3;
+vec2 w3 = 0.5 * (t3 - t2);
+vec2 d0 = -0.5 + 2.0 * t - 1.5 * t2;
+vec2 d1 = -5.0 * t + 4.5 * t2;
+vec2 d2 = 0.5 + 4.0 * t - 4.5 * t2;
+vec2 d3 = 1.5 * t2 - t;
+vec4 wx = vec4(w0.x, w1.x, w2.x, w3.x);
+vec4 col = rows * vec4(w0.y, w1.y, w2.y, w3.y);
+float field = dot(wx, col);
+vec2 grad = vec2(dot(vec4(d0.x, d1.x, d2.x, d3.x), col),
+                 dot(wx, rows * vec4(d0.y, d1.y, d2.y, d3.y)));
+// Rasterize the half-coverage isoline using its local distance in
+// output pixels. Limit sharpening near faint strokes and flat extrema.
+float span = length(vec2(dot(grad, px), dot(grad, py)));
+float dist = (field - 0.5) / max(span, 0.125);
+float ink = smoothstep(-0.80, 0.80, dist);
+float confidence = smoothstep(0.12, 0.65, length(grad));
+float zoom = 1.0 - smoothstep(0.5, 1.0, max(length(px), length(py)));
+vec4 base = textureLod(tex0, glyphUv, 0.0);
+// The outer ring can shape edges, never add ink to a blank cell or
+// cut holes in solid masks. Preserve RGB and the original UV mapping.
+float coverage = mix(clamp(field, 0.0, 1.0), ink, 0.85 * confidence);
+float support = min(base.a, 1.0 - base.a);
+base.a += zoom * clamp(coverage - base.a, -support, support);
+return base;
+)glyph";
+            } else if (config.texture.ui_hd) {
+                // Match the direct SPIR-V path. Narrow only magnified axes, independently
+                // of the framebuffer scale. Keep at least half a texel of transition.
+                out += fmt::format("vec2 size0 = vec2(textureSize(tex0, 0));\n"
+                                   "vec2 p = {} * size0 - 0.5;\n"
+                                   "vec2 gain = clamp(2.25 - 1.25 * fwidth(p), 1.0, 2.0);\n", tc);
+                if (config.texture.ReconstructUiContour()) {
+                    // Reconstruct the 50% coverage contour from the four source alphas.
+                    // Shift the lookup along its signed normal, keeping RGB and alpha
+                    // together. The footprint stays inside this bilinear cell.
+                    out += "vec2 f = fract(p);\n"
+                           "vec4 a = textureGather(tex0, (floor(p) + 1.0) / size0, 3);\n"
+                           "vec2 slope = a.zx - a.ww;\n"
+                           "float bend = (a.w - a.z) + (a.y - a.x);\n"
+                           "float coverage = a.w + dot(f, slope) + bend * (f.x * f.y);\n"
+                           "vec2 normal = slope + bend * f.yx;\n"
+                           "vec2 zoom = gain - 1.0;\n"
+                           "vec2 shift = zoom * zoom * (normal * (1.6 * (coverage - 0.5)));\n"
+                           "vec2 w = clamp((f - 0.5) * gain + 0.5 + shift, 0.0, 1.0);\n";
+                } else if (const float strength = config.texture.UiEdgeStrength(); strength > 0.f) {
+                    // Sample the same 2x2 footprint as the final bilinear lookup. The
+                    // alpha gradient distinguishes strokes from opaque icon interiors.
+                    out += fmt::format(
+                        "vec4 a = textureGather(tex0, (floor(p) + 1.0) / size0, 3);\n"
+                        "vec2 t = fract(p).yx;\n"
+                        "float bend = (a.w - a.z) + (a.y - a.x);\n"
+                        "vec2 edge = abs(a.zx - a.ww + bend * t);\n"
+                        "vec2 turn = min(abs(bend), 1.0) * 2.6 * t * (1.0 - t);\n"
+                        "gain += (gain - 1.0) * ({} * edge - turn);\n", strength);
+                }
+                if (!config.texture.ReconstructUiContour()) {
+                    out += "vec2 w = clamp((fract(p) - 0.5) * gain + 0.5, 0.0, 1.0);\n";
+                }
+                out += "vec2 uv = (floor(p) + 0.5 + w) / size0;\n"
+                       "return textureLod(tex0, uv, 0.0);";
+            } else if (config.texture.single_level & 1u) {
                 out += fmt::format("return textureLod(tex0, {}, 0.0);", tc);
             } else if (config.texture.hardware_lod) {
                 out += fmt::format("return texture(tex0, {}, tex_lod_bias[0]);", tc);

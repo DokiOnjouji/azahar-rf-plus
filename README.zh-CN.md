@@ -16,10 +16,10 @@
 
 | | 版本 |
 | --- | --- |
-| 本 fork | **v0.03-rc1** |
-| 对应 RF 上游 | **`32ffb276`**（RF `experimental`，2026-12-10） |
+| 本 fork | **v0.04-rc1** |
+| 对应 RF 上游 | **`333d9c782`**（RF `experimental`，2026-12-10） |
 | RF 上一版（部分整合包基于） | `9399f2793` |
-| 当前内置 Mods | 沿用 RF `32ffb276` 的列表，见 [README.md](README.md#built-in-mods) |
+| 当前内置 Mods | 沿用 RF `333d9c782` 的列表，见 [README.md](README.md#built-in-mods) |
 
 ## 一、加密游戏直接运行
 
@@ -97,7 +97,22 @@ RF 为了性能会跳过一些重复绘制，个别游戏依赖这些绘制：�
 
 画面正常时保持默认（都不开）。日志里会打印 `[RF-Draw] title=... keep_twin=... keep_all=...`。
 
-## 四、安装与升级
+## 四、HD 字体增强（移植自 [Azahar-RF-GP](https://github.com/BaruaBee/Azahar-RF-GP)）
+
+放大分辨率后文字边缘发糊时，可用它重建字形边缘。
+
+**设置 → 图形 → 渲染器 → HD 字体增强**（默认关闭，**重启游戏生效**，可长按游戏单独设置）：
+
+| 档位 | 作用 |
+| --- | --- |
+| 关闭（默认） | 不启用 |
+| 轻量 | 1.5 倍起改善文字和部分图标的清晰度（Beta 5 采样） |
+| 均衡 | 1.5 倍起重建 50% 覆盖轮廓（contour） |
+| 高清 | 2 倍及以上重建笔画（Catmull-Rom glyph 场） |
+
+建议关闭纹理滤镜、采样选游戏控制或线性；可能增加 GPU 负担。日志里会打印 `[UIHD] First matching texture ...`。
+
+## 五、安装与升级
 
 | 文件 | 应用名 | 包名 |
 | --- | --- | --- |
@@ -116,7 +131,7 @@ RF 为了性能会跳过一些重复绘制，个别游戏依赖这些绘制：�
   “加载器拿不到文件”和“格式不对”）
 - 如果已经这样传过，用 MTP / `adb push` 重新复制一份覆盖即可
 
-## 五、构建
+## 六、构建
 
 本仓库用 GitHub Actions 构建，不使用 marketplace action，只需要仓库自身的 `GITHUB_TOKEN`：
 
@@ -136,7 +151,7 @@ ANDROID_KEYSTORE_PASS   keystore 密码（store 与 key 共用）
 
 没有这些 Secret 时构建会退回 debug 签名（每个 APK 签名都不同，无法覆盖升级）。
 
-## 六、常见问题
+## 七、常见问题
 
 | 现象 | 原因 / 处理 |
 | --- | --- |

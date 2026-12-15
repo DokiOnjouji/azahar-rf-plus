@@ -1,0 +1,16 @@
+<resources>
+    <string name="ui_hd">HD font enhancement</string>
+    <string name="ui_hd_description">Vulkan only. Sharpens text and some icons at 1.5× or higher. HD reconstructs strokes from 2× and may increase GPU load. Turn off texture filters and use game-controlled or linear sampling. Restart the game to apply.</string>
+    <string-array name="ui_hd_modes">
+        <item>Off (default)</item>
+        <item>Light</item>
+        <item>Balanced</item>
+        <item>HD (recommended)</item>
+    </string-array>
+    <integer-array name="ui_hd_values">
+        <item>0</item>
+        <item>1</item>
+        <item>2</item>
+        <item>3</item>
+    </integer-array>
+</resources>

@@ -1,0 +1,16 @@
+<resources>
+    <string name="ui_hd">HD 字体增强</string>
+    <string name="ui_hd_description">仅限 Vulkan。1.5 倍起改善文字和部分图标的清晰度，高清档在 2 倍及以上重建笔画，可能增加 GPU 负担。请关闭纹理滤镜，采样选游戏控制或线性。重启游戏后生效。</string>
+    <string-array name="ui_hd_modes">
+        <item>关闭（默认）</item>
+        <item>轻量</item>
+        <item>均衡</item>
+        <item>高清（推荐）</item>
+    </string-array>
+    <integer-array name="ui_hd_values">
+        <item>0</item>
+        <item>1</item>
+        <item>2</item>
+        <item>3</item>
+    </integer-array>
+</resources>

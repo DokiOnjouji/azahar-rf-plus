@@ -469,7 +469,7 @@ std::vector<u32> RelaxPrecision(const std::vector<u32>& spirv) {
 std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFragmentShader(
     const Pica::RegsInternal& regs, const Pica::Shader::UserConfig& user, bool depth_from_viewport,
     bool host_scissor, bool color_unused, u32 rows_from_top, u32 flat_zero, u32 flat_one,
-    u32 own_pixel) {
+    u32 own_pixel, u8 ui_hd) {
 
     FSConfig fs_config{regs};
     // Lighting tables that hold 0 or 1 throughout are known only from the tables themselves
@@ -479,6 +479,7 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFragmentShader(
     fs_config.texture.rows_from_top.Assign(rows_from_top);
     // Which units read the colour target at the fragment's own pixel is known only from the draw
     fs_config.texture.own_pixel.Assign(own_pixel);
+    fs_config.texture.SetUiHd(ui_hd);
     // A scissor that keeps what is inside a rectangle is the host's own scissor test, which
     // the rasterizer sets for the draw. A shader that tests it has to be able to drop
     // fragments, and with such a shader the GPU tests depth only after shading: every hidden

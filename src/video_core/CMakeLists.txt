@@ -228,6 +228,7 @@ if (ENABLE_VULKAN)
         renderer_vulkan/vk_memory_util.h
         renderer_vulkan/vk_rasterizer.cpp
         renderer_vulkan/vk_rasterizer.h
+        renderer_vulkan/ui_hd.h
         renderer_vulkan/vk_rasterizer_cache.cpp
         renderer_vulkan/vk_rasterizer_clear_substitution.cpp
         renderer_vulkan/vk_rasterizer_depth_first.cpp

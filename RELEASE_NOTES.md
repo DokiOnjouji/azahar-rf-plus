@@ -1,14 +1,20 @@
-# Azahar RF+ v0.03-rc2
+# Azahar RF+ v0.04-rc1
 
-本版同步了上游 [rfandango/azahar-rf](https://github.com/rfandango/azahar-rf) 的更新。
+本版移植了 [Azahar-RF-GP](https://github.com/BaruaBee/Azahar-RF-GP) 1.1.0 的 **HD 字体增强**
+（上游提交 `df8cbb149`，仅在 Vulkan 下生效）。
 
-## 上游更新（RF `333d9c782`，2026-12-10）
+## 新增：HD 字体增强
 
-- **Keep multi-draw blur targets at native 1x with averaged input sampling**
-  多帧模糊的目标保持原生 1x 分辨率，输入用平均采样（放大分辨率下模糊效果更稳定）。
-- **Cull flat 2D sub-pixel triangles missing 1x pixel centers when upscaled**
-  放大时剔除缺少 1x 像素中心的平面 2D 亚像素三角形（避免放大后的噪点/亮点）。
-- **Use positional pread in Z3DSReadIOFile and fstat in read-only GetSize**
-  Z3DS 分块读取改用定位 `pread`，只读的 `GetSize` 改用 `fstat`（多线程读取时更稳）。
-- **16:9: leave full-screen perspective overlays unsqueezed**
-  16:9 模式下，全屏透视叠加层不再被拉伸。
+**设置 → 图形 → 渲染器 → HD 字体增强**，默认关闭，**重启游戏生效**，可长按游戏单独设置。
+
+| 档位 | 作用 |
+| --- | --- |
+| 关闭（默认） | 不启用，行为与原版一致 |
+| 轻量 | 1.5 倍起改善文字和部分图标的清晰度（Beta 5 采样） |
+| 均衡 | 1.5 倍起重建 50% 覆盖轮廓（contour） |
+| 高清 | 2 倍及以上重建笔画（Catmull-Rom glyph 场） |
+
+- 仅对符合条件、放大显示的 UI 文字绘制生效（纯 alpha 字形、线性过滤、源 alpha 混合、非渲染目标等）
+- 建议同时关闭纹理滤镜，采样选「游戏控制」或「线性」
+- 可能增加 GPU 负担；对不缺字、文字已经不模糊的游戏无影响（默认关闭）
+- 移植自 Azahar-RF-GP，代码与文案保持一致；日志会打印 `[UIHD] First matching texture ...`

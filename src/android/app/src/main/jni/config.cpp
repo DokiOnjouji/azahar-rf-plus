@@ -17,6 +17,7 @@
 #include "common/rf_render_compat.h"
 #include "common/setting_keys.h"
 #include "common/settings.h"
+#include "video_core/renderer_vulkan/ui_hd.h"
 #include "core/core.h"
 #include "core/hle/service/cfg/cfg.h"
 #include "core/hle/service/service.h"
@@ -221,6 +222,10 @@ void Config::ReadValues() {
     ReadSetting("Renderer", Settings::values.use_limit_frames_ahead_of_gpu);
     ReadSetting("Renderer", Settings::values.use_skip_duplicate_frames);
     ReadSetting("Renderer", Settings::values.texture_filter);
+    // HD font enhancement (Azahar-RF-GP): read before the GPU starts; a per-game value wins.
+    Vulkan::UiHd::mode.store(
+        Vulkan::UiHd::Resolve(GetSettingFromKey<int>("Renderer", "ui_hd_level", 0)),
+        std::memory_order_relaxed);
     ReadSetting("Renderer", Settings::values.texture_sampling);
     // (Per game only: the Mods screen writes them to the game's own file)
     ReadSetting("Mods", Settings::values.fps_mod);

@@ -1189,6 +1189,68 @@ void FragmentModule::DefineTexSampler(u32 texture_unit) {
             relaxed = false;
             return result;
         };
+        if (texture_unit == 0 && config.texture.ui_hd) {
+            // Footprint-adaptive bilinear interpolation, matching glsl_fs_shader_gen.cpp.
+            // Full precision until the final sample, including on large font sheets.
+            const Id v2 = vec_ids.Get(2);
+            const Id size4 = GetShaderDataMember(vec_ids.Get(4), ConstS32(30), ConstU32(0u));
+            const Id size = OpVectorShuffle(v2, size4, size4, 0, 1);
+            const Id mid = ConstF32(0.5f, 0.5f);
+            const Id p = OpFSub(v2, OpFMul(v2, texcoord, size), mid);
+            const Id one = ConstF32(1.f, 1.f);
+            const Id footprint = OpFMul(v2, OpFwidth(v2, p), ConstF32(1.25f, 1.25f));
+            Id gain = OpFClamp(v2, OpFSub(v2, ConstF32(2.25f, 2.25f), footprint),
+                               one, ConstF32(2.f, 2.f));
+            const Id f = OpFract(v2, p);
+            const float strength = config.texture.UiEdgeStrength();
+            const bool contour = config.texture.ReconstructUiContour();
+            Id shift{};
+            if (contour || strength > 0.f) {
+                // Gather order: w,z across the first row and x,y across the second.
+                // At a cell boundary the transverse window vanishes, so neighbouring
+                // cells agree on the surviving weight even during subpixel motion.
+                const Id anchor = OpFDiv(v2, OpFAdd(v2, OpFloor(v2, p), one), size);
+                const Id a = OpImageGather(vec_ids.Get(4), sampled_image, anchor, ConstS32(3));
+                const Id t = OpVectorShuffle(v2, f, f, 1, 0);
+                const auto alpha = [&](u32 i) { return OpCompositeExtract(f32_id, a, i); };
+                const Id bend = OpFAdd(f32_id, OpFSub(f32_id, alpha(3), alpha(2)),
+                                        OpFSub(f32_id, alpha(1), alpha(0)));
+                const Id start = OpFSub(v2, OpVectorShuffle(v2, a, a, 2, 0),
+                                        OpVectorShuffle(v2, a, a, 3, 3));
+                const Id normal = OpFAdd(v2, start, OpVectorTimesScalar(v2, t, bend));
+                if (contour) {
+                    // The local alpha field is a bilinear polynomial. Its gradient
+                    // vanishes on flat art, and the offset vanishes at 50% coverage.
+                    const Id xy = OpFMul(f32_id, OpCompositeExtract(f32_id, f, 0),
+                                         OpCompositeExtract(f32_id, f, 1));
+                    const Id plane = OpFAdd(f32_id, alpha(3), OpDot(f32_id, f, start));
+                    const Id coverage = OpFAdd(f32_id, plane, OpFMul(f32_id, bend, xy));
+                    const Id distance = OpFSub(f32_id, coverage, ConstF32(.5f));
+                    const Id amount = OpFMul(f32_id, ConstF32(1.6f), distance);
+                    const Id zoom = OpFSub(v2, gain, one);
+                    shift = OpFMul(v2, OpFMul(v2, zoom, zoom),
+                                   OpVectorTimesScalar(v2, normal, amount));
+                } else {
+                    const Id edge = OpFAbs(v2, normal);
+                    const Id curve = OpFMin(f32_id, OpFAbs(f32_id, bend), ConstF32(1.f));
+                    const Id turn = OpFMul(v2, OpVectorTimesScalar(v2, t,
+                        OpFMul(f32_id, curve, ConstF32(2.6f))), OpFSub(v2, one, t));
+                    const Id boost = OpVectorTimesScalar(v2, edge, ConstF32(strength));
+                    gain = OpFAdd(v2, gain, OpFMul(v2, OpFSub(v2, gain, one),
+                                                   OpFSub(v2, boost, turn)));
+                }
+            }
+            const Id phase = OpFSub(v2, f, mid);
+            const Id base = OpFAdd(v2, OpFMul(v2, phase, gain), mid);
+            const Id weight = OpFClamp(v2, contour ? OpFAdd(v2, base, shift) : base,
+                                       ConstF32(0.f, 0.f), one);
+            const Id center = OpFAdd(v2, OpFloor(v2, p), mid);
+            const Id uv = OpFDiv(v2, OpFAdd(v2, center, weight), size);
+            return sampled([&] {
+                return OpImageSampleExplicitLod(vec_ids.Get(4), sampled_image, uv,
+                                                spv::ImageOperandsMask::Lod, ConstF32(0.f));
+            });
+        }
         if (config.texture.single_level & (1u << texture_unit)) {
             // The one level the texture has, whatever the formula below would come to
             return sampled([&] {

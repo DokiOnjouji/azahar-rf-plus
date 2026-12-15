@@ -133,6 +133,10 @@ private:
     /// A bit for each texture unit of the draw whose surface has its rows from the top (an ETC1
     /// texture kept in its blocks), set by SyncTextureUnits for the fragment shader's choice
     u32 rows_from_top{};
+    /// HD font enhancement: the fragment shader variant chosen for the draw (0: none), and the
+    /// variants a log line was already printed for (see Vulkan::UiHd)
+    u8 ui_hd{};
+    u32 ui_hd_reported{};
     /// A bit for each texture unit of the draw that reads the colour target from the
     /// framebuffer, set by SyncTextureUnits for the fragment shader's choice
     u32 own_pixel{};

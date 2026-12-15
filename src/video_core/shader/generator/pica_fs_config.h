@@ -209,7 +209,32 @@ struct TextureConfig {
         /// (VideoCore::RasterizerInterface::NoteDrawReadsOwnPixel): the shader reads the pixel
         /// from the framebuffer for those units and samples no texture.
         BitField<24, 3, u32> own_pixel;
+        /// HD UI (Azahar-RF-GP): off (0), legacy (1), Beta 5 (2), HDUI 3 (3..5), contour (6),
+        /// glyph (7). Set by the Vulkan renderer for the draws that pass its eligibility test;
+        /// the fragment shader sharpens the magnified UI text of those draws.
+        BitField<27, 3, u32> ui_hd;
     };
+    void SetUiHd(u8 mode) {
+        ui_hd.Assign(mode);
+    }
+    bool ReconstructUiContour() const {
+        return ui_hd.Value() == 6;
+    }
+    bool ReconstructGlyph() const {
+        return ui_hd.Value() == 7;
+    }
+    float UiEdgeStrength() const {
+        switch (ui_hd.Value()) {
+        case 3:
+            return 0.12f;
+        case 4:
+            return 0.45f;
+        case 5:
+            return 0.75f;
+        default:
+            return 0.f;
+        }
+    }
     std::array<TextureBorder, 3> texture_border_color{};
     std::array<TevStageConfigRaw, 6> tev_stages{};
 
@@ -235,7 +260,7 @@ struct TextureConfig {
     void ApplyProfile(const Profile& profile);
 
     static consteval u64 StructHash() {
-        constexpr u64 STRUCT_VERSION = 0;
+        constexpr u64 STRUCT_VERSION = 1;
 
         using T = TextureConfig;
         return Common::HashCombine(
@@ -249,6 +274,7 @@ struct TextureConfig {
             FIELD_HASH(combiner_buffer_input), FIELD_HASH(fog_mode), FIELD_HASH(fog_flip),
             FIELD_HASH(shadow_texture_orthographic), FIELD_HASH(single_level),
             FIELD_HASH(hardware_lod), FIELD_HASH(rows_from_top), FIELD_HASH(own_pixel),
+            FIELD_HASH(ui_hd),
             FIELD_HASH(texture_border_color), FIELD_HASH(tev_stages), FIELD_HASH(requested_wrap),
 
             // nested layout
@@ -476,7 +502,9 @@ struct FSConfig {
 
     [[nodiscard]] bool UsesSpirvIncompatibleConfig() const {
         const auto texture0_type = texture.texture0_type.Value();
-        return texture0_type == Pica::TexturingRegs::TextureConfig::ShadowCube ||
+        // The glyph variant uses the GLSL compiler for both live and cached shaders.
+        return texture.ReconstructGlyph() ||
+               texture0_type == Pica::TexturingRegs::TextureConfig::ShadowCube ||
                framebuffer.shadow_rendering.Value() ||
                // Min/max blend emulation is only implemented in the GLSL generator.
                framebuffer.requested_rgb_blend.RequiresMinMaxEmulation() ||

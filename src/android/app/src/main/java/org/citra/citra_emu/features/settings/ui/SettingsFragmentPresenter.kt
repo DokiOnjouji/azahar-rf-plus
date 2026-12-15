@@ -1373,6 +1373,20 @@ class SettingsFragmentPresenter(
                     IntSetting.TEXTURE_FILTER.defaultValue
                 )
             )
+            // HD font enhancement, ported from Azahar-RF-GP (Vulkan only; restart to apply).
+            add(
+                SingleChoiceSetting(
+                    editingSettings,
+                    IntSetting.UI_HD_LEVEL,
+                    R.string.ui_hd,
+                    R.string.ui_hd_description,
+                    R.array.ui_hd_modes,
+                    R.array.ui_hd_values,
+                    IntSetting.UI_HD_LEVEL.key,
+                    IntSetting.UI_HD_LEVEL.defaultValue,
+                    getValue = { editingSettings.get(IntSetting.UI_HD_LEVEL).takeIf { it in 0..3 } ?: 0 }
+                )
+            )
             add(
                 SliderSetting(
                     editingSettings,

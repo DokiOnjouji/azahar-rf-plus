@@ -40,6 +40,7 @@ struct DrawSite {
     bool fs_color_unused{};
     u8 fs_rows_from_top{};
     u8 fs_own_pixel{};
+    u8 fs_ui_hd{};
     /// Lighting tables that held 0 and 1 throughout (low and high halves) when chosen.
     u64 fs_flat_tables{};
     /// Lowest and highest vertex index, valid while has_index_range && index_generation match.

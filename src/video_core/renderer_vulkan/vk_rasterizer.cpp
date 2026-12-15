@@ -21,6 +21,7 @@
 #include "video_core/pica/pica_core.h"
 #include "video_core/renderer_vulkan/pica_to_vk.h"
 #include "video_core/renderer_vulkan/renderer_vulkan.h"
+#include "video_core/renderer_vulkan/ui_hd.h"
 #include "video_core/renderer_vulkan/vk_clear_substitution.h"
 #include "video_core/renderer_vulkan/vk_depth_first.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -1610,13 +1611,13 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed, const VideoCore::D
     if (site_matches && site->has_fs && site->fs_depth_from_viewport == depth_range.has_value() &&
         site->fs_host_scissor == host_scissor && site->fs_color_unused == color_unused &&
         site->fs_rows_from_top == rows_from_top && site->fs_own_pixel == own_pixel &&
-        site->fs_flat_tables == flat_tables) {
+        site->fs_ui_hd == ui_hd && site->fs_flat_tables == flat_tables) {
         pipeline_cache.RestoreShader(ProgramType::FS, site->fs);
     } else {
         pipeline_cache.UseFragmentShader(regs, user_config, depth_range.has_value(), host_scissor,
                                          color_unused, rows_from_top,
                                          static_cast<u32>(flat_tables),
-                                         static_cast<u32>(flat_tables >> 32), own_pixel);
+                                         static_cast<u32>(flat_tables >> 32), own_pixel, ui_hd);
         if (site) {
             site->fs = pipeline_cache.ChosenFor(ProgramType::FS);
             site->has_fs = true;
@@ -1625,6 +1626,7 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed, const VideoCore::D
             site->fs_color_unused = color_unused;
             site->fs_rows_from_top = static_cast<u8>(rows_from_top);
             site->fs_own_pixel = static_cast<u8>(own_pixel);
+            site->fs_ui_hd = ui_hd;
             site->fs_flat_tables = flat_tables;
         }
     }
@@ -1641,6 +1643,7 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed, const VideoCore::D
             fs.framebuffer.depth_from_viewport.Assign(depth_range.has_value());
             fs.texture.rows_from_top.Assign(rows_from_top);
             fs.texture.own_pixel.Assign(own_pixel);
+            fs.texture.SetUiHd(ui_hd);
             if (host_scissor && fs.framebuffer.scissor_test_mode ==
                                     Pica::RasterizerRegs::ScissorMode::Include) {
                 fs.framebuffer.scissor_test_mode.Assign(
@@ -1909,6 +1912,7 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
     const auto pica_textures = regs.texturing.GetTextures();
     rows_from_top = 0;
     own_pixel = 0;
+    ui_hd = 0;
     draw_reads.clear();
     // (The image a surface is in when the draw samples it; a cube's faces are not gathered)
     const auto reads_image = [this](vk::Image image) {
@@ -2020,7 +2024,71 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
 
         // Bind the texture provided by the rasterizer cache
         Surface& surface = res_cache.GetTextureSurface(texture);
-        Sampler& sampler = res_cache.GetSampler(texture.config);
+        const u8 hd_mode = texture_index == 0 ? UiHd::mode.load(std::memory_order_relaxed) : 0;
+        if (hd_mode) [[unlikely]] {
+            using Format = VideoCore::PixelFormat;
+            using Flags = VideoCore::SurfaceFlagBits;
+            using Config = Pica::TexturingRegs::TextureConfig;
+            using FB = Pica::FramebufferRegs;
+            using Factor = FB::BlendFactor;
+            const auto& config = texture.config;
+            const auto& m = regs.framebuffer.output_merger;
+            const auto& blend = m.alpha_blending;
+            const auto fmt = surface.pixel_format;
+            const auto scale = framebuffer->Scaling();
+            ui_hd = UiHd::Select(hd_mode, {
+                .width = surface.width,
+                .height = surface.height,
+                .scale_x_eighths = scale.EighthsX(),
+                .scale_y_eighths = scale.EighthsY(),
+                .single_plain_texture = !pica_textures[1].enabled && !pica_textures[2].enabled &&
+                                        config.type == TextureType::Texture2D &&
+                                        config.lod.max_level == 0 && surface.levels == 1,
+                .clamped = config.wrap_s <= Config::ClampToBorder &&
+                           config.wrap_t <= Config::ClampToBorder,
+                .alpha_mask = fmt == Format::A4 || fmt == Format::A8 ||
+                              fmt == Format::IA4 || fmt == Format::IA8,
+                .color_with_alpha = fmt == Format::RGBA4 || fmt == Format::RGBA8 ||
+                                    fmt == Format::RGB5A1,
+                .source_over = m.alphablend_enable &&
+                               blend.blend_equation_rgb == FB::BlendEquation::Add &&
+                               (blend.factor_source_rgb == Factor::SourceAlpha ||
+                                blend.factor_source_rgb == Factor::One) &&
+                               blend.factor_dest_rgb == Factor::OneMinusSourceAlpha,
+                .flat = regs.lighting.disable && !m.depth_write_enable &&
+                        (!m.depth_test_enable || m.depth_test_func == FB::CompareFunc::Always) &&
+                        m.fragment_operation_mode == FB::FragmentOperationMode::Default,
+                .original = !surface.IsScaled() && !surface.IsCustom() &&
+                            !True(surface.flags & (Flags::RenderTarget | Flags::ShadowSource)) &&
+                            !surface.HasPartsLeftBehind() && surface.FramebufferView() != color_view &&
+                            surface.addr != 0 && surface.addr == config.GetPhysicalAddress() &&
+                            surface.width == config.width && surface.height == config.height &&
+                            Settings::values.texture_filter.GetValue() ==
+                                Settings::TextureFilter::NoFilter &&
+                            Settings::values.texture_sampling.GetValue() !=
+                                Settings::TextureSampling::NearestNeighbor,
+                .alpha_only = fmt == Format::A4 || fmt == Format::A8,
+            });
+        }
+        // The remapped coordinates require linear interpolation. Keep the guest sampler
+        // and every other texture binding unchanged, even if they share the same atlas.
+        Sampler& sampler = [&]() -> Sampler& {
+            if (texture_index == 0 && ui_hd) {
+                if (!(ui_hd_reported & (1u << ui_hd))) {
+                    LOG_INFO(Render_Vulkan,
+                             "[UIHD] First matching texture {}x{} ({}) adaptive mode={}",
+                             surface.width, surface.height,
+                             VideoCore::PixelFormatAsString(surface.pixel_format), ui_hd);
+                    ui_hd_reported |= 1u << ui_hd;
+                }
+                auto linear = texture.config;
+                using Filter = Pica::TexturingRegs::TextureConfig::TextureFilter;
+                linear.mag_filter.Assign(Filter::Linear);
+                linear.min_filter.Assign(Filter::Linear);
+                return res_cache.GetSampler(linear);
+            }
+            return res_cache.GetSampler(texture.config);
+        }();
         if (Common::Hitches::IsEnabled()) [[unlikely]] {
             const u32 summary = Common::Hitches::SummaryNumber();
             const bool first = surface.sampled_in_summary != summary;
