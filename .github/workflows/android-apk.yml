@@ -93,6 +93,8 @@ jobs:
 
       # The app shows a version derived from the nearest tag. Without a tag on the commit being
       # built that is the old tag plus a count, so the tag reachable from this commit is used.
+      # A release tag is pushed together with the notes commit, so the build made for that
+      # commit already shows the new version.
       - name: Determine the version name
         run: |
           tag="$(git -C src describe --tags --abbrev=0 2>/dev/null || true)"
