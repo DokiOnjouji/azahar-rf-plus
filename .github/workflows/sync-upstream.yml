@@ -10,7 +10,8 @@ name: sync-upstream
 
 on:
   schedule:
-    - cron: '17 3 * * *'
+    # Temporary: every 10 minutes, to check whether schedules fire at all on this fork.
+    - cron: '*/10 * * * *'
   workflow_dispatch:
 
 permissions:
