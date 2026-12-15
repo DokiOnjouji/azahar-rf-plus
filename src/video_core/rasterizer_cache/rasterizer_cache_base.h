@@ -15,6 +15,7 @@
 #include <boost/icl/interval_map.hpp>
 #include <tsl/robin_map.h>
 
+#include "video_core/heuristics/blur_target_policy.h"
 #include "video_core/heuristics/downscaled_target_policy.h"
 #include "video_core/heuristics/late_readback_policy.h"
 #include "video_core/heuristics/scale_policy.h"
@@ -111,6 +112,19 @@ public:
     /// Remembers a texture that a draw takes at places a texel apart, the taps of a filter that
     /// steps through it by its texels (see AccelerateDisplayTransfer for what that changes)
     void NoteTexelStepped(PAddr addr, u32 width, u32 height);
+
+    /// Remembers small render targets used by a multi-draw blur filter so they stay at native 1x
+    /// scale (where guest-texel tap offsets blur smoothly instead of stamping separated copies)
+    void NoteNativeBlurTarget(PAddr src_addr, u32 src_width, u32 src_height, PAddr dst_addr,
+                              u32 dst_width, u32 dst_height);
+
+    /// Whether the buffer of these parameters is a small blur target kept at native 1x scale
+    bool IsNativeScaleBlurTarget(const SurfaceParams& params) const;
+
+    /// Whether rendering is currently upscaled above native 1x resolution
+    [[nodiscard]] bool IsUpscaled() const noexcept {
+        return !resolution_scale_factor.IsNative();
+    }
 
     /// Perform hardware accelerated memory fill according to the provided configuration
     bool AccelerateFill(const Pica::MemoryFillConfig& config);
@@ -521,6 +535,9 @@ private:
     static constexpr u32 MAX_TEXEL_STEPPED_PIXELS = 128 * 256;
     /// Whether a filter stepped through the buffer of these parameters by its texels of late
     bool IsTexelStepped(const SurfaceParams& params) const;
+
+    /// Isolated policy tracking small multi-draw blur targets kept at native 1x scale
+    BlurTargetPolicy blur_target_policy;
 
     /// A colour buffer that a shadow map was rendered into
     struct ShadowMapTarget {

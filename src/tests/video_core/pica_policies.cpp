@@ -128,6 +128,108 @@ TEST_CASE("WideScreenPolicy projection detection, config parsing, and draw decis
             policy.Decide(regs, vs_setup, [] { return false; }, [](DrawBox&) { return false; });
         CHECK(bottom == WideScales{});
     }
+
+    SECTION("Decide leaves full-screen screen-parallel perspective overlays unsqueezed with guards") {
+        WideScreenPolicy policy;
+        RegsInternal regs{};
+        ShaderSetup vs_setup{};
+        vs_setup.uniforms = MakeProjectionUniforms(0, 0.f, 2.0f, 1.2f, 0.f, -1.f);
+        vs_setup.uniforms_epoch = 1;
+
+        regs.rasterizer.viewport_size_x.Assign(ToF24Raw(120.f));
+        regs.rasterizer.viewport_size_y.Assign(ToF24Raw(200.f));
+        regs.rasterizer.viewport_corner.x.Assign(0);
+        regs.rasterizer.viewport_corner.y.Assign(0);
+        regs.pipeline.num_vertices = 6;
+        regs.lighting.disable.Assign(1);
+        regs.framebuffer.output_merger.depth_write_enable.Assign(0);
+
+        constexpr f32 factor = 15.f / 16.f;
+        policy.SetFactor(factor);
+
+        const DrawBox fe_overlay{-1.f, 1.f, -1.f, 1.f, 1.033f, 600.f, 600.f, -0.4167f, -0.4167f};
+
+        // Positive case: unlit, non-depth-writing, screen-parallel full-screen quad at w=600.
+        const WideScales overlay = policy.Decide(
+            regs, vs_setup, [] { return false; },
+            [&](DrawBox& box) {
+                box = fe_overlay;
+                return true;
+            });
+        CHECK(overlay == WideScales{1.f, 1.f, 1.f});
+
+        // Guard: lighting enabled -> keep perspective scale.
+        regs.lighting.disable.Assign(0);
+        const WideScales lit = policy.Decide(
+            regs, vs_setup, [] { return false; },
+            [&](DrawBox& box) {
+                box = fe_overlay;
+                return true;
+            });
+        CHECK(lit.y == factor);
+        regs.lighting.disable.Assign(1);
+
+        // Guard: depth write enabled -> keep perspective scale.
+        regs.framebuffer.output_merger.depth_write_enable.Assign(1);
+        const WideScales depth_write = policy.Decide(
+            regs, vs_setup, [] { return false; },
+            [&](DrawBox& box) {
+                box = fe_overlay;
+                return true;
+            });
+        CHECK(depth_write.y == factor);
+        regs.framebuffer.output_merger.depth_write_enable.Assign(0);
+
+        // Guard: varying clip W (tilted 3D plane) -> keep perspective scale.
+        DrawBox tilted = fe_overlay;
+        tilted.min_w = 590.f;
+        tilted.max_w = 610.f;
+        CHECK(policy.Decide(regs, vs_setup, [] { return false; },
+                            [&](DrawBox& box) {
+                                box = tilted;
+                                return true;
+                            })
+                  .y == factor);
+
+        // Guard: varying NDC Z -> keep perspective scale.
+        DrawBox sloped_z = fe_overlay;
+        sloped_z.max_z = -0.40f;
+        CHECK(policy.Decide(regs, vs_setup, [] { return false; },
+                            [&](DrawBox& box) {
+                                box = sloped_z;
+                                return true;
+                            })
+                  .y == factor);
+
+        // Guard: oversized close-up 3D wall (unclamped |NDC| > OVERLAY_MAX_NDC) -> keep scale.
+        DrawBox close_wall = fe_overlay;
+        close_wall.max_abs_ndc = 3.5f;
+        CHECK(policy.Decide(regs, vs_setup, [] { return false; },
+                            [&](DrawBox& box) {
+                                box = close_wall;
+                                return true;
+                            })
+                  .y == factor);
+
+        // Guard: does not cover all 4 edges (e.g. horizontal band only) -> keep perspective scale.
+        DrawBox partial = fe_overlay;
+        partial.left = -0.5f;
+        CHECK(policy.Decide(regs, vs_setup, [] { return false; },
+                            [&](DrawBox& box) {
+                                box = partial;
+                                return true;
+                            })
+                  .y == factor);
+
+        // Guard: unpopulated min_w (0) -> keep perspective scale.
+        const DrawBox unpopulated{-1.f, 1.f, -1.f, 1.f};
+        CHECK(policy.Decide(regs, vs_setup, [] { return false; },
+                            [&](DrawBox& box) {
+                                box = unpopulated;
+                                return true;
+                            })
+                  .y == factor);
+    }
 }
 
 TEST_CASE("ProgramAnalysis static bytecode walkers", "[video_core]") {

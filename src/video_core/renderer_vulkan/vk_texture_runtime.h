@@ -237,6 +237,11 @@ public:
     /// result brought down to the detail it names before it is written (TextureBlit::averages)
     void BlitAveraged(Surface& source, Surface& dest, const VideoCore::TextureBlit& blit);
 
+    /// Halves a scaled colour surface through the averaging pyramid down to its native 1x guest
+    /// dimensions and returns a sampleable view of the averaged image (for draws that shrink a
+    /// scaled scene into a native-scale blur target without point-sampling aliasing).
+    vk::ImageView AveragedSampleView(Surface& source, vk::Image& out_image);
+
     /// Generates mipmaps for all the available levels of the texture
     void GenerateMipmaps(Surface& surface);
 
@@ -366,6 +371,13 @@ private:
     /// by level, and the small images a picture gets its final size in, by that size (a few)
     Handle average_pyramid{instance};
     std::vector<std::pair<u64, Handle>> average_details;
+    struct AveragedSample {
+        u64 src_serial{};
+        u64 src_tick{};
+        Handle handle;
+        explicit AveragedSample(const Instance& instance) : handle{instance} {}
+    };
+    std::vector<AveragedSample> averaged_sample_images;
     /// Guest surfaces that needed storage usage, oldest first, see NoteStorageUse
     struct StorageUse {
         PAddr addr;

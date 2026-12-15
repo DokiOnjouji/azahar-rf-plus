@@ -3,15 +3,24 @@
 // Refer to the misc/licenses/gplv2.txt file included.
 
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <filesystem>
 #include <istream>
 #include <limits>
+#include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
 
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
+#include "common/file_derived.h"
 #include "common/file_util.h"
 #include "common/string_util.h"
 #include "common/zstd_compression.h"
@@ -185,6 +194,147 @@ TEST_CASE("SaveDataArchive read, write, and resize error handling", "[core][file
         REQUIRE(eof_n.Succeeded());
         REQUIRE(*eof_n == 0);
         REQUIRE((*r_res)->Close());
+    }
+
+    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("Z3DSReadIOFile concurrent OpenCopy over dup'd fd:// handles", "[common]") {
+    const auto dir = std::filesystem::temp_directory_path() / "azahar_test_z3ds_dup_fd";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    const std::string path = (dir / "sample.zcci").string();
+
+    constexpr std::size_t TOTAL_SIZE = 512 * 1024;
+    constexpr std::size_t FRAME_SIZE = 16 * 1024;
+    std::vector<u8> payload(TOTAL_SIZE);
+    for (std::size_t i = 0; i < payload.size(); ++i) {
+        payload[i] = static_cast<u8>((i * 131 + (i >> 8) * 17 + 7) & 0xFF);
+    }
+
+    // Create a multi-frame Z3DS file (use fd:// on POSIX/Android so standalone Android tests
+    // exercise the exact same fd:// dup() path without requiring JVM/SAF).
+    {
+#if !defined(_WIN32)
+        const int write_fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+        REQUIRE(write_fd >= 0);
+        auto raw_out = std::make_unique<FileUtil::IOFile>("fd://" + std::to_string(write_fd), "wb");
+#else
+        auto raw_out = std::make_unique<FileUtil::IOFile>(path, "wb");
+#endif
+        REQUIRE(raw_out->IsOpen());
+        const std::array<u8, 4> magic{'N', 'C', 'S', 'D'};
+        FileUtil::Z3DSWriteIOFile zout(std::move(raw_out), magic, FRAME_SIZE);
+        REQUIRE(zout.WriteBytes(payload.data(), payload.size()) == payload.size());
+        REQUIRE(zout.Close());
+#if !defined(_WIN32)
+        ::close(write_fd);
+#endif
+    }
+
+    // Open via fd://<fd> (the Android SAF path that duplicates one shared kernel file description)
+    {
+#if !defined(_WIN32)
+        const int raw_fd = ::open(path.c_str(), O_RDONLY);
+        REQUIRE(raw_fd >= 0);
+        const std::string fd_uri = "fd://" + std::to_string(raw_fd);
+        FileUtil::IOFile base_fd_holder(fd_uri, "rb");
+#else
+        FileUtil::IOFile base_fd_holder(path, "rb");
+        const int base_fd = base_fd_holder.GetFd();
+        REQUIRE(base_fd >= 0);
+        const std::string fd_uri = "fd://" + std::to_string(base_fd);
+#endif
+        REQUIRE(base_fd_holder.IsOpen());
+
+        auto underlying = std::make_unique<FileUtil::IOFile>(fd_uri, "rb");
+        REQUIRE(underlying->IsOpen());
+
+        // Verify GetSize() on read-only handles preserves the shared file offset on POSIX
+        REQUIRE(base_fd_holder.Seek(1234, SEEK_SET));
+        REQUIRE(underlying->GetSize() > 0);
+#if !defined(_WIN32)
+        REQUIRE(base_fd_holder.Tell() == 1234);
+#endif
+
+        FileUtil::Z3DSReadIOFile reader0(std::move(underlying));
+        REQUIRE(reader0.IsGood());
+        REQUIRE(reader0.GetSize() == TOTAL_SIZE);
+
+        std::vector<std::unique_ptr<FileUtil::IOFileBase>> readers;
+        readers.push_back(reader0.OpenCopy());
+        readers.push_back(reader0.OpenCopy());
+        readers.push_back(reader0.OpenCopy());
+        for (const auto& r : readers) {
+            REQUIRE(r->IsGood());
+            REQUIRE(r->GetSize() == TOTAL_SIZE);
+        }
+
+        std::atomic<bool> stop_perturbing{false};
+        std::atomic<int> failures{0};
+
+        // Hammer the shared kernel file offset directly (simulating another dup'd handle seeking
+        // to SEEK_END / random positions while ZSTD_seekable_decompress is active).
+        std::thread perturber([&] {
+            FileUtil::IOFile sibling(fd_uri, "rb");
+            std::array<u8, 64> scratch{};
+            while (!stop_perturbing.load(std::memory_order_relaxed)) {
+                sibling.Seek(0, SEEK_END);
+                sibling.GetSize();
+                sibling.Seek(0, SEEK_SET);
+                sibling.ReadBytes(scratch.data(), scratch.size());
+            }
+        });
+
+        auto worker = [&](FileUtil::IOFileBase* r, u32 seed, bool read_at_only) {
+            u32 state = seed;
+            std::vector<u8> buf(FRAME_SIZE * 2);
+            for (int iter = 0; iter < 400; ++iter) {
+                state = state * 1664525u + 1013904223u;
+                const std::size_t off = (state >> 4) % (TOTAL_SIZE - 1);
+                state = state * 1664525u + 1013904223u;
+                const std::size_t len =
+                    std::min<std::size_t>(1 + ((state >> 8) % (FRAME_SIZE * 2)), TOTAL_SIZE - off);
+
+                std::size_t got = 0;
+                if (!read_at_only && (iter & 3) == 0) {
+                    if (!r->Seek(static_cast<s64>(off), SEEK_SET)) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                        continue;
+                    }
+                    got = r->ReadBytes(buf.data(), len);
+                } else {
+                    got = r->ReadAtBytes(buf.data(), len, off);
+                }
+                if (got != len || std::memcmp(buf.data(), payload.data() + off, len) != 0) {
+                    failures.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        };
+
+        std::vector<std::thread> threads;
+        threads.emplace_back(worker, &reader0, 0x1111u, false);
+        threads.emplace_back(worker, readers[0].get(), 0x2222u, false);
+        threads.emplace_back(worker, readers[1].get(), 0x3333u, false);
+        threads.emplace_back(worker, readers[2].get(), 0x4444u, false);
+        // Also stress same-instance ReadAt concurrency alongside sequential Read/Seek on reader0
+        threads.emplace_back(worker, &reader0, 0x5555u, true);
+
+        for (auto& t : threads) {
+            t.join();
+        }
+        stop_perturbing.store(true, std::memory_order_relaxed);
+        perturber.join();
+
+        REQUIRE(failures.load() == 0);
+
+        // Explicit Close() followed by destructor must be safe (no double-free of seekable)
+        REQUIRE(reader0.Close());
+        readers.clear();
+        base_fd_holder.Close();
+#if !defined(_WIN32)
+        ::close(raw_fd);
+#endif
     }
 
     std::filesystem::remove_all(dir);

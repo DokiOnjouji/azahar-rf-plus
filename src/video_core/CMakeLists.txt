@@ -132,11 +132,13 @@ add_library(video_core STATIC EXCLUDE_FROM_ALL
     work_rules/twin_pass_rule.cpp
     work_rules/twin_pass_rule.h
     frame_liveness_explain.cpp
+    heuristics/blur_target_policy.h
     heuristics/downscaled_target_policy.h
     heuristics/late_readback_policy.h
     heuristics/pacing_policy.h
     heuristics/resolution_policy.h
     heuristics/scale_policy.h
+    heuristics/subpixel_cull_policy.h
     liveness/column_use.h
     liveness/frame_graph.cpp
     liveness/frame_graph.h

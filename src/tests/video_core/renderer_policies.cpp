@@ -6,11 +6,13 @@
 #include <fstream>
 #include <catch2/catch_test_macros.hpp>
 #include <nihstro/shader_bytecode.h>
+#include "video_core/heuristics/blur_target_policy.h"
 #include "video_core/heuristics/downscaled_target_policy.h"
 #include "video_core/heuristics/late_readback_policy.h"
 #include "video_core/heuristics/pacing_policy.h"
 #include "video_core/heuristics/resolution_policy.h"
 #include "video_core/heuristics/scale_policy.h"
+#include "video_core/heuristics/subpixel_cull_policy.h"
 #include "video_core/liveness/column_use.h"
 #include "video_core/liveness/memory_ranges.h"
 #include "video_core/pica/shader_setup.h"
@@ -1014,6 +1016,247 @@ TEST_CASE("SPIRV::GenerateVertexShader emits valid SPIR-V 1.3 across all PICA VS
                    GLSL::GenerateFixedGeometryShader(gs_cfg, gs_clip), ".geom");
         check_blob("gs_fixed_noclip", SPIRV::GenerateFixedGeometryShader(gs_cfg, gs_noclip),
                    GLSL::GenerateFixedGeometryShader(gs_cfg, gs_noclip), ".geom");
+    }
+}
+
+TEST_CASE("BlurTapDetector recognizes vertex- and UV-shifted multi-draw taps and enforces guards",
+          "[video_core]") {
+    using Detector = VideoCore::BlurTapDetector;
+    using TapDraw = Detector::TapDraw;
+    Detector detector;
+
+    const auto make_flipped_quad = [](f32 dx, f32 dy, PAddr src = 0x18400100,
+                                      PAddr dst = 0x18404180, u32 size = 64) {
+        const f32 s = static_cast<f32>(size);
+        return TapDraw{
+            .dst_addr = dst,
+            .dst_width = size,
+            .dst_height = size,
+            .src_addr = src,
+            .src_width = size,
+            .src_height = size,
+            .src_format = 0,
+            .vp_width = s,
+            .vp_height = s,
+            .count = 4,
+            .px = {s + dx, dx, s + dx, dx, 0.f, 0.f},
+            .py = {dy, dy, s + dy, s + dy, 0.f, 0.f},
+            .tx = {0.f, s, 0.f, s, 0.f, 0.f},
+            .ty = {s, s, 0.f, 0.f, 0.f, 0.f},
+        };
+    };
+
+    SECTION("Vertex-shifted 8-tap bloom ring (Stella Glow pattern)") {
+        const std::array<std::pair<f32, f32>, 8> offsets = {{
+            {-1.25f, -1.25f},
+            {-1.25f, +1.25f},
+            {+1.25f, +1.25f},
+            {+1.25f, -1.25f},
+            {0.f, +1.25f},
+            {0.f, -1.25f},
+            {+1.25f, 0.f},
+            {-1.25f, 0.f},
+        }};
+        REQUIRE_FALSE(detector.NoteDraw(make_flipped_quad(offsets[0].first, offsets[0].second)));
+        for (std::size_t i = 1; i < offsets.size(); ++i) {
+            CHECK(detector.NoteDraw(make_flipped_quad(offsets[i].first, offsets[i].second)));
+        }
+    }
+
+    SECTION("UV-shifted upright taps match identically") {
+        const auto make_uv_quad = [](f32 du, f32 dv) {
+            return TapDraw{
+                .dst_addr = 0x18404180,
+                .dst_width = 64,
+                .dst_height = 64,
+                .src_addr = 0x18400100,
+                .src_width = 64,
+                .src_height = 64,
+                .src_format = 0,
+                .vp_width = 64.f,
+                .vp_height = 64.f,
+                .count = 4,
+                .px = {0.f, 64.f, 0.f, 64.f, 0.f, 0.f},
+                .py = {0.f, 0.f, 64.f, 64.f, 0.f, 0.f},
+                .tx = {du, 64.f + du, du, 64.f + du, 0.f, 0.f},
+                .ty = {dv, dv, 64.f + dv, 64.f + dv, 0.f, 0.f},
+            };
+        };
+        REQUIRE_FALSE(detector.NoteDraw(make_uv_quad(0.f, 0.f)));
+        CHECK(detector.NoteDraw(make_uv_quad(1.f, 0.f)));
+        CHECK(detector.NoteDraw(make_uv_quad(2.f, 0.f)));
+    }
+
+    SECTION("Rejects screen-sized targets, tiny sprites, scaled draws, and out-of-range steps") {
+        // Screen-sized target (240x320 > MAX_BLUR_PIXELS)
+        TapDraw screen = make_flipped_quad(0.f, 0.f);
+        screen.dst_width = 240;
+        screen.dst_height = 320;
+        REQUIRE_FALSE(detector.NoteDraw(screen));
+        screen = make_flipped_quad(1.f, 0.f);
+        screen.dst_width = 240;
+        screen.dst_height = 320;
+        CHECK_FALSE(detector.NoteDraw(screen));
+
+        // Tiny 16x16 sprite inside 64x64 viewport (< 50% coverage)
+        const auto make_sprite = [](f32 dx) {
+            return TapDraw{
+                .dst_addr = 0x18404180,
+                .dst_width = 64,
+                .dst_height = 64,
+                .src_addr = 0x18400100,
+                .src_width = 64,
+                .src_height = 64,
+                .src_format = 0,
+                .vp_width = 64.f,
+                .vp_height = 64.f,
+                .count = 4,
+                .px = {dx, dx + 16.f, dx, dx + 16.f, 0.f, 0.f},
+                .py = {0.f, 0.f, 16.f, 16.f, 0.f, 0.f},
+                .tx = {0.f, 16.f, 0.f, 16.f, 0.f, 0.f},
+                .ty = {0.f, 0.f, 16.f, 16.f, 0.f, 0.f},
+            };
+        };
+        REQUIRE_FALSE(detector.NoteDraw(make_sprite(0.f)));
+        CHECK_FALSE(detector.NoteDraw(make_sprite(1.f)));
+
+        // Non-1:1 downsampling quad (2x texels per pixel)
+        TapDraw scaled = make_flipped_quad(0.f, 0.f);
+        for (f32& v : scaled.tx) {
+            v *= 2.f;
+        }
+        REQUIRE_FALSE(detector.NoteDraw(scaled));
+        TapDraw scaled2 = make_flipped_quad(1.f, 0.f);
+        for (f32& v : scaled2.tx) {
+            v *= 2.f;
+        }
+        CHECK_FALSE(detector.NoteDraw(scaled2));
+
+        // Zero shift and oversized shift (> MOST_TEXEL_STEP)
+        REQUIRE_FALSE(detector.NoteDraw(make_flipped_quad(0.f, 0.f)));
+        CHECK_FALSE(detector.NoteDraw(make_flipped_quad(0.f, 0.f)));
+        CHECK_FALSE(detector.NoteDraw(make_flipped_quad(8.f, 0.f)));
+
+        // Reset clears streak
+        REQUIRE_FALSE(detector.NoteDraw(make_flipped_quad(0.f, 0.f)));
+        detector.Reset();
+        CHECK_FALSE(detector.NoteDraw(make_flipped_quad(1.f, 0.f)));
+    }
+}
+
+TEST_CASE("BlurTargetPolicy tracks native-scale blur buffers, depth opt-out, expiry, LRU, and reset",
+          "[video_core]") {
+    using Policy = VideoCore::BlurTargetPolicy;
+    using T = Policy::Thresholds;
+    Policy policy;
+
+    const PAddr src = 0x18400100;
+    const PAddr dst = 0x18404180;
+
+    SECTION("Records pair, refreshes without re-adding, and expires after BUFFER_MEMORY_VBLANKS") {
+        const auto first = policy.NoteBlurPair(src, 64, 64, dst, 64, 64, 10);
+        CHECK(first.src_added);
+        CHECK(first.dst_added);
+        CHECK(policy.Count() == 2);
+
+        const auto again = policy.NoteBlurPair(src, 64, 64, dst, 64, 64, 11);
+        CHECK_FALSE(again.src_added);
+        CHECK_FALSE(again.dst_added);
+
+        CHECK(policy.IsNativeBlurTarget(src, 64, 64, 11));
+        CHECK(policy.IsNativeBlurTarget(dst, 64, 64, 11 + T::BUFFER_MEMORY_VBLANKS));
+        CHECK_FALSE(policy.IsNativeBlurTarget(dst, 64, 64, 11 + T::BUFFER_MEMORY_VBLANKS + 1));
+    }
+
+    SECTION("Depth use permanently opts that buffer out without affecting its partner") {
+        (void)policy.NoteBlurPair(src, 64, 64, dst, 64, 64, 20);
+        CHECK(policy.EvaluateFramebuffer(src, 64, 64, false, 20));
+        CHECK_FALSE(policy.EvaluateFramebuffer(src, 64, 64, true, 20));
+        CHECK_FALSE(policy.IsNativeBlurTarget(src, 64, 64, 20));
+        CHECK(policy.EvaluateFramebuffer(dst, 64, 64, false, 20));
+        CHECK(policy.IsNativeBlurTarget(dst, 64, 64, 20));
+    }
+
+    SECTION("Rejects oversized buffers, evicts LRU at cap, and Reset clears all state") {
+        const auto big = policy.NoteBlurPair(0x18000000, 256, 512, dst, 64, 64, 1);
+        CHECK_FALSE(big.src_added);
+        CHECK_FALSE(big.dst_added);
+        CHECK(policy.Empty());
+
+        for (u32 i = 0; i < T::MAX_NATIVE_BLUR_TARGETS; ++i) {
+            (void)policy.NoteBlurPair(0x18400000 + i * 0x1000, 64, 64,
+                                      0x18400000 + i * 0x1000, 64, 64, 100 + i);
+        }
+        CHECK(policy.Count() == T::MAX_NATIVE_BLUR_TARGETS);
+        const auto evict = policy.NoteBlurPair(0x18500000, 64, 64, 0x18500000, 64, 64, 200);
+        CHECK(evict.src_added);
+        CHECK(policy.Count() == T::MAX_NATIVE_BLUR_TARGETS);
+        CHECK_FALSE(policy.IsNativeBlurTarget(0x18400000, 64, 64, 200));
+        CHECK(policy.IsNativeBlurTarget(0x18500000, 64, 64, 200));
+
+        policy.Reset();
+        CHECK(policy.Empty());
+    }
+}
+
+TEST_CASE("SubpixelCullPolicy culls flat 2D triangles missing 1x pixel centers and guards boundaries",
+          "[video_core]") {
+    using Policy = VideoCore::SubpixelCullPolicy;
+
+    SECTION("Ridge Racer draw 130: keeps visible HUD quad and culls collapsed 0.5px banner") {
+        const std::array<f32, 12> px = {
+            47.f,   23.f,   47.f,   47.f,   23.f,   23.f,
+            130.25f, 129.75f, 130.25f, 130.25f, 129.75f, 129.75f,
+        };
+        const std::array<f32, 12> py = {
+            400.f, 400.f, 288.f, 288.f, 400.f, 288.f,
+            372.f, 372.f, 28.f,  28.f,  372.f, 28.f,
+        };
+        const std::array<f32, 12> w = {
+            1.f, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f,
+        };
+
+        const auto d = Policy::EvaluateTriangleList(px, py, w);
+        CHECK(d.any_culled);
+        CHECK_FALSE(d.all_culled);
+        CHECK(d.culled_triangle_mask == 0b1100ULL);
+        CHECK(d.kept_vertex_count == 6);
+    }
+
+    SECTION("All-culled single quad sets all_culled on either X or Y collapse") {
+        const std::array<f32, 6> px = {130.25f, 129.75f, 130.25f, 130.25f, 129.75f, 129.75f};
+        const std::array<f32, 6> py = {372.f, 372.f, 28.f, 28.f, 372.f, 28.f};
+        const std::array<f32, 6> w = {1.f, 1.f, 1.f, 1.f, 1.f, 1.f};
+        const auto dx = Policy::EvaluateTriangleList(px, py, w);
+        CHECK(dx.any_culled);
+        CHECK(dx.all_culled);
+        CHECK(dx.kept_vertex_count == 0);
+
+        // Swap X and Y: vertical collapsed strip [199.75, 200.25]
+        const auto dy = Policy::EvaluateTriangleList(py, px, w);
+        CHECK(dy.any_culled);
+        CHECK(dy.all_culled);
+    }
+
+    SECTION("Preserves intervals touching or straddling any 1x half-integer pixel center") {
+        CHECK(Policy::AxisMissesNativePixelCenters(129.75f, 130.25f));
+        CHECK(Policy::AxisMissesNativePixelCenters(0.0f, 0.4f));
+        CHECK_FALSE(Policy::AxisMissesNativePixelCenters(129.5f, 130.0f));
+        CHECK_FALSE(Policy::AxisMissesNativePixelCenters(130.0f, 130.5f));
+        CHECK_FALSE(Policy::AxisMissesNativePixelCenters(129.0f, 130.0f));
+        CHECK_FALSE(Policy::AxisMissesNativePixelCenters(129.4f, 129.6f));
+    }
+
+    SECTION("Rejects perspective draws (varying w) and malformed inputs") {
+        const std::array<f32, 3> px = {130.25f, 129.75f, 130.25f};
+        const std::array<f32, 3> py = {372.f, 372.f, 28.f};
+        const std::array<f32, 3> varying_w = {1.f, 1.f, 2.f};
+        const auto d = Policy::EvaluateTriangleList(px, py, varying_w);
+        CHECK_FALSE(d.any_culled);
+        CHECK_FALSE(d.all_culled);
+
+        const std::array<f32, 3> bad_w = {0.f, 0.f, 0.f};
+        CHECK_FALSE(Policy::EvaluateTriangleList(px, py, bad_w).any_culled);
     }
 }
 

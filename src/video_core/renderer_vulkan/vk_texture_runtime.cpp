@@ -1737,6 +1737,128 @@ void TextureRuntime::BlitAveraged(Surface& source, Surface& dest,
          blit.dst_level, blit.dst_rect);
 }
 
+vk::ImageView TextureRuntime::AveragedSampleView(Surface& source, vk::Image& out_image) {
+    const u32 detail_width = std::max(source.width, 1u);
+    const u32 detail_height = std::max(source.height, 1u);
+    const u32 src_width = source.GetScaledWidth();
+    const u32 src_height = source.GetScaledHeight();
+
+    auto it = std::ranges::find_if(averaged_sample_images, [&](const AveragedSample& entry) {
+        return entry.src_serial == source.serial.value && entry.handle.width == detail_width &&
+               entry.handle.height == detail_height;
+    });
+    if (it != averaged_sample_images.end() && it->src_tick == source.modification_tick) {
+        out_image = it->handle.image;
+        return it->handle.image_views[ViewType::Sample];
+    }
+
+    NoteRead(source, nullptr, "averaged downsample");
+    renderpass_cache.EndRendering();
+
+    if (it == averaged_sample_images.end()) {
+        static constexpr std::size_t MAX_AVERAGED_SAMPLES = 4;
+        if (averaged_sample_images.size() == MAX_AVERAGED_SAMPLES) {
+            Retire(std::move(averaged_sample_images.front().handle));
+            averaged_sample_images.erase(averaged_sample_images.begin());
+        }
+        averaged_sample_images.emplace_back(instance);
+        it = averaged_sample_images.end() - 1;
+        it->handle.Create(detail_width, detail_height, 1, VideoCore::TextureType::Texture2D,
+                          vk::Format::eR8G8B8A8Unorm, vk::SampleCountFlagBits::e1,
+                          vk::ImageUsageFlagBits::eTransferSrc |
+                              vk::ImageUsageFlagBits::eTransferDst |
+                              vk::ImageUsageFlagBits::eSampled,
+                          {}, vk::ImageAspectFlagBits::eColor, false, "Averaged sample");
+        scheduler.Record([image = it->handle.image](vk::CommandBuffer cmdbuf) {
+            const std::array images{image};
+            InitImages(cmdbuf, vk::ImageAspectFlagBits::eColor, images, images);
+        });
+    }
+    it->src_serial = source.serial.value;
+    it->src_tick = source.modification_tick;
+
+    using Rect = Common::Rectangle<u32>;
+    constexpr vk::AccessFlags PYRAMID_ACCESS =
+        vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite;
+    constexpr vk::AccessFlags SAMPLE_ACCESS = vk::AccessFlagBits::eTransferRead |
+                                              vk::AccessFlagBits::eTransferWrite |
+                                              vk::AccessFlagBits::eShaderRead;
+    const vk::PipelineStageFlags stages = source.PipelineStageFlags() |
+                                          vk::PipelineStageFlagBits::eTransfer |
+                                          vk::PipelineStageFlagBits::eFragmentShader;
+    const auto step = [&](vk::Image from, vk::AccessFlags from_access, u32 from_level,
+                          const Rect& from_rect, vk::Image to, vk::AccessFlags to_access,
+                          u32 to_level, const Rect& to_rect) {
+        const RecordParams params = {
+            .aspect = vk::ImageAspectFlagBits::eColor,
+            .filter = vk::Filter::eLinear,
+            .pipeline_flags = stages,
+            .src_access = from_access,
+            .dst_access = to_access,
+            .src_image = from,
+            .dst_image = to,
+        };
+        const VideoCore::TextureBlit part = {
+            .src_level = from_level,
+            .dst_level = to_level,
+            .src_layer = 0,
+            .dst_layer = 0,
+            .src_rect = from_rect,
+            .dst_rect = to_rect,
+        };
+        Common::Hitches::NotePixelsMoved(Common::Hitches::PixelMove::Blit, PixelsOf(part));
+        RecordBlit(scheduler, params, part);
+    };
+
+    const Rect src_rect{0, src_height, src_width, 0};
+    const Rect dst_rect{0, detail_height, detail_width, 0};
+    u32 width = std::max(src_width / 2, 1u);
+    u32 height = std::max(src_height / 2, 1u);
+    if (width <= detail_width && height <= detail_height) {
+        step(source.Image(), source.AccessFlags(), 0, src_rect, it->handle.image, SAMPLE_ACCESS, 0,
+             dst_rect);
+    } else {
+        if (!average_pyramid || average_pyramid.width < width || average_pyramid.height < height) {
+            const u32 new_width = std::max(width, average_pyramid.width);
+            const u32 new_height = std::max(height, average_pyramid.height);
+            if (average_pyramid) {
+                Retire(std::move(average_pyramid));
+            }
+            average_pyramid.Create(new_width, new_height,
+                                   static_cast<u32>(std::bit_width(std::max(new_width, new_height))),
+                                   VideoCore::TextureType::Texture2D, vk::Format::eR8G8B8A8Unorm,
+                                   vk::SampleCountFlagBits::e1,
+                                   vk::ImageUsageFlagBits::eTransferSrc |
+                                       vk::ImageUsageFlagBits::eTransferDst |
+                                       vk::ImageUsageFlagBits::eSampled,
+                                   {}, vk::ImageAspectFlagBits::eColor, false, "Average pyramid");
+            scheduler.Record([image = average_pyramid.image](vk::CommandBuffer cmdbuf) {
+                const std::array images{image};
+                InitImages(cmdbuf, vk::ImageAspectFlagBits::eColor, images, images);
+            });
+        }
+        const vk::Image pyramid = average_pyramid.image;
+        u32 level = 0;
+        step(source.Image(), source.AccessFlags(), 0, src_rect, pyramid, PYRAMID_ACCESS, 0,
+             Rect{0, height, width, 0});
+        while (width / 2 >= detail_width && height / 2 >= detail_height &&
+               level + 1 < average_pyramid.levels) {
+            step(pyramid, PYRAMID_ACCESS, level, Rect{0, height, width, 0}, pyramid, PYRAMID_ACCESS,
+                 level + 1, Rect{0, height / 2, width / 2, 0});
+            width /= 2;
+            height /= 2;
+            level++;
+        }
+        step(pyramid, PYRAMID_ACCESS, level, Rect{0, height, width, 0}, it->handle.image,
+             SAMPLE_ACCESS, 0, dst_rect);
+    }
+
+    CITRA_FRAME_DUMP("  vk blur input averaged: {}x{} -> {}x{}", src_width, src_height,
+                     detail_width, detail_height);
+    out_image = it->handle.image;
+    return it->handle.image_views[ViewType::Sample];
+}
+
 bool TextureRuntime::BlitTextures(Surface& source, Surface& dest,
                                   const VideoCore::TextureBlit& blit) {
     NoteRead(source, blit.src_level == 0 ? &blit.src_rect : nullptr, "a blit");

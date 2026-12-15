@@ -727,6 +727,8 @@ void RasterizerCache<T>::CopySurface(Surface& src_surface, Surface& dst_surface,
     // screens have scales of their own: it has the scale of the screen it is drawn for, and
     // what the other screen left in its memory comes to it at that scale.
     const bool keeps_scale = IsNativeScaleShadowMap(dst_surface) ||
+                             (dst_surface.res_scale.IsNative() &&
+                              IsNativeScaleBlurTarget(dst_surface)) ||
                              (ScreensDiffer() && src_sample_count <= dst_sample_count &&
                               True(dst_surface.flags & SurfaceFlagBits::RenderTarget));
     if (((src_scale > dst_scale) || (src_sample_count > dst_sample_count)) && !keeps_scale) {
@@ -1171,6 +1173,15 @@ FramebufferHelper<T> RasterizerCache<T>::GetFramebufferSurfaces(bool using_color
             if (!target->with_depth && sample_count == 1) {
                 color_params.res_scale = Common::ResolutionScale{};
             }
+        }
+        // Small offscreen blur/bloom buffers stepped through across multiple draws stay at native
+        // 1x scale so guest-texel tap offsets blur smoothly instead of stamping separated copies
+        // (Stella Glow). Like shadow maps, a buffer drawn with a depth buffer keeps full scale.
+        if (!shadow_rendering && sample_count == 1 &&
+            blur_target_policy.EvaluateFramebuffer(color_params.addr, color_params.width,
+                                                   color_params.height, using_depth_fb,
+                                                   late_frame)) {
+            color_params.res_scale = Common::ResolutionScale{};
         }
     }
     color_params.UpdateParams();
@@ -1640,7 +1651,9 @@ SurfaceId RasterizerCache<T>::FindMatch(const SurfaceParams& params, ScaleMatch 
     auto match_scale = Common::ResolutionScale::FromSteps(0);
     u8 match_sample_count = 0;
     SurfaceInterval match_interval{};
-    const bool valid_first = match_scale_type == ScaleMatch::Ignore && ScreensDiffer();
+    const bool valid_first =
+        match_scale_type == ScaleMatch::Ignore &&
+        (ScreensDiffer() || IsNativeScaleBlurTarget(params));
 
     ForEachSurfaceInRegion(params.addr, params.size, [&](SurfaceId surface_id, Surface& surface) {
         // A surface with half the scale along an axis only stands in for a request that asks
@@ -2364,6 +2377,53 @@ bool RasterizerCache<T>::IsTexelStepped(const SurfaceParams& params) const {
 }
 
 template <class T>
+void RasterizerCache<T>::NoteNativeBlurTarget(PAddr src_addr, u32 src_width, u32 src_height,
+                                              PAddr dst_addr, u32 dst_width, u32 dst_height) {
+    if (resolution_scale_factor.IsNative()) {
+        return;
+    }
+    // Only act on GPU-rendered buffers so static texture atlases can never match
+    bool src_is_render_target = false;
+    ForEachSurfaceInRegion(src_addr, 1, [&](SurfaceId, Surface& surface) {
+        if (surface.addr == src_addr && surface.width == src_width &&
+            surface.height == src_height && True(surface.flags & SurfaceFlagBits::RenderTarget)) {
+            src_is_render_target = true;
+            return true;
+        }
+        return false;
+    });
+    if (!src_is_render_target) {
+        return;
+    }
+    const auto added = blur_target_policy.NoteBlurPair(src_addr, src_width, src_height, dst_addr,
+                                                       dst_width, dst_height, late_frame);
+    if (added.src_added || added.dst_added) {
+        last_target.valid = false;
+    }
+    if (added.src_added) {
+        LOG_INFO(HW_GPU,
+                 "A multi-draw filter steps through the {}x{} buffer at {:08X}: kept at native 1x "
+                 "scale",
+                 src_width, src_height, src_addr);
+    }
+    if (added.dst_added) {
+        LOG_INFO(HW_GPU,
+                 "A multi-draw filter steps through the {}x{} buffer at {:08X}: kept at native 1x "
+                 "scale",
+                 dst_width, dst_height, dst_addr);
+    }
+}
+
+template <class T>
+bool RasterizerCache<T>::IsNativeScaleBlurTarget(const SurfaceParams& params) const {
+    if (resolution_scale_factor.IsNative()) {
+        return false;
+    }
+    return blur_target_policy.IsNativeBlurTarget(params.addr, params.width, params.height,
+                                                 late_frame);
+}
+
+template <class T>
 bool RasterizerCache<T>::IsNativeScaleShadowMap(const SurfaceParams& surface) const {
     if (!surface.res_scale.IsNative() || resolution_scale_factor.IsNative()) {
         return false;
@@ -2385,7 +2445,9 @@ bool RasterizerCache<T>::ValidateByReinterpretation(Surface& surface, SurfacePar
         }
         const Common::ResolutionScale res_scale = src_surface.res_scale;
         const u8 sample_count = src_surface.sample_count;
-        if (res_scale > surface.res_scale && IsNativeScaleShadowMap(surface)) {
+        if (res_scale > surface.res_scale &&
+            (IsNativeScaleShadowMap(surface) ||
+             (surface.res_scale.IsNative() && IsNativeScaleBlurTarget(surface)))) {
             return false;
         }
         // (A render target keeps the scale of its screen where the screens differ: CopySurface)
@@ -2485,6 +2547,7 @@ void RasterizerCache<T>::ClearAll(bool flush) {
         late_readback_policy.Reset();
         late_readback_states = {};
         downscaled_target_policy.Reset();
+        blur_target_policy.Reset();
         scale_policy.Reset();
         runtime.Finish();
         RunGarbageCollector(true);

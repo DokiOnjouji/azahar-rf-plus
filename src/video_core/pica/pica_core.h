@@ -13,6 +13,8 @@
 #include "common/common_types.h"
 #include "common/trace_markers.h"
 #include "core/hle/service/gsp/gsp_interrupt.h"
+#include "video_core/heuristics/blur_target_policy.h"
+#include "video_core/heuristics/subpixel_cull_policy.h"
 #include "video_core/pica/cover_cache.h"
 #include "video_core/pica/dirty_regs.h"
 #include "video_core/pica/geometry_pipeline.h"
@@ -284,7 +286,10 @@ private:
     std::optional<std::array<u8, 4>> VertexColourOfDraw(bool is_indexed);
     std::optional<float> VertexDepthOfDraw(bool is_indexed);
     u32 TexelStepUnitsOfDraw(bool is_indexed);
+    u32 MultiDrawTexelStepUnits(bool is_indexed);
+    VideoCore::SubpixelCullPolicy::Decision SubpixelCullFlatDraw(bool is_indexed);
     u32 OwnPixelUnitsOfDraw(bool is_indexed);
+    VideoCore::BlurTapDetector blur_tap_detector;
     bool TexelBoundsOfDraw(bool is_indexed, VideoCore::DrawTexelBounds& bounds);
     bool SmallDrawOutputHash(bool is_indexed, u64& hash);
 
@@ -576,6 +581,7 @@ public:
     void ResetHeuristics(bool reset_wide = false) {
         ForgetListRepeats();
         program_analysis.Reset();
+        blur_tap_detector.Reset();
         if (reset_wide) {
             wide_screen.Reset();
         }

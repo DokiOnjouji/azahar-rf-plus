@@ -26,12 +26,18 @@ struct WideScales {
     bool operator==(const WideScales&) const = default;
 };
 
-/// Viewport-box bounds in normalized device coordinates [-1, 1], clamped to the viewport.
+/// Viewport-box bounds in normalized device coordinates [-1, 1], clamped to the viewport,
+/// plus unclamped extent and clip-W / NDC-Z spread for screen-parallel overlay detection.
 struct DrawBox {
     f32 left{};
     f32 right{};
     f32 bottom{};
     f32 top{};
+    f32 max_abs_ndc{};
+    f32 min_w{};
+    f32 max_w{};
+    f32 min_z{};
+    f32 max_z{};
 };
 
 /**
@@ -54,6 +60,13 @@ public:
         static constexpr f32 PROJECTION_Z_TOLERANCE = 1e-3f;
         /// NDC edge threshold above which a small flat quad counts as a full-screen fade/filter.
         static constexpr f32 FULL_SCREEN_EDGE = 0.98f;
+        /// Maximum unclamped |NDC| extent for a perspective full-screen overlay quad (allows
+        /// stereoscopic parallax overscan while rejecting close-up 3D world geometry).
+        static constexpr f32 OVERLAY_MAX_NDC = 1.25f;
+        /// Relative clip-W spread tolerance for a quad to count as parallel to the screen plane.
+        static constexpr f32 SCREEN_PARALLEL_W_TOLERANCE = 1e-3f;
+        /// NDC depth spread tolerance for a quad to count as parallel to the screen plane.
+        static constexpr f32 SCREEN_PARALLEL_Z_TOLERANCE = 1e-3f;
         /// Vertex cap for small flat-quad full-screen checks (up to 2 triangles).
         static constexpr u32 MAX_SMALL_DRAW_VERTICES = 6;
         /// Draws between periodic widescreen classification logs in profile builds.
@@ -122,6 +135,30 @@ public:
         }
     }
 
+    /// Pure heuristic: returns true when a small draw on the whole top screen is an unlit,
+    /// non-depth-writing, screen-parallel full-screen overlay quad drawn through a perspective
+    /// shader (e.g. atmospheric tint or fade placed at constant eye-space depth).
+    [[nodiscard]] static bool IsFullScreenPerspectiveOverlay(const RegsInternal& regs,
+                                                             const DrawBox& box) noexcept {
+        if (!regs.lighting.disable || regs.framebuffer.output_merger.depth_write_enable) {
+            return false;
+        }
+        if (box.left > -Thresholds::FULL_SCREEN_EDGE || box.right < Thresholds::FULL_SCREEN_EDGE ||
+            box.bottom > -Thresholds::FULL_SCREEN_EDGE || box.top < Thresholds::FULL_SCREEN_EDGE) {
+            return false;
+        }
+        if (!(box.min_w > 0.f) || box.max_w < box.min_w) {
+            return false;
+        }
+        if (box.max_abs_ndc > Thresholds::OVERLAY_MAX_NDC) {
+            return false;
+        }
+        const f32 w_spread = box.max_w - box.min_w;
+        const f32 z_spread = box.max_z - box.min_z;
+        return w_spread <= Thresholds::SCREEN_PARALLEL_W_TOLERANCE * box.max_w &&
+               z_spread <= Thresholds::SCREEN_PARALLEL_Z_TOLERANCE;
+    }
+
     /// Decides scales for the draw about to be issued. Templated callbacks avoid virtual/heap cost.
     template <typename TakesGpuPictureFn, typename SmallDrawBoxFn>
     [[nodiscard]] WideScales Decide(const RegsInternal& regs, const ShaderSetup& vs_setup,
@@ -157,17 +194,36 @@ public:
         const bool whole_top_screen = half_width == 120.f && half_height == 200.f &&
                                       rasterizer.viewport_corner.x == 0 &&
                                       rasterizer.viewport_corner.y == 0;
-        if (keeps_flat_shape && whole_top_screen) {
-            out.flat = current_factor;
-            if (takes_gpu_picture()) {
-                out.flat = 1.f;
-                NoteGpuPictureFlat();
-            } else if (regs.pipeline.num_vertices <= Thresholds::MAX_SMALL_DRAW_VERTICES) {
+        if (whole_top_screen) {
+            const bool gpu_picture = keeps_flat_shape && takes_gpu_picture();
+            if (keeps_flat_shape) {
+                out.flat = gpu_picture ? 1.f : current_factor;
+                if (gpu_picture) {
+                    NoteGpuPictureFlat();
+                }
+            }
+            const bool need_flat_check = keeps_flat_shape && !gpu_picture;
+            const bool need_perspective_check =
+                axis >= 0 && regs.lighting.disable &&
+                !regs.framebuffer.output_merger.depth_write_enable;
+            if ((need_flat_check || need_perspective_check) &&
+                regs.pipeline.num_vertices <= Thresholds::MAX_SMALL_DRAW_VERTICES) {
                 DrawBox box{};
-                if (small_draw_box(box) && box.bottom <= -Thresholds::FULL_SCREEN_EDGE &&
-                    box.top >= Thresholds::FULL_SCREEN_EDGE) {
-                    out.flat = 1.f;
-                    NoteFullScreenFlat();
+                if (small_draw_box(box)) {
+                    bool full_screen_flat = false;
+                    if (need_flat_check && box.bottom <= -Thresholds::FULL_SCREEN_EDGE &&
+                        box.top >= Thresholds::FULL_SCREEN_EDGE) {
+                        out.flat = 1.f;
+                        full_screen_flat = true;
+                        NoteFullScreenFlat();
+                    }
+                    if (need_perspective_check && IsFullScreenPerspectiveOverlay(regs, box)) {
+                        out.x = 1.f;
+                        out.y = 1.f;
+                        if (!full_screen_flat) {
+                            NoteFullScreenFlat();
+                        }
+                    }
                 }
             }
         }

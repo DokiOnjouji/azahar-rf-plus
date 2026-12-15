@@ -1685,7 +1685,23 @@ void PicaCore::DrawArrays(bool is_indexed) {
 
     VideoCore::DrawTexelBounds texel_bounds;
     if (accelerate_draw) {
+        if (rasterizer->IsUpscaled()) {
+            const auto cull = SubpixelCullFlatDraw(is_indexed);
+            if (cull.any_culled) {
+                hints.subpixel_all_culled = cull.all_culled;
+                hints.subpixel_cull_mask = cull.culled_triangle_mask;
+            }
+        }
         hints.texel_step_units = TexelStepUnitsOfDraw(is_indexed);
+        if (hints.texel_step_units == 0) {
+            const u32 multi_units = MultiDrawTexelStepUnits(is_indexed);
+            if (multi_units != 0) {
+                hints.texel_step_units = multi_units;
+                hints.native_blur_target = true;
+            }
+        } else {
+            blur_tap_detector.Reset();
+        }
         if (TexelBoundsOfDraw(is_indexed, texel_bounds)) {
             hints.texel_bounds = &texel_bounds;
         }
