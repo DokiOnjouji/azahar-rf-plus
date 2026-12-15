@@ -7,6 +7,9 @@ name: android-apk
 # where the repository does not allow them. The build log is published to the `ci-logs-android`
 # branch, and the APK to the `apk-android` branch.
 #
+# The app shows the nearest tag as its version, so the build of a release is made after its tag
+# exists (the tag is moved to the commit that carried the last change).
+#
 # Without an ANDROID_KEYSTORE_B64 secret the release build falls back to the debug keystore, which
 # is fine for sideloading the result, but every build then has a different signature, so it cannot
 # be installed over the previous one. With the three secrets below the build is signed with a stable
