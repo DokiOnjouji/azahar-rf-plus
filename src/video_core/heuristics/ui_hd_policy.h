@@ -117,8 +117,8 @@ public:
         }
         // Alpha masks are common font sheets. Large colour textures are also used for background
         // art, so keep the cheaper Adaptive path for those.
-        if (!d.alpha_mask && (d.width > Thresholds::MAX_COLOUR_ADAPTIVE_DIMENSION ||
-                              d.height > Thresholds::MAX_COLOUR_ADAPTIVE_DIMENSION)) {
+        if (!d.alpha_mask && (d.width > Thresholds::MAX_COLOR_ADAPTIVE_DIMENSION ||
+                              d.height > Thresholds::MAX_COLOR_ADAPTIVE_DIMENSION)) {
             return static_cast<u8>(Variant::Adaptive);
         }
         // Treat only atlas-sized pure alpha masks as candidate glyphs. For small icons, intensity
