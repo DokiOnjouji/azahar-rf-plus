@@ -650,6 +650,21 @@ bool TextureRuntime::Reinterpret(Surface& source, Surface& dest,
         return blit_helper.ConvertD16ToRG8(source, dest, copy);
     }
 
+    if (src_format == PixelFormat::RG8 && dst_format == PixelFormat::D16 &&
+        source.sample_count == 1 && dest.sample_count == 1) {
+        return blit_helper.ConvertRG8ToD16(source, dest, copy);
+    }
+
+    if (src_format == PixelFormat::RGBA8 && dst_format == PixelFormat::D24S8 &&
+        source.sample_count == 1 && dest.sample_count == 1) {
+        return blit_helper.ConvertRGBA8ToDS24S8(source, dest, copy);
+    }
+
+    if (src_format == PixelFormat::RGBA4 && dst_format == PixelFormat::RGB5A1 &&
+        source.sample_count == 1 && dest.sample_count == 1) {
+        return blit_helper.ConvertRGBA4ToRGB5A1(source, dest, copy);
+    }
+
     LOG_WARNING(Render_Vulkan, "Unimplemented reinterpretation {}({}) -> {}({})",
                 VideoCore::PixelFormatAsString(src_format), vk::to_string(source.traits.native),
                 VideoCore::PixelFormatAsString(dst_format), vk::to_string(dest.traits.native));
