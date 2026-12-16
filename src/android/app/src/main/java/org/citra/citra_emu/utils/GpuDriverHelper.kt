@@ -47,6 +47,14 @@ object GpuDriverHelper {
 
     val driverStoragePath: DocumentFile
         get() {
+            val rawRoot = DirectoryInitialization.userRootRawDir()
+            if (rawRoot != null) {
+                val dir = File(rawRoot, "gpu_drivers")
+                if (!dir.exists()) {
+                    dir.mkdirs()
+                }
+                return DocumentFile.fromFile(dir)
+            }
             val dirUri = CitraApplication.documentsTree.folderUriHelper(
                 "/gpu_drivers",
                 createIfNotExists = true

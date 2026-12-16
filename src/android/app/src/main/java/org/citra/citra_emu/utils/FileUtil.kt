@@ -528,6 +528,14 @@ object FileUtil {
 
     fun copyToExternalStorage(sourceFile: Uri, destinationDir: DocumentFile): DocumentFile? {
         val filename = getFilename(sourceFile)
+        if (destinationDir.uri.scheme == "file") {
+            val dirPath = destinationDir.uri.path ?: return null
+            val destFile = File(dirPath, filename)
+            FileOutputStream(destFile, false).use { os ->
+                sourceFile.inputStream().use { it.copyTo(os) }
+            }
+            return DocumentFile.fromFile(destFile)
+        }
         val destinationFile = destinationDir.createFile("application/zip", filename)!!
         destinationFile.outputStream().use { os ->
             sourceFile.inputStream().use { it.copyTo(os) }
