@@ -105,4 +105,32 @@ TEST_CASE("ZstdOStreamBuf reports sink failures", "[common][zstd]") {
     REQUIRE_FALSE(buf.Complete());
 }
 
+TEST_CASE("ZstdOStreamBuf reports exact-boundary sink failure and stays failed", "[common][zstd]") {
+    int sink_calls = 0;
+    ZstdOStreamBuf buf{[&sink_calls](const u8*, std::size_t) -> std::size_t {
+        ++sink_calls;
+        return std::numeric_limits<std::size_t>::max();
+    }};
+    std::ostream stream{&buf};
+    stream.exceptions(std::ios_base::badbit);
+
+    // Write 128 KiB random chunks one at a time so the failure occurs on an exact put-area
+    // boundary (where total == count unless xsputn reports a short write).
+    const auto data = MakeTestData(256 * 1024, 99);
+    bool threw = false;
+    try {
+        for (std::size_t off = 0; off < data.size(); off += 128 * 1024) {
+            stream.write(reinterpret_cast<const char*>(data.data() + off), 128 * 1024);
+        }
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    REQUIRE(threw);
+    REQUIRE(sink_calls == 1);
+    // Sticky failure: Complete() must fail immediately without re-invoking the sink or re-feeding
+    // already-consumed bytes to ZSTD_CStream.
+    REQUIRE_FALSE(buf.Complete());
+    REQUIRE(sink_calls == 1);
+}
+
 } // namespace Common::Compression

@@ -255,6 +255,7 @@ struct ZstdOStreamBuf::Impl {
     std::vector<char> in_buf;
     std::vector<u8> out_buf;
     bool frame_ended{false};
+    bool failed{false};
 
     explicit Impl(std::function<std::size_t(const u8*, std::size_t)> writer_)
         : cstream{ZSTD_createCStream()}, writer{std::move(writer_)}, in_buf(IN_BUF_SIZE),
@@ -263,8 +264,13 @@ struct ZstdOStreamBuf::Impl {
             throw std::runtime_error("Failed to create ZSTD_CStream");
         }
         // Same frame parameters as CompressDataZSTDDefault: default level, content checksum.
-        ZSTD_CCtx_setParameter(cstream, ZSTD_c_compressionLevel, ZSTD_CLEVEL_DEFAULT);
-        ZSTD_CCtx_setParameter(cstream, ZSTD_c_checksumFlag, 1);
+        if (ZSTD_isError(
+                ZSTD_CCtx_setParameter(cstream, ZSTD_c_compressionLevel, ZSTD_CLEVEL_DEFAULT)) ||
+            ZSTD_isError(ZSTD_CCtx_setParameter(cstream, ZSTD_c_checksumFlag, 1))) {
+            ZSTD_freeCStream(cstream);
+            cstream = nullptr;
+            throw std::runtime_error("Failed to configure ZSTD_CStream parameters");
+        }
         // No explicit init: the first ZSTD_compressStream2 call begins the frame, so parameters
         // set above are honored (ZSTD_initCStream would reset them).
     }
@@ -276,18 +282,23 @@ struct ZstdOStreamBuf::Impl {
     }
 
     void CompressInto(const void* src, std::size_t len, ZSTD_EndDirective end) {
+        if (failed) {
+            throw std::runtime_error("ZSTD stream already failed");
+        }
         ZSTD_inBuffer in{src, len, 0};
         bool frame_done = false;
         do {
             ZSTD_outBuffer out{out_buf.data(), out_buf.size(), 0};
             const std::size_t ret = ZSTD_compressStream2(cstream, &out, &in, end);
             if (ZSTD_isError(ret)) {
+                failed = true;
                 throw std::runtime_error(std::string("ZSTD_compressStream2 failed: ") +
                                          ZSTD_getErrorName(ret));
             }
             if (out.pos > 0) {
                 const std::size_t written = writer(out_buf.data(), out.pos);
                 if (written == std::numeric_limits<std::size_t>::max() || written != out.pos) {
+                    failed = true;
                     throw std::runtime_error("I/O error writing ZSTD stream");
                 }
             }
@@ -309,6 +320,9 @@ ZstdOStreamBuf::ZstdOStreamBuf(std::function<std::size_t(const u8*, std::size_t)
 ZstdOStreamBuf::~ZstdOStreamBuf() = default;
 
 ZstdOStreamBuf::int_type ZstdOStreamBuf::overflow(int_type ch) {
+    if (impl->failed || impl->frame_ended) {
+        return traits_type::eof();
+    }
     if (ch != traits_type::eof()) {
         if (pptr() == epptr()) {
             // Put area full: drain it to make room for the incoming byte.
@@ -326,6 +340,9 @@ ZstdOStreamBuf::int_type ZstdOStreamBuf::overflow(int_type ch) {
 }
 
 std::streamsize ZstdOStreamBuf::xsputn(const char* src, std::streamsize count) {
+    if (impl->failed || impl->frame_ended) {
+        return 0;
+    }
     std::streamsize total = 0;
     while (total < count) {
         const std::size_t avail = static_cast<std::size_t>(epptr() - pptr());
@@ -338,7 +355,9 @@ std::streamsize ZstdOStreamBuf::xsputn(const char* src, std::streamsize count) {
             try {
                 impl->CompressInto(impl->in_buf.data(), impl->in_buf.size(), ZSTD_e_continue);
             } catch (const std::exception&) {
-                break;
+                // Report a short write (< count) even when this chunk filled the put area on the
+                // exact final byte so std::ostream sets badbit immediately.
+                return total - static_cast<std::streamsize>(take);
             }
             pbump(-static_cast<int>(impl->in_buf.size()));
         }
@@ -347,6 +366,9 @@ std::streamsize ZstdOStreamBuf::xsputn(const char* src, std::streamsize count) {
 }
 
 int ZstdOStreamBuf::sync() {
+    if (impl->failed || impl->frame_ended) {
+        return -1;
+    }
     try {
         const std::size_t buffered = static_cast<std::size_t>(pptr() - pbase());
         if (buffered > 0) {
@@ -360,6 +382,9 @@ int ZstdOStreamBuf::sync() {
 }
 
 bool ZstdOStreamBuf::Complete() {
+    if (impl->failed) {
+        return false;
+    }
     if (impl->frame_ended) {
         return true;
     }
