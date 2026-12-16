@@ -21,7 +21,6 @@ jobs:
       # The commands below use git and curl directly, so the token has to be in the environment.
       GITHUB_TOKEN: ${{ github.token }}
       LOG_DIR: /tmp/logs
-      CI_LOG_BRANCH: ci-logs-release
     steps:
       - name: Collect the APKs built for this commit
         run: |
@@ -111,10 +110,3 @@ jobs:
               > /dev/null
             echo "Uploaded ${name}"
           done
-
-      - name: Publish the log
-        if: always()
-        run: |
-          git clone --quiet --depth 1 \
-            "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" publish-src
-          bash publish-src/.ci/publish-ci-log.sh release

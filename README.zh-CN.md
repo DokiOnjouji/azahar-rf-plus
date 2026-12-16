@@ -151,6 +151,8 @@ RF 为了性能会跳过一些重复绘制，个别游戏依赖这些绘制：�
 | `ci-build-logs` | Linux 上编译 + 跑单元测试，日志发布到 `ci-logs` 分支 |
 | `release` | 推送 `v*` 标签时，把该提交的 APK + `SHA256SUMS` + 发布说明发成 Release |
 
+上游 RF 的更新由维护者手动合并（`git fetch origin && git merge origin/experimental`）；仓库没有定时合并工作流（fork 仓库的 schedule 默认不生效）。
+
 正式签名需要三个仓库 Secret：
 
 ```
