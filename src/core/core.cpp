@@ -253,13 +253,14 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
 
     Signal signal{Signal::None};
     u32 param{};
-    {
+    if (has_pending_signal.load(std::memory_order_acquire)) [[unlikely]] {
         std::scoped_lock lock{signal_mutex};
         if (current_signal != Signal::None) {
             signal = current_signal;
             param = signal_param;
             current_signal = Signal::None;
         }
+        has_pending_signal.store(false, std::memory_order_relaxed);
     }
     switch (signal) {
     case Signal::Reset: {
@@ -353,22 +354,17 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
 
     // All cores should have executed the same amount of ticks. If this is not the case an event was
     // scheduled with a cycles_into_future smaller then the current downcount.
-    // So we have to get those cores to the same global time first
-    u64 global_ticks = timing->GetGlobalTicks();
+    // So we have to get those cores to the same global time first.
+    // Scan read-only first so small JIT overshoots (<= min_delay) don't pay redundant Advance +
+    // Reschedule work before falling through to the synchronized round below.
+    const u64 global_ticks = timing->GetGlobalTicks();
     s64 max_delay = 0;
-    ARM_Interface* current_core_to_execute = nullptr;
-    for (auto& cpu_core : cpu_cores) {
-        if (cpu_core->GetTimer().GetTicks() < global_ticks) {
-            s64 delay = global_ticks - cpu_core->GetTimer().GetTicks();
-            running_core = cpu_core.get();
-            kernel->SetRunningCPU(running_core);
-            cpu_core->GetTimer().Advance();
-            cpu_core->PrepareReschedule();
-            kernel->GetThreadManager(cpu_core->GetID()).Reschedule();
-            cpu_core->GetTimer().SetNextSlice(delay);
+    for (const auto& cpu_core : cpu_cores) {
+        const u64 core_ticks = cpu_core->GetTimer().GetTicks();
+        if (core_ticks < global_ticks) {
+            const s64 delay = static_cast<s64>(global_ticks - core_ticks);
             if (max_delay < delay) {
                 max_delay = delay;
-                current_core_to_execute = cpu_core.get();
             }
         }
     }
@@ -386,57 +382,132 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
     tally.Report();
 #endif
     if (max_delay > min_delay) {
+        // Advance lagging cores and prefer catching up a busy core before any idle lagging core
+        // so idle cores never jump ahead of a busy core that may wake them.
+        ARM_Interface* best_busy_core = nullptr;
+        Kernel::Thread* best_busy_thread = nullptr;
+        s64 best_busy_delay = 0;
+        for (auto& cpu_core : cpu_cores) {
+            auto& timer = cpu_core->GetTimer();
+            if (timer.GetTicks() >= global_ticks) {
+                continue;
+            }
+            if (timer.AdvanceFast()) {
+                running_core = cpu_core.get();
+                kernel->SetRunningCPU(running_core);
+                timer.FireDueEvents();
+            }
+            auto& tm = kernel->GetThreadManager(cpu_core->GetID());
+            if (tm.GetCurrentThread() != nullptr || tm.HaveReadyThreads()) {
+                running_core = cpu_core.get();
+                kernel->SetRunningCPU(running_core);
+                cpu_core->PrepareReschedule();
+                tm.Reschedule();
+            }
+            Kernel::Thread* thread = tm.GetCurrentThread();
+            if (thread != nullptr) {
+                const s64 delay = static_cast<s64>(global_ticks - timer.GetTicks());
+                if (best_busy_core == nullptr || delay > best_busy_delay) {
+                    best_busy_delay = delay;
+                    best_busy_core = cpu_core.get();
+                    best_busy_thread = thread;
+                }
+            }
+        }
+
+        if (best_busy_core != nullptr && best_busy_delay == max_delay) {
+            best_busy_core->GetTimer().SetNextSlice(best_busy_delay);
 #ifdef CITRA_ENABLE_TRACE_MARKERS
-        tally.catch_ups++;
-        tally.catch_up_ticks += static_cast<u64>(max_delay);
-        tally.catch_ups_by_core[current_core_to_execute->GetID() & 3]++;
+            tally.catch_ups++;
+            tally.catch_up_ticks += static_cast<u64>(best_busy_delay);
+            tally.catch_ups_by_core[best_busy_core->GetID() & 3]++;
 #endif
-        LOG_TRACE(Core_ARM11, "Core {} running (delayed) for {} ticks",
-                  current_core_to_execute->GetID(),
-                  current_core_to_execute->GetTimer().GetDowncount());
-        if (running_core != current_core_to_execute) {
-            running_core = current_core_to_execute;
+            LOG_TRACE(Core_ARM11, "Core {} running (delayed) for {} ticks", best_busy_core->GetID(),
+                      best_busy_core->GetTimer().GetDowncount());
+            running_core = best_busy_core;
             kernel->SetRunningCPU(running_core);
-        }
-        Kernel::Thread* thread = kernel->GetCurrentThreadManager().GetCurrentThread();
-        const u64 start_ticks = current_core_to_execute->GetTimer().GetTicks();
-        // The thread may be gone once it has run
-        const u32 thread_id = thread ? thread->GetThreadId() : 0;
-        const u32 thread_priority = thread ? thread->GetPriority() : 0;
-        if (thread == nullptr) {
-            LOG_TRACE(Core_ARM11, "Core {} idling", current_core_to_execute->GetID());
-            current_core_to_execute->GetTimer().Idle();
-            PrepareReschedule();
+            const u64 start_ticks = best_busy_core->GetTimer().GetTicks();
+            // The thread may be gone once it has run
+            const u32 thread_id = best_busy_thread->GetThreadId();
+            const u32 thread_priority = best_busy_thread->GetPriority();
+            ExecuteCore(*best_busy_core, best_busy_thread, tight_loop);
+            Common::Hitches::NoteGuestSlice(
+                static_cast<u32>(best_busy_core->GetID()), false, thread_id, thread_priority,
+                best_busy_core->GetTimer().GetTicks() - start_ticks);
+            if (status != ResultStatus::Success) {
+                return status;
+            }
+            Reschedule();
         } else {
-            ExecuteCore(*current_core_to_execute, thread, tight_loop);
+            // Advance lagging idle cores together up to the earliest next timer event among them,
+            // capped at global_ticks (and at any busy lagging core's ticks so idle cores never
+            // jump ahead of a busy core).
+            u64 target_ticks =
+                best_busy_core != nullptr ? best_busy_core->GetTimer().GetTicks() : global_ticks;
+            for (const auto& cpu_core : cpu_cores) {
+                const auto& timer = cpu_core->GetTimer();
+                const u64 core_ticks = timer.GetTicks();
+                if (core_ticks < target_ticks) {
+                    const u64 next_limit = core_ticks + static_cast<u64>(timer.GetMaxSliceLength());
+                    target_ticks = std::min(target_ticks, next_limit);
+                }
+            }
+            for (auto& cpu_core : cpu_cores) {
+                auto& timer = cpu_core->GetTimer();
+                const u64 core_ticks = timer.GetTicks();
+                if (core_ticks >= target_ticks ||
+                    kernel->GetThreadManager(cpu_core->GetID()).GetCurrentThread() != nullptr) {
+                    continue;
+                }
+                const s64 step = static_cast<s64>(target_ticks - core_ticks);
+                timer.SetNextSlice(step);
+#ifdef CITRA_ENABLE_TRACE_MARKERS
+                tally.catch_ups++;
+                tally.catch_up_ticks += static_cast<u64>(step);
+                tally.catch_ups_by_core[cpu_core->GetID() & 3]++;
+#endif
+                LOG_TRACE(Core_ARM11, "Core {} idling (delayed) for {} ticks", cpu_core->GetID(),
+                          timer.GetDowncount());
+                timer.Idle();
+                Common::Hitches::NoteGuestSlice(static_cast<u32>(cpu_core->GetID()), true, 0, 0,
+                                                timer.GetTicks() - core_ticks);
+            }
         }
-        Common::Hitches::NoteGuestSlice(
-            static_cast<u32>(current_core_to_execute->GetID()), thread == nullptr, thread_id,
-            thread_priority, current_core_to_execute->GetTimer().GetTicks() - start_ticks);
-        if (status != ResultStatus::Success) {
-            return status;
-        }
-        Reschedule();
     } else {
-        // Now all cores are at the same global time. So we will run them one after the other
-        // with a max slice that is the minimum of all max slices of all cores
-        // TODO: Make special check for idle since we can easily revert the time of idle cores
+        // Now all cores are at the same global time. Advance timers and determine the round's
+        // upper bound max_slice, skipping SetRunningCPU + Reschedule on idle cores with empty
+        // ready queues.
+        ASSERT(cpu_cores.size() <= 4);
+        std::array<Kernel::Thread*, 4> round_threads{};
+        bool anything_to_run = false;
         s64 max_slice = Timing::MAX_SLICE_LENGTH;
 #ifdef CITRA_ENABLE_TRACE_MARKERS
         const ARM_Interface* shortest = nullptr;
 #endif
-        for (const auto& cpu_core : cpu_cores) {
-            running_core = cpu_core.get();
-            kernel->SetRunningCPU(running_core);
-            cpu_core->GetTimer().Advance();
-            cpu_core->PrepareReschedule();
-            kernel->GetThreadManager(cpu_core->GetID()).Reschedule();
+        for (std::size_t i = 0; i < cpu_cores.size(); ++i) {
+            auto& cpu_core = cpu_cores[i];
+            auto& timer = cpu_core->GetTimer();
+            if (timer.AdvanceFast()) {
+                running_core = cpu_core.get();
+                kernel->SetRunningCPU(running_core);
+                timer.FireDueEvents();
+            }
+            auto& tm = kernel->GetThreadManager(cpu_core->GetID());
+            if (tm.GetCurrentThread() != nullptr || tm.HaveReadyThreads()) {
+                running_core = cpu_core.get();
+                kernel->SetRunningCPU(running_core);
+                cpu_core->PrepareReschedule();
+                tm.Reschedule();
+            }
+            round_threads[i] = tm.GetCurrentThread();
+            anything_to_run |= (round_threads[i] != nullptr);
+            const s64 core_max = timer.GetMaxSliceLength();
 #ifdef CITRA_ENABLE_TRACE_MARKERS
-            if (cpu_core->GetTimer().GetMaxSliceLength() < max_slice) {
+            if (core_max < max_slice) {
                 shortest = cpu_core.get();
             }
 #endif
-            max_slice = std::min(max_slice, cpu_core->GetTimer().GetMaxSliceLength());
+            max_slice = std::min(max_slice, core_max);
         }
 #ifdef CITRA_ENABLE_TRACE_MARKERS
         tally.rounds++;
@@ -466,48 +537,39 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
         // With commands still on their way through the thread that decodes them and no core
         // with anything to run, the next thing to happen is the interrupt that says they are
         // done. Emulated time is not to run on to whatever comes after it.
-        if (gpu && gpu->HasPendingWork() && !gpu->CompletesEarly()) {
-            bool anything_to_run = false;
-            for (const auto& cpu_core : cpu_cores) {
-                anything_to_run |=
-                    kernel->GetThreadManager(cpu_core->GetID()).GetCurrentThread() != nullptr;
-            }
-            if (!anything_to_run) {
-                gpu->WaitIdle(VideoCore::GPU::WaitReason::NothingToRun);
-                return status;
-            }
+        if (!anything_to_run && gpu && gpu->HasPendingWork() && !gpu->CompletesEarly()) {
+            gpu->WaitIdle(VideoCore::GPU::WaitReason::NothingToRun);
+            return status;
         }
-        for (auto& cpu_core : cpu_cores) {
+
+        // Run busy cores first so an early SVC/yield on a busy core shrinks max_slice before idle
+        // cores advance, preventing idle cores from jumping ahead of busy cores and triggering
+        // needless catch-up iterations (and ensuring threads woken on idle cores wake promptly).
+        for (std::size_t i = 0; i < cpu_cores.size(); ++i) {
+            Kernel::Thread* thread = round_threads[i];
+            if (thread == nullptr) {
+                continue;
+            }
+            auto& cpu_core = cpu_cores[i];
             cpu_core->GetTimer().SetNextSlice(max_slice);
-            auto start_ticks = cpu_core->GetTimer().GetTicks();
+            const u64 start_ticks = cpu_core->GetTimer().GetTicks();
             LOG_TRACE(Core_ARM11, "Core {} running for {} ticks", cpu_core->GetID(),
                       cpu_core->GetTimer().GetDowncount());
             running_core = cpu_core.get();
             kernel->SetRunningCPU(running_core);
-            // If we don't have a currently active thread then don't execute instructions,
-            // instead advance to the next event and try to yield to the next thread
-            Kernel::Thread* thread = kernel->GetCurrentThreadManager().GetCurrentThread();
             // The thread may be gone once it has run
-            const u32 thread_id = thread ? thread->GetThreadId() : 0;
-            const u32 thread_priority = thread ? thread->GetPriority() : 0;
-            if (thread == nullptr) {
-                LOG_TRACE(Core_ARM11, "Core {} idling", cpu_core->GetID());
-                cpu_core->GetTimer().Idle();
-                PrepareReschedule();
-            } else {
-                // In the rare case the break flag is set (due to exception thrown)
-                // there is probably no need to adjust the timer accordingly.
-                ExecuteCore(*cpu_core, thread, tight_loop);
-            }
+            const u32 thread_id = thread->GetThreadId();
+            const u32 thread_priority = thread->GetPriority();
 #ifdef CITRA_ENABLE_TRACE_MARKERS
             const s64 given = max_slice;
 #endif
-            max_slice = cpu_core->GetTimer().GetTicks() - start_ticks;
+            // In the rare case the break flag is set (due to exception thrown)
+            // there is probably no need to adjust the timer accordingly.
+            ExecuteCore(*cpu_core, thread, tight_loop);
+            max_slice = static_cast<s64>(cpu_core->GetTimer().GetTicks() - start_ticks);
 #ifdef CITRA_ENABLE_TRACE_MARKERS
             if (cpu_core.get() == shortest) {
-                if (thread == nullptr) {
-                    tally.short_idle++;
-                } else if (max_slice >= given) {
+                if (max_slice >= given) {
                     tally.short_ran_all++;
                 } else {
                     tally.short_ran_less++;
@@ -515,12 +577,33 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
                 }
             }
 #endif
-            Common::Hitches::NoteGuestSlice(static_cast<u32>(cpu_core->GetID()), thread == nullptr,
-                                            thread_id, thread_priority, max_slice);
+            Common::Hitches::NoteGuestSlice(static_cast<u32>(cpu_core->GetID()), false, thread_id,
+                                            thread_priority, max_slice);
             if (status != ResultStatus::Success) {
-                break;
+                return status;
             }
             Reschedule();
+        }
+
+        // Advance idle cores by the resulting max_slice. Idle() only advances downcount and cannot
+        // wake threads, so SetRunningCPU / PrepareReschedule / Reschedule are not needed here.
+        for (std::size_t i = 0; i < cpu_cores.size(); ++i) {
+            if (round_threads[i] != nullptr) {
+                continue;
+            }
+            auto& cpu_core = cpu_cores[i];
+            auto& timer = cpu_core->GetTimer();
+            timer.SetNextSlice(max_slice);
+            const u64 start_ticks = timer.GetTicks();
+            LOG_TRACE(Core_ARM11, "Core {} idling", cpu_core->GetID());
+            timer.Idle();
+            const s64 idled = static_cast<s64>(timer.GetTicks() - start_ticks);
+#ifdef CITRA_ENABLE_TRACE_MARKERS
+            if (cpu_core.get() == shortest) {
+                tally.short_idle++;
+            }
+#endif
+            Common::Hitches::NoteGuestSlice(static_cast<u32>(cpu_core->GetID()), true, 0, 0, idled);
         }
     }
 
@@ -564,6 +647,7 @@ bool System::SendSignal(System::Signal signal, u32 param) {
     }
     current_signal = signal;
     signal_param = param;
+    has_pending_signal.store(true, std::memory_order_release);
     return true;
 }
 
