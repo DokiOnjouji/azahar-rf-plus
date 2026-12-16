@@ -1,0 +1,4 @@
+<resources>
+    <string name="force_bundled_mods">使用为其他版本制作的内置 Mod</string>
+    <string name="force_bundled_mods_description">内置 Mod 默认只在与它匹配的游戏版本上生效。打开后，即使版本不同也会使用你勾选的内置 Mod（例如汉化版）。补丁可能不适配这个版本，游戏可能异常或无法启动。仅对本游戏生效，重启游戏后生效。</string>
+</resources>

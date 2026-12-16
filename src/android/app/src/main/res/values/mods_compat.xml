@@ -1,0 +1,4 @@
+<resources>
+    <string name="force_bundled_mods">Use mods made for another version of the game</string>
+    <string name="force_bundled_mods_description">Built-in mods only load when the game is the version they were made for. Turn this on to use the chosen ones anyway, for a translated game for example. The patch may not fit that version: the game may misbehave or fail to start. Applies to this game only; restart the game.</string>
+</resources>

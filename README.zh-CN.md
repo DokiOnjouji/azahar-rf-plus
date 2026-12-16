@@ -16,7 +16,7 @@
 
 | | 版本 |
 | --- | --- |
-| 本 fork | **v0.04-rc1** |
+| 本 fork | **v0.04-rc2** |
 | 对应 RF 上游 | **`333d9c782`**（RF `experimental`，2026-12-10） |
 | RF 上一版（部分整合包基于） | `9399f2793` |
 | 当前内置 Mods | 沿用 RF `333d9c782` 的列表，见 [README.md](README.md#built-in-mods) |
@@ -112,7 +112,17 @@ RF 为了性能会跳过一些重复绘制，个别游戏依赖这些绘制：�
 
 建议关闭纹理滤镜、采样选游戏控制或线性；可能增加 GPU 负担。日志里会打印 `[UIHD] First matching texture ...`。
 
-## 五、安装与升级
+## 五、内置 Mod 与汉化版
+
+内置 Mod（60/120 FPS 等）默认只在与它制作版本一致的游戏中生效；汉化版修改了游戏代码，启动时会被判定为另一个版本而不启用（日志 `Built-in mod ... left out: made for another version ...`）。
+
+长按游戏 → 游戏设置 → **Mods** 页面最下方可打开 **「使用为其他版本制作的内置 Mod」**（每游戏，默认关闭，重启游戏生效）：
+
+- 打开后，勾选的内置 Mod 按它声明的主补丁生效（`exheader` / `code_hash` 优先，否则第一个 `variant`），日志记录 `Built-in mod ... used ... although this is another version`
+- 内置的 60/120 FPS 刷新率一并生效
+- 补丁未必适配被修改过的代码：如果汉化移动了代码，可能异常或无法启动
+
+## 六、安装与升级
 
 | 文件 | 应用名 | 包名 |
 | --- | --- | --- |
@@ -131,7 +141,7 @@ RF 为了性能会跳过一些重复绘制，个别游戏依赖这些绘制：�
   “加载器拿不到文件”和“格式不对”）
 - 如果已经这样传过，用 MTP / `adb push` 重新复制一份覆盖即可
 
-## 六、构建
+## 七、构建
 
 本仓库用 GitHub Actions 构建，不使用 marketplace action，只需要仓库自身的 `GITHUB_TOKEN`：
 
@@ -151,7 +161,7 @@ ANDROID_KEYSTORE_PASS   keystore 密码（store 与 key 共用）
 
 没有这些 Secret 时构建会退回 debug 签名（每个 APK 签名都不同，无法覆盖升级）。
 
-## 七、常见问题
+## 八、常见问题
 
 | 现象 | 原因 / 处理 |
 | --- | --- |

@@ -28,6 +28,8 @@ std::mutex mutex;
 std::string root;
 std::string notice;
 std::atomic<u32> refresh_multiplier{1};
+/// Use the chosen mods even when the game's version does not match (an explicit per-game choice)
+bool force_version_check = false;
 
 /// Where in the extended header the .bss size is (left out of the header's check: the mod
 /// raises it itself)
@@ -255,13 +257,16 @@ std::optional<Known::Value> ParseValue(const std::string& line) {
 /// dumps with identical executable code).
 struct MatchedVariant {
     bool matched = false;
+    /// The game's version is not the one the mod was made for: the user asked to use it anyway
+    bool forced = false;
     std::string ips_file{"code.ips"};
     u32 bss = 0;
     std::string primary_expected;
 };
 
 MatchedVariant MatchVariant(const std::vector<std::pair<std::string, std::string>>& entries,
-                            const std::string& actual_header, const std::string& actual_code) {
+                            const std::string& actual_header, const std::string& actual_code,
+                            bool force) {
     MatchedVariant result;
     u32 default_bss = 0;
     std::string primary_code_expected;
@@ -313,12 +318,37 @@ MatchedVariant MatchVariant(const std::vector<std::pair<std::string, std::string
             return result;
         }
     }
+    if (!force) {
+        return result;
+    }
+    // The user asked to use the mod whatever the game's version is (a translated game, for
+    // instance): take its main patch, which is the one made for the release the mod names.
+    result.forced = true;
+    if (!result.primary_expected.empty() || !primary_code_expected.empty()) {
+        result.matched = true;
+        result.bss = default_bss;
+        return result;
+    }
+    for (const auto& [key, value] : entries) {
+        if (key != "variant" && key != "code_variant") {
+            continue;
+        }
+        std::istringstream in{value};
+        std::string hash, ips_name, bss_str;
+        if (!(in >> hash >> ips_name)) {
+            continue;
+        }
+        result.matched = true;
+        result.ips_file = (ips_name == "-") ? std::string{} : ips_name;
+        result.bss = (in >> bss_str) ? static_cast<u32>(std::stoul(bss_str, nullptr, 0)) : default_bss;
+        return result;
+    }
     return result;
 }
 
 /// The mods made for this version of the game (its extended header's or code's hash), whether
 /// chosen or not: a save state may come from a boot that used any of them
-void Survey(u64 title_id, const std::string& header, const std::string& code_hash) {
+void Survey(u64 title_id, const std::string& header, const std::string& code_hash, bool force) {
     known.clear();
     std::error_code ec;
     const std::filesystem::path dir{fmt::format("{}{:016X}", root, title_id)};
@@ -332,7 +362,7 @@ void Survey(u64 title_id, const std::string& header, const std::string& code_has
             continue;
         }
         const auto entries = ReadIni(ini_text);
-        const auto match = MatchVariant(entries, header, code_hash);
+        const auto match = MatchVariant(entries, header, code_hash, force);
         if (!match.matched) {
             continue;
         }
@@ -372,6 +402,11 @@ void SetRoot(std::string new_root) {
     }
 }
 
+void SetForce(bool force) {
+    std::scoped_lock lock{mutex};
+    force_version_check = force;
+}
+
 Use Begin(u64 program_id, const ExHeader_Header& exheader, std::span<const u8> code) {
     std::scoped_lock lock{mutex};
     refresh_multiplier = 1;
@@ -387,8 +422,9 @@ Use Begin(u64 program_id, const ExHeader_Header& exheader, std::span<const u8> c
                              : program_id;
     const std::string actual = ExheaderHash(exheader);
     const std::string actual_code = CodeHash(code);
+    const bool force = force_version_check;
     // (With none chosen too: a save state from a boot with one has its values put back)
-    Survey(title_id, actual, actual_code);
+    Survey(title_id, actual, actual_code, force);
     const bool wide_active = Settings::values.wide_top_screen.GetValue();
     std::vector<std::string> requested;
     std::istringstream ids{Settings::values.fps_mod.GetValue()};
@@ -419,6 +455,7 @@ Use Begin(u64 program_id, const ExHeader_Header& exheader, std::span<const u8> c
     std::string records;
     std::vector<std::string> names;
     std::vector<std::string> left_out;
+    std::vector<std::string> forced_notes;
     for (const std::string& id : requested) {
         const std::string dir = fmt::format("{}{:016X}/{}/", root, title_id, id);
         std::string ini_text;
@@ -444,7 +481,7 @@ Use Begin(u64 program_id, const ExHeader_Header& exheader, std::span<const u8> c
             LOG_INFO(Loader, "Built-in mod {} ({}) skipped: 16:9 top screen is off", id, name);
             continue;
         }
-        const auto match = MatchVariant(entries, actual, actual_code);
+        const auto match = MatchVariant(entries, actual, actual_code, force);
         if (!match.matched) {
             LOG_WARNING(Loader,
                         "Built-in mod {} ({}) left out: made for another version of {:016X} "
@@ -454,6 +491,14 @@ Use Begin(u64 program_id, const ExHeader_Header& exheader, std::span<const u8> c
                                            "game (region, revision or update data).",
                                            name));
             continue;
+        }
+        if (match.forced) {
+            LOG_WARNING(Loader,
+                        "Built-in mod {} ({}) used for {:016X} although this is another version "
+                        "of the game (the user asked for it)",
+                        id, name, title_id);
+            forced_notes.push_back(
+                fmt::format("{} was used although it is for another version of this game.", name));
         }
         const u32 bss = match.bss;
         std::string ips;
@@ -483,6 +528,12 @@ Use Begin(u64 program_id, const ExHeader_Header& exheader, std::span<const u8> c
     }
     if (!left_out.empty()) {
         notice = fmt::format("{}", fmt::join(left_out, " "));
+    }
+    if (!forced_notes.empty()) {
+        if (!notice.empty()) {
+            notice += " ";
+        }
+        notice += fmt::format("{}", fmt::join(forced_notes, " "));
     }
     if (names.empty()) {
         return {};

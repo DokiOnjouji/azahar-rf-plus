@@ -221,6 +221,34 @@ class ModsFragment : Fragment() {
                 }
             )
         }
+
+        // Azahar RF+: use the chosen built-in mods even when the game is another version (a
+        // translated game, for instance). Per game, read on every boot.
+        val force = settings.get(BooleanSetting.FORCE_BUNDLED_MODS)
+        group.addView(
+            MaterialCheckBox(requireContext()).apply {
+                text = getString(R.string.force_bundled_mods)
+                isChecked = force
+                updatePadding(top = (8 * resources.displayMetrics.density).toInt())
+                setOnCheckedChangeListener { _, checked ->
+                    if (checked == force) return@setOnCheckedChangeListener
+                    saveForce(checked)
+                    binding.root.post { if (_binding != null) showMods() }
+                }
+            }
+        )
+        group.addView(
+            MaterialTextView(requireContext()).apply {
+                text = getString(R.string.force_bundled_mods_description)
+                setTextAppearance(
+                    com.google.android.material.R.style.TextAppearance_Material3_BodySmall
+                )
+                alpha = 0.8f
+                val indent = (32 * resources.displayMetrics.density).toInt()
+                val gap = (8 * resources.displayMetrics.density).toInt()
+                updatePadding(left = indent, bottom = gap)
+            }
+        )
     }
 
     private fun refreshExternalMods() {
@@ -558,6 +586,16 @@ class ModsFragment : Fragment() {
                 CitraSettings.activeSettings.setOverride(BooleanSetting.WIDE_TOP_SCREEN, wideToggle)
                 NativeLibrary.reloadSettings()
             }
+        }
+    }
+
+    private fun saveForce(checked: Boolean) {
+        val settings = loadGameSettings()
+        settings.setOverride(BooleanSetting.FORCE_BUNDLED_MODS, checked)
+        SettingsFile.saveCustomFile(settings)
+        if (CitraSettings.activeSettings.gameId == gameId) {
+            CitraSettings.activeSettings.setOverride(BooleanSetting.FORCE_BUNDLED_MODS, checked)
+            NativeLibrary.reloadSettings()
         }
     }
 

@@ -19,6 +19,7 @@
 #include "common/settings.h"
 #include "video_core/renderer_vulkan/ui_hd.h"
 #include "core/core.h"
+#include "core/file_sys/bundled_mods.h"
 #include "core/hle/service/cfg/cfg.h"
 #include "core/hle/service/service.h"
 #include "input_common/main.h"
@@ -230,6 +231,10 @@ void Config::ReadValues() {
     // (Per game only: the Mods screen writes them to the game's own file)
     ReadSetting("Mods", Settings::values.fps_mod);
     ReadSetting("Mods", Settings::values.external_mods);
+    // Built-in mods of another version of the game (a translated game, for instance): an
+    // explicit per-game choice, read on every boot.
+    FileSys::BundledMods::SetForce(
+        GetSettingFromKey<bool>("Mods", "force_bundled_mods", false));
     ReadSetting("Renderer", Settings::values.turbo_limit);
     bool use_frame_limit =
         GetSettingFromKey<bool>("Renderer", Settings::Keys::use_frame_limit, true);

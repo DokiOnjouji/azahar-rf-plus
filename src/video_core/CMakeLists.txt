@@ -139,6 +139,7 @@ add_library(video_core STATIC EXCLUDE_FROM_ALL
     heuristics/resolution_policy.h
     heuristics/scale_policy.h
     heuristics/subpixel_cull_policy.h
+    heuristics/ui_hd_policy.h
     liveness/column_use.h
     liveness/frame_graph.cpp
     liveness/frame_graph.h

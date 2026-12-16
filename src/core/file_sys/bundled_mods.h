@@ -39,6 +39,10 @@ namespace FileSys::BundledMods {
 /// Where the frontend has the mods. Empty: none.
 void SetRoot(std::string root);
 
+/// Use the chosen mods even when the game's version does not match (an explicit per-game choice,
+/// for translated games and the like; the patches are made for the version they name)
+void SetForce(bool force);
+
 /// What LoadExec of a game does with the chosen mods.
 struct Use {
     /// The .bss the mods need (0: the game's own)

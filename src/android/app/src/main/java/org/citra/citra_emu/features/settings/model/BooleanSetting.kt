@@ -17,6 +17,9 @@ enum class BooleanSetting(
     // Ported from Azahar-RF-GP: keep the draws the game relies on (default off, restart to apply).
     KEEP_TWIN_DRAWS("keep_twin_draws", CitraSettings.SECTION_RENDERER, false),
     KEEP_ALL_DRAWS("keep_all_draws", CitraSettings.SECTION_RENDERER, false),
+    // Azahar RF+: use the chosen built-in mods even when the game is another version (a
+    // translated game, for instance); set per game on the Mods screen, read on every boot.
+    FORCE_BUNDLED_MODS("force_bundled_mods", CitraSettings.SECTION_MODS, false),
     DISABLE_SPIRV_OPTIMIZER(
         SettingKeys.disable_spirv_optimizer(),
         CitraSettings.SECTION_RENDERER,
@@ -214,6 +217,7 @@ enum class BooleanSetting(
             ASYNC_SHADERS,
             KEEP_TWIN_DRAWS,
             KEEP_ALL_DRAWS,
+            FORCE_BUNDLED_MODS,
             DELAY_START_LLE_MODULES,
             DETERMINISTIC_ASYNC_OPERATIONS,
             REQUIRED_ONLINE_LLE_MODULES,

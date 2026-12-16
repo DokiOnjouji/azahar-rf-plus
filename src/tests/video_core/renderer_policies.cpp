@@ -13,6 +13,7 @@
 #include "video_core/heuristics/resolution_policy.h"
 #include "video_core/heuristics/scale_policy.h"
 #include "video_core/heuristics/subpixel_cull_policy.h"
+#include "video_core/heuristics/ui_hd_policy.h"
 #include "video_core/liveness/column_use.h"
 #include "video_core/liveness/memory_ranges.h"
 #include "video_core/pica/shader_setup.h"
@@ -1257,6 +1258,144 @@ TEST_CASE("SubpixelCullPolicy culls flat 2D triangles missing 1x pixel centers a
 
         const std::array<f32, 3> bad_w = {0.f, 0.f, 0.f};
         CHECK_FALSE(Policy::EvaluateTriangleList(px, py, bad_w).any_culled);
+    }
+}
+
+TEST_CASE("UiHdPolicy resolves levels, guards thresholds, and selects shader variants", "[video_core]") {
+    using Policy = VideoCore::UiHd::UiHdPolicy;
+    constexpr u8 Off = static_cast<u8>(VideoCore::UiHd::Variant::Off);
+    constexpr u8 Adaptive = static_cast<u8>(VideoCore::UiHd::Variant::Adaptive);
+    constexpr u8 Contour = static_cast<u8>(VideoCore::UiHd::Variant::Contour);
+    constexpr u8 Glyph = static_cast<u8>(VideoCore::UiHd::Variant::Glyph);
+
+    // A 2x draw of a 512x512 pure alpha font sheet, as the policy expects
+    const Policy::Draw font = [] {
+        Policy::Draw d;
+        d.width = 512;
+        d.height = 512;
+        d.scale_x_eighths = 16;
+        d.scale_y_eighths = 16;
+        d.single_plain_texture = true;
+        d.clamped = true;
+        d.alpha_mask = true;
+        d.color_with_alpha = false;
+        d.source_over = true;
+        d.flat = true;
+        d.original = true;
+        d.alpha_only = true;
+        return d;
+    }();
+
+    SECTION("Menu levels resolve to variants and unknown levels turn the feature off") {
+        CHECK(Policy::Resolve(0) == Off);
+        CHECK(Policy::Resolve(1) == Adaptive);
+        CHECK(Policy::Resolve(2) == Contour);
+        CHECK(Policy::Resolve(3) == Glyph);
+        CHECK(Policy::Resolve(-1) == Off);
+        CHECK(Policy::Resolve(4) == Off);
+    }
+
+    SECTION("Each draw guard excludes its draws") {
+        auto guarded = font;
+        guarded.single_plain_texture = false;
+        CHECK_FALSE(Policy::Eligible(guarded));
+        guarded = font;
+        guarded.clamped = false;
+        CHECK_FALSE(Policy::Eligible(guarded));
+        guarded = font;
+        guarded.source_over = false;
+        CHECK_FALSE(Policy::Eligible(guarded));
+        guarded = font;
+        guarded.flat = false;
+        CHECK_FALSE(Policy::Eligible(guarded));
+        guarded = font;
+        guarded.original = false;
+        CHECK_FALSE(Policy::Eligible(guarded));
+        guarded = font;
+        guarded.alpha_mask = false;
+        guarded.color_with_alpha = false;
+        guarded.alpha_only = false;
+        CHECK_FALSE(Policy::Eligible(guarded));
+        guarded = font;
+        guarded.color_with_alpha = true;
+        guarded.alpha_mask = false;
+        guarded.alpha_only = false;
+        guarded.width = 513;
+        CHECK_FALSE(Policy::Eligible(guarded));
+    }
+
+    SECTION("Magnification and texture size thresholds") {
+        auto below = font;
+        below.scale_x_eighths = 11;
+        CHECK_FALSE(Policy::Eligible(below));
+        below.scale_y_eighths = 11;
+        below.scale_x_eighths = 12;
+        CHECK_FALSE(Policy::Eligible(below));
+
+        auto exact = font;
+        exact.scale_x_eighths = 12;
+        exact.scale_y_eighths = 12;
+        CHECK(Policy::Eligible(exact));
+
+        auto small = font;
+        small.width = 7;
+        CHECK_FALSE(Policy::Eligible(small));
+        small = font;
+        small.height = 8;
+        CHECK(Policy::Eligible(small));
+    }
+
+    SECTION("Selection keeps the requested variant when the draw fits it") {
+        CHECK(Policy::Select(Off, font) == Off);
+        CHECK(Policy::Select(Adaptive, font) == Adaptive);
+        CHECK(Policy::Select(Contour, font) == Contour);
+        CHECK(Policy::Select(Glyph, font) == Glyph);
+    }
+
+    SECTION("Selection keeps large colour art on the cheaper adaptive path") {
+        auto art = font;
+        art.alpha_mask = false;
+        art.alpha_only = false;
+        art.color_with_alpha = true;
+        art.width = 257;
+        art.height = 257;
+        CHECK(Policy::Select(Glyph, art) == Adaptive);
+
+        art.width = 256;
+        art.height = 256;
+        CHECK(Policy::Select(Glyph, art) == Contour);
+    }
+
+    SECTION("Selection falls back to contour for glyphs the field cannot fit") {
+        auto d = font;
+        d.alpha_only = false;
+        CHECK(Policy::Select(Glyph, d) == Contour);
+
+        d = font;
+        d.alpha_mask = false;
+        d.alpha_only = false;
+        d.color_with_alpha = true;
+        d.width = 100;
+        d.height = 100;
+        CHECK(Policy::Select(Glyph, d) == Contour);
+
+        d = font;
+        d.width = 255;
+        CHECK(Policy::Select(Glyph, d) == Contour);
+
+        d = font;
+        d.scale_x_eighths = 12;
+        d.scale_y_eighths = 12;
+        CHECK(Policy::Select(Glyph, d) == Contour);
+    }
+
+    SECTION("Ineligible draws get no variant at all") {
+        auto d = font;
+        d.original = false;
+        CHECK(Policy::Select(Glyph, d) == Off);
+        d = font;
+        d.flat = false;
+        CHECK(Policy::Select(Contour, d) == Off);
     }
 }
 
