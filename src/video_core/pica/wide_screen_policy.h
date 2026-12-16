@@ -159,6 +159,20 @@ public:
                z_spread <= Thresholds::SCREEN_PARALLEL_Z_TOLERANCE;
     }
 
+    /// Pure heuristic: returns true when a draw with a detected perspective projection matrix is
+    /// unambiguously a 3D lit mesh rather than a flat 2D HUD/filter/clear quad that merely left a
+    /// stale projection matrix in the uniform bank. Keeping `flat == y` on such draws eliminates
+    /// the `|w - 1.0| < 1e-4` cliff in ApplyWide/WidenVertex so animated 3D meshes whose clip-space
+    /// `w` crosses 1.0 (e.g. Mario Golf's 480x400 Toad or shadow-sampling 3D geometry) never spike
+    /// individual vertices horizontally.
+    [[nodiscard]] static bool IsLitPerspectiveMesh(const RegsInternal& regs) noexcept {
+        if (regs.lighting.disable) {
+            return false;
+        }
+        const auto& om = regs.framebuffer.output_merger;
+        return om.depth_test_enable || om.depth_write_enable;
+    }
+
     /// Decides scales for the draw about to be issued. Templated callbacks avoid virtual/heap cost.
     template <typename TakesGpuPictureFn, typename SmallDrawBoxFn>
     [[nodiscard]] WideScales Decide(const RegsInternal& regs, const ShaderSetup& vs_setup,
@@ -226,6 +240,9 @@ public:
                     }
                 }
             }
+        }
+        if (out.x == 1.f && out.y != 1.f && out.flat != out.y && IsLitPerspectiveMesh(regs)) {
+            out.flat = out.y;
         }
         NoteDecision(current_factor, out);
         return out;
