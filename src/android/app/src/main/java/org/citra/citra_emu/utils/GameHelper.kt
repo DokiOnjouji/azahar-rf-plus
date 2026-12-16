@@ -33,8 +33,9 @@ object GameHelper {
         preferences = PreferenceManager.getDefaultSharedPreferences(context)
 
         val found = mutableSetOf<String>()
+        val seenTitleIds = mutableSetOf<Long>()
         GameFolders.folders.forEach {
-            addGamesRecursive(games, found, FileUtil.listFiles(it), 3)
+            addGamesRecursive(games, found, seenTitleIds, FileUtil.listFiles(it), 3)
         }
         NativeLibrary.getInstalledGamePaths().forEach {
             games.add(
@@ -59,6 +60,7 @@ object GameHelper {
     private fun addGamesRecursive(
         games: MutableList<Game>,
         found: MutableSet<String>,
+        seenTitleIds: MutableSet<Long>,
         files: Array<CheapDocument>,
         depth: Int
     ) {
@@ -72,20 +74,21 @@ object GameHelper {
                 return@forEach
             }
             if (it.isDirectory) {
-                addGamesRecursive(games, found, FileUtil.listFiles(it.uri), depth - 1)
+                addGamesRecursive(games, found, seenTitleIds, FileUtil.listFiles(it.uri), depth - 1)
             } else {
-                // (Once, also where one of the folders lies within another)
+                // (Once, also where one of the folders lies within another or two folders hold copies)
                 if (Game.extensions.contains(FileUtil.getExtension(it.uri)) &&
                     found.add(GameFolders.identify(it.uri))
                 ) {
-                    games.add(
-                        getGame(
-                            it.uri,
-                            isInstalled = false,
-                            addedToLibrary = true,
-                            Game.MediaType.GAME_CARD
-                        )
+                    val game = getGame(
+                        it.uri,
+                        isInstalled = false,
+                        addedToLibrary = true,
+                        Game.MediaType.GAME_CARD
                     )
+                    if (game.titleId == 0L || seenTitleIds.add(game.titleId)) {
+                        games.add(game)
+                    }
                 }
             }
         }

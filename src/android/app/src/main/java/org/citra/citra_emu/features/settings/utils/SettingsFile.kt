@@ -104,7 +104,13 @@ object SettingsFile {
      * Load global settings from the config file into the settings instance
      */
     fun loadGlobalSettings(settings: CitraSettings, view: SettingsActivityView? = null) {
-        readFile(getSettingsFile(FILE_NAME_CONFIG), settings, false, view)
+        val ini = getSettingsFile(FILE_NAME_CONFIG)
+        if (ini == null) {
+            Log.error("[SettingsFile] Global config file not found; continuing with defaults")
+            view?.onSettingsFileNotFound()
+            return
+        }
+        readFile(ini, settings, false, view)
     }
 
     /**
@@ -150,6 +156,15 @@ object SettingsFile {
      */
     fun saveGlobalFile(settings: CitraSettings, view: SettingsActivityView? = null) {
         val ini = getSettingsFile(FILE_NAME_CONFIG)
+        if (ini == null) {
+            Log.error("[SettingsFile] File not found: $FILE_NAME_CONFIG.ini")
+            view?.showToastMessage(
+                CitraApplication.appContext
+                    .getString(R.string.error_saving, FILE_NAME_CONFIG, "file not found"),
+                false
+            )
+            return
+        }
         try {
             val context: Context = CitraApplication.appContext
             val inputStream = context.contentResolver.openInputStream(ini.uri)
@@ -179,9 +194,11 @@ object SettingsFile {
      * Deletes the global settings file and re-creates it from defaults
      */
     fun deleteAndResetSettingsFile() {
-        val settingsFile = getSettingsFile(FILE_NAME_CONFIG)
-        if (!settingsFile.delete()) {
-            throw IOException("Failed to delete $settingsFile")
+        val deleted = CitraApplication.documentsTree.deleteDocument(
+            "/$FILE_NAME_CONFIG/$FILE_NAME_CONFIG.ini"
+        ) || (getSettingsFile(FILE_NAME_CONFIG)?.delete() == true)
+        if (!deleted) {
+            throw IOException("Failed to delete $FILE_NAME_CONFIG.ini")
         }
         // Set the root of the document tree before we create a new config file or the native code
         // will fail when creating the file.
@@ -208,6 +225,11 @@ object SettingsFile {
             return
         }
         val ini = getOrCreatePerAppSettingsFile(settings.gameId!!)
+        if (ini == null) {
+            Log.error("[SettingsFile] Unable to access custom file for ${settings.gameId}")
+            view?.onSettingsFileNotFound()
+            return
+        }
         try {
             val context: Context = CitraApplication.appContext
             val writer = Wini()
@@ -233,11 +255,17 @@ object SettingsFile {
     fun <T> saveSetting(setting: AbstractSetting<T>, settings: CitraSettings) {
         if (settings.hasOverride(setting)) {
             // Currently a per-game setting, keep it that way
-            val ini = getOrCreatePerAppSettingsFile(settings.gameId!!)
+            val ini = getOrCreatePerAppSettingsFile(settings.gameId!!) ?: run {
+                Log.error("[SettingsFile] Unable to open custom config for ${settings.gameId}")
+                return
+            }
             writeSingleSettingToFile(ini, setting, settings.get(setting))
         } else {
             // Currently global, save to global file
-            val ini = getSettingsFile(FILE_NAME_CONFIG)
+            val ini = getSettingsFile(FILE_NAME_CONFIG) ?: run {
+                Log.error("[SettingsFile] Unable to open global config for ${setting.key}")
+                return
+            }
             writeSingleSettingToFile(ini, setting, settings.getGlobalOrNull(setting))
         }
     }
@@ -281,33 +309,71 @@ object SettingsFile {
         return Pair(key, value)
     }
 
-    fun getSettingsFile(fileName: String): DocumentFile {
-        val root = DocumentFile.fromTreeUri(CitraApplication.appContext, Uri.parse(userDirectory))
-        val configDirectory = root!!.findFile(FILE_NAME_CONFIG)
-        return configDirectory!!.findFile("$fileName.ini")!!
+    fun getSettingsFile(fileName: String): DocumentFile? {
+        val context = CitraApplication.appContext
+        val treeUri = CitraApplication.documentsTree.getUri("/$FILE_NAME_CONFIG/$fileName.ini")
+        if (treeUri != Uri.EMPTY) {
+            DocumentFile.fromSingleUri(context, treeUri)?.let { return it }
+        }
+        val dirPath = userDirectory ?: return null
+        val root = DocumentFile.fromTreeUri(context, Uri.parse(dirPath)) ?: return null
+        val configDirectory = root.findFile(FILE_NAME_CONFIG) ?: return null
+        return configDirectory.findFile("$fileName.ini")
     }
 
     fun perAppFileExists(gameId: String): Boolean = findPerAppSettingsFile(gameId) != null
 
     private fun findPerAppSettingsFile(gameId: String): DocumentFile? {
-        val root = DocumentFile.fromTreeUri(CitraApplication.appContext, Uri.parse(userDirectory))
-        val configDir = root?.findFile(FILE_NAME_CONFIG) ?: return null
+        val context = CitraApplication.appContext
+        val treeUri = CitraApplication.documentsTree.getUri(
+            "/$FILE_NAME_CONFIG/$CUSTOM_DIR_NAME_CONFIG/$gameId.ini"
+        )
+        if (treeUri != Uri.EMPTY) {
+            DocumentFile.fromSingleUri(context, treeUri)?.let { return it }
+        }
+        val dirPath = userDirectory ?: return null
+        val root = DocumentFile.fromTreeUri(context, Uri.parse(dirPath)) ?: return null
+        val configDir = root.findFile(FILE_NAME_CONFIG) ?: return null
         val customDir = configDir.findFile(CUSTOM_DIR_NAME_CONFIG) ?: return null
         return customDir.findFile("$gameId.ini")
     }
 
-    private fun getOrCreatePerAppSettingsFile(gameId: String): DocumentFile {
-        val root = DocumentFile.fromTreeUri(CitraApplication.appContext, Uri.parse(userDirectory))!!
-        val configDir = root.findFile(FILE_NAME_CONFIG) ?: root.createDirectory(FILE_NAME_CONFIG)!!
-        val customDir =
-            configDir.findFile(CUSTOM_DIR_NAME_CONFIG)
-                ?: configDir.createDirectory(CUSTOM_DIR_NAME_CONFIG)!!
-        return customDir.findFile("$gameId.ini")
-            ?: customDir.createFile("*/*", "$gameId.ini")!!
+    private fun getOrCreatePerAppSettingsFile(gameId: String): DocumentFile? {
+        findPerAppSettingsFile(gameId)?.let { return it }
+        val context = CitraApplication.appContext
+        val customDirPath = "/$FILE_NAME_CONFIG/$CUSTOM_DIR_NAME_CONFIG"
+        val customDirUri = CitraApplication.documentsTree.folderUriHelper(
+            customDirPath,
+            createIfNotExists = true
+        )
+        if (customDirUri != null &&
+            CitraApplication.documentsTree.createFile(customDirPath, "$gameId.ini")
+        ) {
+            val createdUri = CitraApplication.documentsTree.getUri("$customDirPath/$gameId.ini")
+            if (createdUri != Uri.EMPTY) {
+                DocumentFile.fromSingleUri(context, createdUri)?.let { return it }
+            }
+        }
+        val dirPath = userDirectory ?: return null
+        val root = DocumentFile.fromTreeUri(context, Uri.parse(dirPath)) ?: return null
+        val configDir = root.findFile(FILE_NAME_CONFIG)
+            ?: root.createDirectory(FILE_NAME_CONFIG)
+            ?: return null
+        val customDir = configDir.findFile(CUSTOM_DIR_NAME_CONFIG)
+            ?: configDir.createDirectory(CUSTOM_DIR_NAME_CONFIG)
+            ?: return null
+        return customDir.findFile("$gameId.ini") ?: customDir.createFile("*/*", "$gameId.ini")
     }
 
     fun deletePerAppFile(gameId: String?) {
-        if (gameId != null) findPerAppSettingsFile(gameId)?.delete()
+        if (gameId != null) {
+            val deleted = CitraApplication.documentsTree.deleteDocument(
+                "/$FILE_NAME_CONFIG/$CUSTOM_DIR_NAME_CONFIG/$gameId.ini"
+            )
+            if (!deleted) {
+                findPerAppSettingsFile(gameId)?.delete()
+            }
+        }
     }
 
     private const val PREF_NATIVE_EXECUTION_RESET = "NativeExecution_ResetToOff"
@@ -335,13 +401,24 @@ object SettingsFile {
             var cleared = 0
             if (settings.getGlobalOrNull(setting) == true) {
                 settings.clearGlobal(setting)
-                writeSingleSettingToFile(getSettingsFile(FILE_NAME_CONFIG), setting, null)
-                cleared++
+                val ini = getSettingsFile(FILE_NAME_CONFIG)
+                if (ini != null) {
+                    writeSingleSettingToFile(ini, setting, null)
+                    cleared++
+                }
             }
             settings.clearOverride(setting)
-            val root =
-                DocumentFile.fromTreeUri(CitraApplication.appContext, Uri.parse(userDirectory))
-            val customDir = root?.findFile(FILE_NAME_CONFIG)?.findFile(CUSTOM_DIR_NAME_CONFIG)
+            val customDirUri = CitraApplication.documentsTree.folderUriHelper(
+                "/$FILE_NAME_CONFIG/$CUSTOM_DIR_NAME_CONFIG",
+                createIfNotExists = false
+            )
+            val customDir = if (customDirUri != null) {
+                DocumentFile.fromTreeUri(CitraApplication.appContext, customDirUri)
+            } else {
+                userDirectory?.let {
+                    DocumentFile.fromTreeUri(CitraApplication.appContext, Uri.parse(it))
+                }?.findFile(FILE_NAME_CONFIG)?.findFile(CUSTOM_DIR_NAME_CONFIG)
+            }
             for (file in customDir?.listFiles() ?: emptyArray()) {
                 if (file.isFile && file.name?.endsWith(".ini") == true &&
                     removeSettingFromFile(file, setting)
