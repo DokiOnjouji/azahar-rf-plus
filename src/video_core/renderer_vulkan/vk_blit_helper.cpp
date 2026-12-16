@@ -775,6 +775,7 @@ bool BlitHelper::ConvertDS24S8ToRGBA8(Surface& source, Surface& dest,
     });
 
     if (multisample) {
+        dest.MarkMsaaDirty();
         // Resolve the destination image if needed
         ResolveTexture(dest);
     }
@@ -1190,6 +1191,10 @@ bool BlitHelper::DepthToBuffer(Surface& source, vk::Buffer buffer,
 }
 
 void BlitHelper::ResolveTexture(Surface& surface) {
+    surface.ClearMsaaDirty();
+    if (surface.Aspect() != vk::ImageAspectFlagBits::eColor) {
+        return;
+    }
 
     scheduler.Record([width = surface.GetScaledWidth(), height = surface.GetScaledHeight(),
                       aspect = surface.Aspect(), access_flags = surface.AccessFlags(),

@@ -2018,13 +2018,20 @@ bool TextureRuntime::BlitTextures(Surface& source, Surface& dest,
 
     renderpass_cache.EndRendering();
 
-    // Must resolve images first
-    // Todo(wunk): Add a "dirty" flag for msaa resolves to avoid redundant image resolves
-    if (source.sample_count > 1) {
+    // Only resolve color MSAA surfaces that have unresolved writes in Type::MultiSampled.
+    // MSAA renderpasses (including ClearWithRenderpass) already resolve via pResolveAttachments /
+    // pDepthStencilResolveAttachment at endRenderPass, and vkCmdResolveImage is invalid on
+    // depth/stencil images. Skip resolving dest when the blit completely overwrites it.
+    if (source.NeedsMsaaResolve() && source.Aspect() == vk::ImageAspectFlagBits::eColor) {
         blit_helper.ResolveTexture(source);
     }
-    if (dest.sample_count > 1) {
-        blit_helper.ResolveTexture(dest);
+    const bool dest_overwritten = blit.dst_level == 0 && blit.dst_rect == dest.GetScaledRect();
+    if (dest.NeedsMsaaResolve() && dest.Aspect() == vk::ImageAspectFlagBits::eColor) {
+        if (dest_overwritten) {
+            dest.ClearMsaaDirty();
+        } else {
+            blit_helper.ResolveTexture(dest);
+        }
     }
 
     const RecordParams params = {
@@ -2620,6 +2627,7 @@ void Surface::ScaleUp(Common::ResolutionScale new_scale, u8 new_sample_count) {
 
     if ((res_scale_modified || sample_count != new_sample_count) && new_sample_count > 1) {
         sample_count = new_sample_count;
+        msaa_resolve_dirty = false;
         RetireForNewImages(Type::MultiSampled);
         image_generation++;
         handles[Type::MultiSampled].Create(
