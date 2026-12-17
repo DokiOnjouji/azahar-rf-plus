@@ -81,6 +81,7 @@
 #include "multiplayer.h"
 #include "video_core/debug_utils/debug_utils.h"
 #include "video_core/gpu.h"
+#include "video_core/renderer_vulkan/ui_hd.h"
 #include "video_core/post_processing.h"
 #include "video_core/renderer_base.h"
 
@@ -238,6 +239,39 @@ static void TryShutdown() {
 static bool CheckMicPermission() {
     return IDCache::GetEnvForThread()->CallStaticBooleanMethod(IDCache::GetNativeLibraryClass(),
                                                                IDCache::GetRequestMicPermission());
+}
+
+// Called on the font worker, never from a fragment or a UI callback.
+std::vector<u8> Vulkan::UiHd::DrawGlyphs(const std::u16string& text, int width, int height,
+                                         bool fitted) {
+    auto* env = IDCache::GetEnvForThread();
+    if (!env)
+        return {};
+    const auto cls = IDCache::GetNativeLibraryClass();
+    const auto method = env->GetStaticMethodID(cls, "drawHdGlyphs", "(Ljava/lang/String;IIZ)[B");
+    auto input = method ? env->NewString(reinterpret_cast<const jchar*>(text.data()),
+                                        static_cast<jsize>(text.size())) : nullptr;
+    auto result = input ? static_cast<jbyteArray>(env->CallStaticObjectMethod(
+                              cls, method, input, width, height, static_cast<jboolean>(fitted)))
+                        : nullptr;
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        result = nullptr;
+    }
+    env->DeleteLocalRef(input);
+    if (!result)
+        return {};
+    SCOPE_EXIT({ env->DeleteLocalRef(result); });
+    const jsize length = env->GetArrayLength(result);
+    if (length != static_cast<jsize>(((text.size() + 31) / 32) * 32 * width * height))
+        return {};
+    std::vector<u8> pixels(length);
+    env->GetByteArrayRegion(result, 0, length, reinterpret_cast<jbyte*>(pixels.data()));
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return {};
+    }
+    return pixels;
 }
 
 static void WaitForEmulationSurfaces(std::unique_lock<std::recursive_mutex>& surface_lock) {

@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <limits>
 #include <mutex>
+#include <new>
 #include <span>
 #include <string>
 #include <tuple>
@@ -332,7 +333,8 @@ void ReportCompression(const Instance& instance, const vk::ImageCreateInfo& info
 void Handle::Create(u32 width, u32 height, u32 levels, TextureType type, vk::Format format,
                     vk::SampleCountFlagBits samples, vk::ImageUsageFlags usage,
                     vk::ImageCreateFlags flags, vk::ImageAspectFlags aspect, bool need_format_list,
-                    std::string_view debug_name, bool stencil_sampled) {
+                    std::string_view debug_name, bool stencil_sampled,
+                    vk::ComponentMapping components, Allocation mode) {
 
     Destroy();
 
@@ -392,13 +394,17 @@ void Handle::Create(u32 width, u32 height, u32 levels, TextureType type, vk::For
     VkImage unsafe_image{};
     VkImageCreateInfo unsafe_image_info = static_cast<VkImageCreateInfo>(image_info);
 
-    // From the blocks asked for ahead where it can be, so that this thread does not wait for the
-    // kernel to hand memory over
-    ImageMemory* const blocks = instance.Images();
+    // Required images use preallocated blocks first. Optional masks must not grow the
+    // shared pool or hide a device error behind a retry. Ask VMA once within budget.
+    ImageMemory* const blocks = mode == Allocation::Required ? instance.Images() : nullptr;
     if (!blocks || !blocks->Create(unsafe_image_info, unsafe_image, place)) {
         VkResult result = vmaCreateImage(instance.GetAllocator(), &unsafe_image_info, &alloc_info,
                                          &unsafe_image, &allocation, nullptr);
         if (result != VK_SUCCESS) [[unlikely]] {
+            if (mode == Allocation::Optional &&
+                (result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_OUT_OF_HOST_MEMORY)) {
+                throw std::bad_alloc{};
+            }
             LOG_CRITICAL(Render_Vulkan, "Failed allocating image with error {}", result);
             UNREACHABLE();
         }
@@ -411,6 +417,7 @@ void Handle::Create(u32 width, u32 height, u32 levels, TextureType type, vk::For
         .image = image,
         .viewType = is_cube_map ? vk::ImageViewType::eCube : vk::ImageViewType::e2D,
         .format = format,
+        .components = components,
         .subresourceRange{
             .aspectMask = aspect,
             .baseMipLevel = 0,
@@ -520,19 +527,29 @@ void TextureRuntime::Retire(Handle&& handle) {
 }
 
 void TextureRuntime::FreeRetired() {
+#ifdef __ANDROID__
+    if (retired.empty() && retired_fonts.empty()) {
+#else
     if (retired.empty()) {
+#endif
         return;
     }
     // As for the surfaces the cache has sentenced: one used in a tick the GPU has not finished
     // stays. Destroyed before it is dropped from the list, because moving a Handle onto
     // another does not release what the other holds.
     const u64 free_tick = GetResourceFreeTick();
-    for (auto& [handle, last_used_tick] : retired) {
-        if (free_tick > last_used_tick) {
-            handle.Destroy();
+    const auto release = [free_tick](auto& entries) {
+        for (auto& [handle, last_used_tick] : entries) {
+            if (free_tick > last_used_tick) {
+                handle.Destroy();
+            }
         }
-    }
-    std::erase_if(retired, [free_tick](const auto& entry) { return free_tick > entry.second; });
+        std::erase_if(entries, [free_tick](const auto& entry) { return free_tick > entry.second; });
+    };
+    release(retired);
+#ifdef __ANDROID__
+    release(retired_fonts);
+#endif
 }
 
 void TextureRuntime::NoteStorageUse(PAddr addr, u32 width, u32 height, bool r32_view) {
@@ -2128,6 +2145,54 @@ bool TextureRuntime::NeedsConversion(const Surface& surface) const {
            // DepthStencil formats are handled elsewhere due to de-interleaving.
            traits.aspect != (vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil);
 }
+
+#ifdef __ANDROID__
+Surface::Surface(TextureRuntime& runtime_, const VideoCore::SurfaceParams& params, FontMask)
+    : SurfaceBase{params, {}}, runtime{runtime_}, instance{runtime_.GetInstance()},
+      scheduler{runtime_.GetScheduler()}, traits{instance.GetTraits(pixel_format)},
+      handles{Handle(instance), Handle(instance), Handle(instance), Handle(instance),
+              Handle(instance)} {
+    using Swizzle = vk::ComponentSwizzle;
+    // DecodeA4/DecodeA8 return black with coverage in alpha. Store only coverage.
+    traits.native = vk::Format::eR8Unorm;
+    current = Type::Base;
+    handles[current].Create(width, height, 1, texture_type, traits.native,
+                            vk::SampleCountFlagBits::e1,
+                            vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst,
+                            {}, traits.aspect, false, "HD font mask", true,
+                            {Swizzle::eZero, Swizzle::eZero, Swizzle::eZero, Swizzle::eR},
+                            Handle::Allocation::Optional);
+}
+
+std::unique_ptr<Surface> Surface::TryCreateFontMask(TextureRuntime& runtime,
+                                                    const VideoCore::SurfaceParams& params) {
+    // Do not grow the shared staging buffer for an enhancement. Account for the
+    // possible non-coherent padding used by StreamBuffer::Map.
+    const auto bytes =
+        Common::AlignUp<u64>(params.size, runtime.GetInstance().NonCoherentAtomSize());
+    if (bytes > runtime.upload_buffer.Capacity())
+        return {};
+
+    // Construction owns the image and its view, but no command refers to them yet.
+    // Let device loss and all non-allocation errors reach the regular GPU guard.
+    std::unique_ptr<Surface> mask;
+    try {
+        mask = std::make_unique<Surface>(runtime, params, FontMask{});
+    } catch (const std::bad_alloc&) {
+        return {};
+    } catch (const vk::OutOfHostMemoryError&) {
+        return {};
+    } catch (const vk::OutOfDeviceMemoryError&) {
+        return {};
+    }
+    runtime.renderpass_cache.EndRendering();
+    runtime.GetScheduler().Record(
+        [image = mask->RawImage(), aspect = mask->Aspect()](vk::CommandBuffer cmd) {
+            InitImages(cmd, aspect, std::array{image}, {});
+        });
+    return mask;
+}
+#endif
 
 Surface::Surface(TextureRuntime& runtime_, const VideoCore::SurfaceParams& params,
                  const VideoCore::SurfaceFlagBits& initial_flag_bits)

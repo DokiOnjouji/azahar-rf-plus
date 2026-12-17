@@ -4,10 +4,12 @@
 
 #pragma once
 
+#include <atomic>
 #include <memory>
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
+#include "video_core/heuristics/font_atlas_policy.h"
 #include "video_core/rasterizer_accelerated.h"
 #include "video_core/renderer_vulkan/vk_descriptor_update_queue.h"
 #include "video_core/renderer_vulkan/vk_draw_reuse_policy.h"
@@ -41,6 +43,7 @@ struct ScreenInfo;
 class Instance;
 class Scheduler;
 class RenderManager;
+class FontAtlasCache;
 
 class RasterizerVulkan : public VideoCore::RasterizerAccelerated {
 public:
@@ -64,7 +67,11 @@ public:
     void InvalidateRegion(PAddr addr, u32 size) override;
     void FlushAndInvalidateRegion(PAddr addr, u32 size) override;
     void ClearAll(bool flush) override;
-    void ResetHeuristics() override;
+    void ResetHeuristics(bool preserve_fonts) override;
+#ifdef __ANDROID__
+    bool FontInspectionDue(bool busy) override;
+    void InspectFontTables() override;
+#endif
     void SetFrameLiveness(VideoCore::FrameLiveness* liveness) override {
         res_cache.SetFrameLiveness(liveness);
     }
@@ -330,6 +337,13 @@ public:
 private:
     TextureRuntime runtime;
     RasterizerCache res_cache;
+#ifdef __ANDROID__
+    std::unique_ptr<FontAtlasCache> fonts;
+    bool fonts_disabled{};
+    std::atomic_bool font_scan_pending{};
+    VideoCore::FontAtlasPolicy::Schedule font_schedule;
+    std::atomic_bool font_refresh{};
+#endif
 
     VertexLayout software_layout;
     std::array<u32, 16> binding_offsets{};

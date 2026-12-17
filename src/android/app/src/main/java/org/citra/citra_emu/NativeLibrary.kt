@@ -806,6 +806,11 @@ object NativeLibrary {
 
     @Keep
     @JvmStatic
+    fun drawHdGlyphs(text: String, width: Int, height: Int, fitted: Boolean): ByteArray? =
+        org.citra.citra_emu.utils.HdGlyphs.render(text, width, height, fitted)
+
+    @Keep
+    @JvmStatic
     fun addNetPlayMessage(type: Int, message: String) {
         val emulationActivity = sEmulationActivity.get()
         if (emulationActivity != null) {

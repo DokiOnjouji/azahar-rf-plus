@@ -1,11 +1,11 @@
 <resources>
     <string name="ui_hd">HD font enhancement</string>
-    <string name="ui_hd_description">Vulkan only. Sharpens text and some icons at 1.5× or higher. HD reconstructs strokes from 2× and may increase GPU load. Turn off texture filters and use game-controlled or linear sampling. Restart the game to apply.</string>
+    <string name="ui_hd_description">Vulkan only. Enhance text and some icons at 1.5× or higher. At 2× or higher, Smart Redraw uses the system font for Han characters, Japanese kana, Latin letters, digits and common punctuation in recognized fonts. Text that is not redrawn keeps its original glyphs and may receive stroke enhancement. Smart Redraw currently supports a limited number of games. We plan to expand support over time. May increase memory and GPU use. Disable texture filters and choose game-controlled or linear sampling. Restart the game to apply.</string>
     <string-array name="ui_hd_modes">
         <item>Off (default)</item>
-        <item>Light</item>
-        <item>Balanced</item>
-        <item>HD (recommended)</item>
+        <item>Sharpening</item>
+        <item>Stroke Reconstruction</item>
+        <item>Smart Redraw (recommended)</item>
     </string-array>
     <integer-array name="ui_hd_values">
         <item>0</item>

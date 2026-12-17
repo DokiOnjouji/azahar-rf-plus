@@ -1,11 +1,11 @@
 <resources>
     <string name="ui_hd">HD 字体增强</string>
-    <string name="ui_hd_description">仅限 Vulkan。1.5 倍起改善文字和部分图标的清晰度，高清档在 2 倍及以上重建笔画，可能增加 GPU 负担。请关闭纹理滤镜，采样选游戏控制或线性。重启游戏后生效。</string>
+    <string name="ui_hd_description">仅限 Vulkan。1.5 倍起增强文字和部分图标。选择「智慧重绘」后，2 倍及以上可用系统字体重绘已识别字库中的汉字、日文假名、英文字母、数字和常用标点。未重绘的文字保留原字形，符合条件时使用笔画增强。智慧重绘目前仅支持部分游戏，后续将逐步扩大支持范围。可能增加内存和 GPU 占用。请关闭纹理滤镜，采样选游戏控制或线性。重启游戏后生效。</string>
     <string-array name="ui_hd_modes">
         <item>关闭（默认）</item>
-        <item>轻量</item>
-        <item>均衡</item>
-        <item>高清（推荐）</item>
+        <item>锐化增强</item>
+        <item>笔画重建</item>
+        <item>智慧重绘（推荐）</item>
     </string-array>
     <integer-array name="ui_hd_values">
         <item>0</item>

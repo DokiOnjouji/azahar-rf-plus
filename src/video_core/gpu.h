@@ -94,6 +94,7 @@ public:
     /// Reason for resetting learned heuristic state across all GPU/PICA/renderer policies (A-2).
     enum class ResetReason : u8 {
         ClearAll,
+        StateSave,
         StateLoad,
         TitleSwitch,
         RendererReset,

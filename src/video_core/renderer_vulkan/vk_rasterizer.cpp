@@ -3,6 +3,7 @@
 // Refer to the LICENSE.txt file included.
 
 #include <cmath>
+#include <new>
 #include "common/alignment.h"
 #include "common/checked.h"
 #include "common/data_cache.h"
@@ -23,6 +24,7 @@
 #include "video_core/renderer_vulkan/pica_to_vk.h"
 #include "video_core/renderer_vulkan/renderer_vulkan.h"
 #include "video_core/renderer_vulkan/ui_hd.h"
+#include "video_core/renderer_vulkan/vk_font_atlas.h"
 #include "video_core/renderer_vulkan/vk_clear_substitution.h"
 #include "video_core/renderer_vulkan/vk_depth_first.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -259,6 +261,15 @@ void RasterizerVulkan::TickFrame() {
 #endif
     res_cache.TickFrame();
     runtime.FreeRetired();
+#ifdef __ANDROID__
+    if (fonts) {
+        if (!fonts_disabled) {
+            fonts->Poll(runtime, frame_count);
+        } else if (fonts->DrainDisabled()) {
+            fonts.reset();
+        }
+    }
+#endif
     ++frame_count;
     stand_in_cpu_vertices = 0;
     stand_in_cpu_worst_frame_ms = std::max(stand_in_cpu_worst_frame_ms, stand_in_cpu_frame_ms);
@@ -2038,6 +2049,7 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
         // Bind the texture provided by the rasterizer cache
         Surface& surface = res_cache.GetTextureSurface(texture);
         const u8 hd_mode = texture_index == 0 ? UiHd::mode.load(std::memory_order_relaxed) : 0;
+        Surface* redrawn = nullptr;
         bool color_ui = false;
         if (hd_mode) [[unlikely]] {
             using Format = VideoCore::PixelFormat;
@@ -2050,6 +2062,9 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
             const auto& blend = m.alpha_blending;
             const auto fmt = surface.pixel_format;
             const auto scale = framebuffer->Scaling();
+            const bool alpha_only = fmt == Format::A4 || fmt == Format::A8;
+            const bool unlit = regs.lighting.disable &&
+                               m.fragment_operation_mode == FB::FragmentOperationMode::Default;
             const UiHd::Draw draw{
                 .width = surface.width,
                 .height = surface.height,
@@ -2069,9 +2084,8 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
                                (blend.factor_source_rgb == Factor::SourceAlpha ||
                                 blend.factor_source_rgb == Factor::One) &&
                                blend.factor_dest_rgb == Factor::OneMinusSourceAlpha,
-                .flat = regs.lighting.disable && !m.depth_write_enable &&
-                        (!m.depth_test_enable || m.depth_test_func == FB::CompareFunc::Always) &&
-                        m.fragment_operation_mode == FB::FragmentOperationMode::Default,
+                .flat = unlit && !m.depth_write_enable &&
+                        (!m.depth_test_enable || m.depth_test_func == FB::CompareFunc::Always),
                 .original = !surface.IsScaled() && !surface.IsCustom() &&
                             !True(surface.flags & (Flags::RenderTarget | Flags::ShadowSource)) &&
                             !surface.HasPartsLeftBehind() && surface.FramebufferView() != color_view &&
@@ -2081,10 +2095,33 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
                                 Settings::TextureFilter::NoFilter &&
                             Settings::values.texture_sampling.GetValue() !=
                                 Settings::TextureSampling::NearestNeighbor,
-                .alpha_only = fmt == Format::A4 || fmt == Format::A8,
+                .alpha_only = alpha_only,
             };
             ui_hd = UiHd::Select(hd_mode, draw);
             color_ui = ui_hd && draw.color_with_alpha;
+#ifdef __ANDROID__
+            // Repeat and depth-tested draws are never sent through ordinary UI sharpening.
+            // Only a positively identified font can supply a replacement for such a draw.
+            if (!fonts_disabled && surface.font_source_hash &&
+                surface.font_source_tick == surface.ModificationTick() &&
+                VideoCore::FontAtlasPolicy::MayProbe(
+                    hd_mode, draw, config.wrap_s == Config::Repeat && config.wrap_t == Config::Repeat,
+                    unlit && m.depth_test_enable &&
+                        m.depth_test_func == FB::CompareFunc::LessThanOrEqual)) {
+                try {
+                    if (!fonts)
+                        fonts = std::make_unique<FontAtlasCache>();
+                    redrawn = fonts->Lookup(surface, memory, frame_count);
+                    if (fonts->NeedsInspection()) {
+                        font_refresh.store(fonts->BackgroundInspection(), std::memory_order_relaxed);
+                        font_scan_pending.store(true, std::memory_order_release);
+                    }
+                } catch (const std::bad_alloc&) {
+                    fonts_disabled = true;
+                    font_scan_pending.store(false, std::memory_order_relaxed);
+                }
+            }
+#endif
         }
         // For a single verified sprite, the two disabled units leave room in
         // tex_size for the atlas cell and the part untouched by filter spill.
@@ -2092,12 +2129,12 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
         // A colour icon can pass the HD UI heuristic. For a verified atlas cell,
         // keep sharpening inside that cell. Masks and actual glyph replacements
         // still use the font path.
-        bool font = texture_index == 0 && ui_hd;
+        bool font = texture_index == 0 && (ui_hd || redrawn);
         bool native_atlas = false;
         bool smooth_sprite = false;
         bool bounded = false;
         if (texture_index == 0 && texel_bounds && texel_bounds->sprite &&
-            (!font || color_ui) && !native_blur_dst && !surface.IsCustom() &&
+            (!font || (color_ui && !redrawn)) && !native_blur_dst && !surface.IsCustom() &&
             !surface.keeps_etc_blocks && !surface.HasPartsLeftBehind() && surface.levels == 1 &&
             surface.addr != 0 && surface.addr == texture.config.GetPhysicalAddress() &&
             surface.width == texture.config.width && surface.height == texture.config.height &&
@@ -2195,6 +2232,13 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
                                                surface.GetScaledHeight() *
                                                surface.GetInternalBytesPerPixel(),
                 pixels * VideoCore::GetFormatBpp(surface.pixel_format) / 8, first);
+        }
+        if (redrawn) {
+            ui_hd = 0; // Already rasterized at display scale. Keep the linear sampler.
+            set_size(redrawn->width, redrawn->height);
+            bind(texture_index, redrawn->ImageView(), sampler.Handle());
+            reads(*redrawn);
+            continue;
         }
         if (native_atlas) {
             set_size(surface.width, surface.height);
@@ -2504,6 +2548,27 @@ void RasterizerVulkan::FlushAndInvalidateRegion(PAddr addr, u32 size) {
     res_cache.InvalidateRegion(addr, size);
 }
 
+#ifdef __ANDROID__
+bool RasterizerVulkan::FontInspectionDue(bool busy) {
+    return font_schedule.Due(font_scan_pending.load(std::memory_order_acquire) &&
+                                 UiHd::mode.load(std::memory_order_relaxed) == 7,
+                             busy, font_refresh.load(std::memory_order_relaxed));
+}
+
+void RasterizerVulkan::InspectFontTables() {
+    if (fonts && !fonts_disabled) {
+        try {
+            fonts->Inspect(memory);
+            font_scan_pending.store(fonts->NeedsInspection(), std::memory_order_relaxed);
+        } catch (const std::bad_alloc&) {
+            // Keep submitted images alive. A partial scan is never used again.
+            fonts_disabled = true;
+            font_scan_pending.store(false, std::memory_order_relaxed);
+        }
+    }
+}
+#endif
+
 void RasterizerVulkan::ClearAll(bool flush) {
     CHECKED_GPU_SIDE("RasterizerVulkan::ClearAll");
     renderpass_cache.ResetForStateLoad();
@@ -2512,8 +2577,17 @@ void RasterizerVulkan::ClearAll(bool flush) {
     in_place_data.Reset();
 }
 
-void RasterizerVulkan::ResetHeuristics() {
+void RasterizerVulkan::ResetHeuristics([[maybe_unused]] bool preserve_fonts) {
     CHECKED_GPU_SIDE("RasterizerVulkan::ResetHeuristics");
+#ifdef __ANDROID__
+    if (!preserve_fonts) {
+        fonts.reset();
+        fonts_disabled = false;
+        font_scan_pending.store(false, std::memory_order_relaxed);
+        font_schedule.Reset();
+        font_refresh.store(false, std::memory_order_relaxed);
+    }
+#endif
     if (depth_first) {
         depth_first->policy.Reset();
     }

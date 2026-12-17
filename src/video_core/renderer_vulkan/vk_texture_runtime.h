@@ -91,13 +91,17 @@ struct Handle {
         return *this;
     }
 
+    enum class Allocation { Required, Optional };
+
     /// stencil_sampled: whether the stencil of a depth and stencil image is declared as
     /// sampled where the usage of the image says sampled. Without, where the device can tell
     /// the two apart, only its depth is: see Surface::MakeStencilSampleable.
     void Create(u32 width, u32 height, u32 levels, VideoCore::TextureType type, vk::Format format,
                 vk::SampleCountFlagBits samples, vk::ImageUsageFlags usage,
                 vk::ImageCreateFlags flags, vk::ImageAspectFlags aspect, bool need_format_list,
-                std::string_view debug_name = {}, bool stencil_sampled = true);
+                std::string_view debug_name = {}, bool stencil_sampled = true,
+                vk::ComponentMapping components = {},
+                Allocation mode = Allocation::Required);
 
     void Destroy();
 
@@ -172,6 +176,16 @@ public:
     /// Takes an image that was replaced while commands that use it may still be on their way
     /// to the GPU. It is destroyed by FreeRetired once the GPU is past them.
     void Retire(Handle&& handle);
+#ifdef __ANDROID__
+    // Reserve before uploading. All resident masks can then be retired even
+    // from a destructor under memory pressure, without allocating.
+    void ReserveFontRetirement(std::size_t slots) {
+        retired_fonts.reserve(retired_fonts.size() + slots);
+    }
+    void RetireFont(Handle&& handle) {
+        retired_fonts.emplace_back(std::move(handle), GetResourceTick());
+    }
+#endif
 
     /// Destroys the retired images the GPU is done with. Called once a frame.
     void FreeRetired();
@@ -367,6 +381,9 @@ private:
     const FormatTraits* etc_block_traits{};
     /// Replaced images and the tick they were last used in, see Retire
     std::vector<std::pair<Handle, u64>> retired;
+#ifdef __ANDROID__
+    std::vector<std::pair<Handle, u64>> retired_fonts;
+#endif
     /// For BlitAveraged: an image with all its levels that a picture is halved down in, level
     /// by level, and the small images a picture gets its final size in, by that size (a few)
     Handle average_pyramid{instance};
@@ -461,6 +478,14 @@ public:
                      const VideoCore::SurfaceFlagBits& initial_flag_bits = {});
     explicit Surface(TextureRuntime& runtime, const VideoCore::SurfaceBase& surface,
                      const VideoCore::Material* materal);
+
+#ifdef __ANDROID__
+    // Sample-only, not registered in the guest cache or used as an attachment.
+    struct FontMask {};
+    Surface(TextureRuntime& runtime, const VideoCore::SurfaceParams& params, FontMask);
+    static std::unique_ptr<Surface> TryCreateFontMask(TextureRuntime& runtime,
+                                                      const VideoCore::SurfaceParams& params);
+#endif
 
     Surface(const Surface&) = delete;
     Surface& operator=(const Surface&) = delete;
@@ -721,6 +746,12 @@ public:
     bool CompletingBaseUpload() const {
         return complete_base_tick == ModificationTick() + 1;
     }
+
+#ifdef __ANDROID__
+    void NoteFontUpload(std::span<const u8> data, bool complete);
+    u64 font_source_hash{};
+    u64 font_source_tick{};
+#endif
 
     /// Uploads the custom material to the surface allocation.
     void UploadCustom(const VideoCore::Material* material, u32 level);

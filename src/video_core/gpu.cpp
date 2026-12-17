@@ -1042,9 +1042,9 @@ GPU::IdleToken GPU::WaitIdle(WaitReason reason) {
 void GPU::ResetHeuristics(ResetReason reason, IdleToken) {
     impl->pica.ResetHeuristics(reason == ResetReason::TitleSwitch);
     if (impl->rasterizer != nullptr) {
-        impl->rasterizer->ResetHeuristics();
+        impl->rasterizer->ResetHeuristics(reason == ResetReason::StateSave);
     }
-    if (reason != ResetReason::ClearAll) {
+    if (reason != ResetReason::ClearAll && reason != ResetReason::StateSave) {
         render_pace.ResetTransient();
     }
     if (reason == ResetReason::StateLoad || reason == ResetReason::TitleSwitch) {
@@ -1386,7 +1386,7 @@ void GPU::ClearAll(bool flush) {
     }
     impl->rasterizer->ClearAll(flush);
     // Reset learned heuristics whose cached surfaces/state are gone
-    ResetHeuristics(ResetReason::ClearAll, idle);
+    ResetHeuristics(flush ? ResetReason::StateSave : ResetReason::ClearAll, idle);
 }
 
 Result GPU::Execute(const Service::GSP::Command& command) {
@@ -2040,6 +2040,20 @@ void GPU::FinishHeldTransfer(IdleToken) {
 
 void GPU::VBlankCallback(std::uintptr_t user_data, s64 cycles_late) {
     Kernel::WaitTrace::NoteVBlank(impl->system);
+    const auto inspect_fonts = [&] {
+#ifdef __ANDROID__
+        // Reuse the normal VBlank wait. With separate composition only a live
+        // discovery request can occasionally drain a continuously busy decoder.
+        const bool busy = impl->has_pending.load();
+        if (!impl->rasterizer || impl->system.Kernel().AreAsyncOperationsPending() ||
+            !impl->rasterizer->FontInspectionDue(busy))
+            return;
+        if (busy)
+            WaitIdle(WaitReason::VBlank);
+        if (!impl->has_pending.load() && !impl->system.Kernel().AreAsyncOperationsPending())
+            impl->rasterizer->InspectFontTables();
+#endif
+    };
     // The emulated display may refresh several times as often as the 3DS's (for the built-in
     // frame-rate mod in use; the profile property raises it for tests): the game sees all of
     // those VBlanks, and as many images are presented as the host display refreshes: every one
@@ -2080,6 +2094,7 @@ void GPU::VBlankCallback(std::uintptr_t user_data, s64 cycles_late) {
         // over since the VBlank before, and on no more than that. Its composing of the image
         // goes into the queue in its place, and the frame ends here for the emulation only.
         WaitForPresent();
+        inspect_fonts();
         DeliverInterrupts();
         ReportDecoderWaits();
         impl->memory.ApplyLateWrites();
@@ -2112,6 +2127,7 @@ void GPU::VBlankCallback(std::uintptr_t user_data, s64 cycles_late) {
         return;
     }
     WaitIdle(WaitReason::VBlank);
+    inspect_fonts();
     ReportDecoderWaits();
     impl->memory.ApplyLateWrites();
     // Signal to GSP that GPU interrupt has occurred

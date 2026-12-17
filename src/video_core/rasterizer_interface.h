@@ -109,7 +109,16 @@ public:
 
     /// Resets learned renderer heuristics (depth-first trials, target-use history, draw sites)
     /// when loading state, switching titles, or recreating the renderer (Phase 2 A-2).
-    virtual void ResetHeuristics() {}
+    // A save can retain independently owned, content-verified font masks.
+    virtual void ResetHeuristics(bool preserve_fonts) {}
+#ifdef __ANDROID__
+    // Polled by the emulation thread while the decoder may still be busy.
+    virtual bool FontInspectionDue([[maybe_unused]] bool busy) {
+        return false;
+    }
+    // Called on the emulation thread only, between guest slices with the decoder idle.
+    virtual void InspectFontTables() {}
+#endif
 
     /// Binds the active FrameLiveness instance so FlushRegion reports guest reads without globals.
     virtual void SetFrameLiveness(FrameLiveness*) {}

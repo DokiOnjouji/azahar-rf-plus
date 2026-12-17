@@ -40,6 +40,11 @@ public:
     /// Ensures that "size" bytes of memory are available to the GPU, potentially recording a copy.
     void Commit(u32 size);
 
+    /// Total size of the underlying buffer: what a caller may reserve at most in one mapping.
+    u64 Capacity() const noexcept {
+        return stream_buffer_size;
+    }
+
     /// A download buffer's: makes what the GPU wrote at [offset, offset + size) visible to the
     /// processor. Called once the GPU is done writing it; nothing to do in coherent memory.
     void Invalidate(u32 offset, u32 size);

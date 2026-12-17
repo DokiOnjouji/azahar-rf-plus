@@ -1865,10 +1865,12 @@ vec2 size0 = vec2(textureSize(tex0, 0));
 vec2 p = glyphUv * size0 - 0.5;
 vec2 px = dFdx(p), py = dFdy(p);
 vec2 origin = floor(p);
-vec4 tl = textureGather(tex0, origin / size0, 3);
-vec4 tr = textureGather(tex0, (origin + vec2(2, 0)) / size0, 3);
-vec4 bl = textureGather(tex0, (origin + vec2(0, 2)) / size0, 3);
-vec4 br = textureGather(tex0, (origin + 2.0) / size0, 3);
+// Both rows of gathers share the same pair of horizontal coordinates.
+vec4 corners = vec4(origin, origin + 2.0) / size0.xyxy;
+vec4 tl = textureGather(tex0, corners.xy, 3);
+vec4 tr = textureGather(tex0, corners.zy, 3);
+vec4 bl = textureGather(tex0, corners.xw, 3);
+vec4 br = textureGather(tex0, corners.zw, 3);
 mat4 rows = mat4(vec4(tl.wz, tr.wz), vec4(tl.xy, tr.xy),
                  vec4(bl.wz, br.wz), vec4(bl.xy, br.xy));
 vec2 t = fract(p);
@@ -1887,17 +1889,60 @@ vec4 col = rows * vec4(w0.y, w1.y, w2.y, w3.y);
 float field = dot(wx, col);
 vec2 grad = vec2(dot(vec4(d0.x, d1.x, d2.x, d3.x), col),
                  dot(wx, rows * vec4(d0.y, d1.y, d2.y, d3.y)));
-// Rasterize the half-coverage isoline using its local distance in
-// output pixels. Limit sharpening near faint strokes and flat extrema.
+// At the bottom of a narrow gap the gradient vanishes, even when
+// the two strokes on either side are strong. Reuse the four gathers
+// to compare coverage one texel away on both sides of each axis.
+// Interpolating at the same phase keeps adjacent cells in agreement.
+vec4 row = mix(rows[1], rows[2], t.y);
+// Inner columns in top-to-bottom gather order, without the zero outer weights.
+vec4 column = mix(vec4(tl.zy, bl.zy), vec4(tr.wx, br.wx), t.x);
+vec2 before = mix(vec2(row.x, column.x), vec2(row.y, column.y), t);
+vec2 after = mix(vec2(row.z, column.z), vec2(row.w, column.w), t);
+vec4 base = textureLod(tex0, glyphUv, 0.0);
+vec2 shoulders = min(before, after);
+vec2 ridge = max(before, after);
+float shoulder = max(shoulders.x, shoulders.y);
+float gap = shoulder - base.a;
+float peak = base.a - min(ridge.x, ridge.y);
+// A single A4 step can be all that separates two adjacent strokes.
+// Limit the response by the weaker shoulder and by the perpendicular
+// ridge. Apply a single smooth transition to the limiting signal.
+float valley = min((gap - 0.01) * 16.0, (shoulder - 0.40) * 6.25);
+float crossing = min(0.16, 0.5 * base.a) - peak;
+float separation = smoothstep(0.0, 1.0, min(valley, crossing * 7.0));
+float stroke = smoothstep(0.0, 1.0, min((peak - 0.015) * 14.0, (base.a - 0.35) * 4.35));
+// Slanted strokes can be weak along both axes. Look for support
+// along one diagonal and space on the other, using the same gathers.
+// At shared cell boundaries, both sides interpolate the same taps.
+vec4 top = mix(rows[0], rows[1], t.y);
+vec4 bottom = mix(rows[2], rows[3], t.y);
+vec4 cornersA = mix(vec4(top.xz, bottom.xz), vec4(top.yw, bottom.yw), t.x);
+vec2 ends = min(cornersA.xy, cornersA.wz);
+vec2 sides = max(cornersA.xy, cornersA.wz);
+float along = max(ends.x, ends.y);
+float across = min(sides.x, sides.y);
+float diagonal = smoothstep(0.12, 0.52, along - across)
+               * smoothstep(0.03, 0.32, base.a - across)
+               * smoothstep(0.18, 0.52, base.a);
+separation *= 1.0 - diagonal;
+stroke = max(stroke, 0.85 * diagonal);
 float span = length(vec2(dot(grad, px), dot(grad, py)));
 float dist = (field - 0.5) / max(span, 0.125);
-float ink = smoothstep(-0.80, 0.80, dist);
-float confidence = smoothstep(0.12, 0.65, length(grad));
+float ink = smoothstep(-0.65, 0.65, dist);
+float confidence = smoothstep(0.10, 0.58, length(grad));
 float zoom = 1.0 - smoothstep(0.5, 1.0, max(length(px), length(py)));
-vec4 base = textureLod(tex0, glyphUv, 0.0);
-// The outer ring can shape edges, never add ink to a blank cell or
-// cut holes in solid masks. Preserve RGB and the original UV mapping.
-float coverage = mix(clamp(field, 0.0, 1.0), ink, 0.85 * confidence);
+// Adjust partially covered extrema, where gradient-based sharpening
+// alone has no effect. Keep the footprint and the source RGB intact.
+float coverage = mix(clamp(field, 0.0, 1.0), ink, 0.92 * confidence);
+coverage += 0.44 * stroke * (1.0 - coverage) - 0.78 * separation * coverage;
+// Unsharp mask on reconstructed alpha only. Reuse the four one-texel
+// neighbours at the same phase. Fade out on flat fills and faint fringes.
+vec2 sum = before + after;
+float blurred = 0.25 * (sum.x + sum.y);
+float upper = max(base.a, max(ridge.x, ridge.y));
+float lower = min(base.a, min(shoulders.x, shoulders.y));
+float edge = smoothstep(0.065, 0.26, upper - lower) * smoothstep(0.20, 0.42, upper);
+coverage += edge * clamp(1.15 * (coverage - blurred), -0.18, 0.18);
 float support = min(base.a, 1.0 - base.a);
 base.a += zoom * clamp(coverage - base.a, -support, support);
 return base;

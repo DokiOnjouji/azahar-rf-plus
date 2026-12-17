@@ -8,6 +8,9 @@
 #pragma once
 
 #include <atomic>
+#include <cstdint>
+#include <string>
+#include <vector>
 #include "common/common_types.h"
 #include "video_core/heuristics/ui_hd_policy.h"
 
@@ -29,5 +32,12 @@ inline constexpr bool Eligible(const Draw& d) {
 inline constexpr u8 Select(u8 requested, const Draw& d) {
     return VideoCore::UiHd::UiHdPolicy::Select(requested, d);
 }
+
+#ifdef __ANDROID__
+/// Rasterizes the given text as a compact grid of glyph masks with the system font. Called on the
+/// font worker thread only, through the Android fragment's JNI bridge (HdGlyphs.kt).
+std::vector<std::uint8_t> DrawGlyphs(const std::u16string& text, int width, int height,
+                                     bool fitted);
+#endif
 
 } // namespace Vulkan::UiHd
