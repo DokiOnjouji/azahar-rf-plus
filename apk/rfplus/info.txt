@@ -1,0 +1,8 @@
+flavor: rfplus
+sha:    e7c40152607424958aa09883f5ccd0a56b495179
+ref:    refs/heads/feature/encrypted-files
+date:   Thu Dec 17 16:04:45 UTC 2026
+source: /home/runner/work/azahar-rf-plus/azahar-rf-plus/src/src/android/app/build/outputs/apk/rfplus/release/app-rfplus-release.apk
+size:   40340230 bytes
+sha256: 5e5a8710eb94774d99d338d57c0621dcb0c8cff397b71c0d7be5320f1aff3bab
+parts:  1
