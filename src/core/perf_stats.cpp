@@ -343,7 +343,7 @@ void FrameLimiter::DoFrameLimiting(microseconds current_system_time_us) {
     const microseconds max_lag_time_us = duration_cast<microseconds>(
         std::chrono::duration<double, std::chrono::microseconds::period>(25ms / sleep_scale));
 
-    const bool low_latency = Settings::values.low_latency_pacing.GetValue();
+    const bool low_latency = Settings::IsLowLatencyPacingEnabled();
     if (low_latency != low_latency_was_enabled) {
         low_latency_was_enabled = low_latency;
         auto_frame_delay.Reset();

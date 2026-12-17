@@ -259,6 +259,13 @@ object NativeLibrary {
     external fun swapScreens(swapScreens: Boolean, rotation: Int)
 
     /**
+     * Reports the primary display's active refresh rate and maximum supported refresh rate
+     * (in Hz) so the Vulkan renderer can determine whether direct front-buffer scanout has a
+     * wide enough blanking porch.
+     */
+    external fun setDisplayRefreshInfo(activeHz: Float, maxSupportedHz: Float)
+
+    /**
      * Sets how the screens are brought to the size they are shown in, from the next frame on.
      */
     external fun setScreenUpscaling(

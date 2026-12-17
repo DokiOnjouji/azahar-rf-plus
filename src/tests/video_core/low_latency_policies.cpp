@@ -6,6 +6,7 @@
 #include <vector>
 #include <catch2/catch_test_macros.hpp>
 #include "core/heuristics/auto_frame_delay_policy.h"
+#include "video_core/heuristics/front_buffer_pacing_policy.h"
 #include "video_core/heuristics/low_latency_pacing_policy.h"
 
 namespace {
@@ -203,6 +204,171 @@ TEST_CASE("LowLatencyPacingPolicy: p95 spike immunity, miss/slip backoff, calm d
     // Clamped min (8.33 + 2.0 = 10.33 ms) + work (2 ms) + margin (2 ms) = ~14.33 ms (< 1.5 frames).
     CHECK(fallback.wanted_lead_ns < 15 * MS);
     CHECK(fallback.wanted_lead_ns > 13 * MS);
+}
+
+TEST_CASE("FrontBufferPacingPolicy: eligibility, porch width, and rejection guards",
+          "[video_core][low_latency][front_buffer]") {
+    using Policy = VideoCore::FrontBufferPacingPolicy;
+    Policy policy;
+    constexpr s64 MS = 1'000'000;
+    constexpr s64 PERIOD_60HZ = 16'666'667;
+    constexpr s64 PERIOD_120HZ = 8'333'333;
+
+    const Policy::EligibilityInputs base{
+        .enabled = true,
+        .is_main_window = true,
+        .is_vsync_enabled = true,
+        .frame_limit_percent = 100.0,
+        .active_period_ns = PERIOD_60HZ,
+        .active_refresh_hz = 60.0,
+        .max_supported_refresh_hz = 120.0,
+        .platform_supported = true,
+    };
+
+    // 120 Hz panel running at 60 Hz: ~8.33 ms transfer + 0.7 ms guard = ~9.03 ms safe_start,
+    // 16.67 - 2.2 ms = ~14.47 ms safe_end -> ~5.4 ms tear-free idle window.
+    const auto ok_120 = policy.EvaluateEligibility(base);
+    REQUIRE(ok_120.allow);
+    CHECK(ok_120.safe_start_ns == PERIOD_60HZ / 2 + Policy::Thresholds::TRANSFER_GUARD_NS);
+    CHECK(ok_120.safe_end_ns == PERIOD_60HZ - Policy::Thresholds::END_MARGIN_NS);
+    CHECK(ok_120.safe_end_ns - ok_120.safe_start_ns >= Policy::Thresholds::MIN_IDLE_WINDOW_NS);
+
+    // 144 Hz panel running at 60 Hz gets an even wider idle porch (~6.94 ms + 0.7 ms = ~7.64 ms).
+    auto in_144 = base;
+    in_144.max_supported_refresh_hz = 144.0;
+    const auto ok_144 = policy.EvaluateEligibility(in_144);
+    REQUIRE(ok_144.allow);
+    CHECK(ok_144.safe_start_ns < ok_120.safe_start_ns);
+
+    // Reject 120 Hz active mode on a 120 Hz panel (0.63 ms idle porch < copy duration).
+    auto active_120 = base;
+    active_120.active_period_ns = PERIOD_120HZ;
+    active_120.active_refresh_hz = 120.0;
+    CHECK_FALSE(policy.EvaluateEligibility(active_120).allow);
+
+    // Reject 60 Hz-max panel at 60 Hz (ratio 1.0 < 1.8 -> no half-frame blanking porch).
+    auto max_60 = base;
+    max_60.max_supported_refresh_hz = 60.0;
+    CHECK_FALSE(policy.EvaluateEligibility(max_60).allow);
+
+    // Reject 90 Hz panel at 60 Hz (ratio 1.5 < 1.8).
+    auto max_90 = base;
+    max_90.max_supported_refresh_hz = 90.0;
+    CHECK_FALSE(policy.EvaluateEligibility(max_90).allow);
+
+    // Reject disabled, secondary window, VSync off, turbo speed, unsupported platform, bad period.
+    auto disabled = base;
+    disabled.enabled = false;
+    CHECK_FALSE(policy.EvaluateEligibility(disabled).allow);
+
+    auto secondary = base;
+    secondary.is_main_window = false;
+    CHECK_FALSE(policy.EvaluateEligibility(secondary).allow);
+
+    auto no_vsync = base;
+    no_vsync.is_vsync_enabled = false;
+    CHECK_FALSE(policy.EvaluateEligibility(no_vsync).allow);
+
+    auto turbo = base;
+    turbo.frame_limit_percent = 200.0;
+    CHECK_FALSE(policy.EvaluateEligibility(turbo).allow);
+
+    auto no_platform = base;
+    no_platform.platform_supported = false;
+    CHECK_FALSE(policy.EvaluateEligibility(no_platform).allow);
+
+    auto slow_display = base;
+    slow_display.active_period_ns = 30 * MS;
+    CHECK_FALSE(policy.EvaluateEligibility(slow_display).allow);
+}
+
+TEST_CASE("FrontBufferPacingPolicy: phase scheduling, monotonic slots, margin, wrap fallback, and Reset",
+          "[video_core][low_latency][front_buffer]") {
+    using Policy = VideoCore::FrontBufferPacingPolicy;
+    Policy policy;
+    constexpr s64 MS = 1'000'000;
+    constexpr s64 PERIOD = 16'666'667;
+    constexpr s64 VSYNC0 = 100 * PERIOD;
+    constexpr s64 SAFE_START = 9'033'333;
+    constexpr s64 SAFE_END = 14'466'667;
+
+    // 1. Inside active DSI transfer window (phase = 4 ms < 9.03 ms): sleeps to safe_start.
+    const auto s_early =
+        policy.ComputeCopySchedule(VSYNC0 + 4 * MS, VSYNC0, PERIOD, SAFE_START, SAFE_END);
+    CHECK(s_early.sleep_until_ns == VSYNC0 + SAFE_START);
+    CHECK(s_early.target_vsync_ns == VSYNC0 + PERIOD);
+    CHECK_FALSE(s_early.deferred_for_monotonic_slot);
+
+    // 2. Inside safe idle window (phase = 11 ms): zero sleep, targets current cycle's VSync.
+    const auto s_mid =
+        policy.ComputeCopySchedule(VSYNC0 + 11 * MS, VSYNC0, PERIOD, SAFE_START, SAFE_END);
+    CHECK(s_mid.sleep_until_ns == VSYNC0 + 11 * MS);
+    CHECK(s_mid.target_vsync_ns == VSYNC0 + PERIOD);
+
+    // 3. Past safe_end (phase = 15.5 ms): defers to next cycle's safe_start so copy doesn't tear.
+    const auto s_late =
+        policy.ComputeCopySchedule(VSYNC0 + 15'500'000, VSYNC0, PERIOD, SAFE_START, SAFE_END);
+    CHECK(s_late.sleep_until_ns == VSYNC0 + PERIOD + SAFE_START);
+    CHECK(s_late.target_vsync_ns == VSYNC0 + 2 * PERIOD);
+
+    // 4. True work margin adds back voluntary sleep minus PACER_WINDOW_CUSHION_NS.
+    const s64 done_ns = VSYNC0 + 10'500'000;
+    const s64 sleep_ns = 5 * MS;
+    const auto fb = policy.RecordCopyComplete(done_ns, s_early.target_vsync_ns, sleep_ns,
+                                              s_early.slot_index);
+    CHECK_FALSE(fb.wrapped);
+    CHECK_FALSE(fb.should_fallback);
+    CHECK(fb.margin_ns == (VSYNC0 + PERIOD) - done_ns);
+    CHECK(fb.effective_pacer_margin_ns ==
+          fb.margin_ns + sleep_ns - Policy::Thresholds::PACER_WINDOW_CUSHION_NS);
+
+    // 5. Monotonic VSync slot guard: a second frame arriving in the same VSync slot defers to +1.
+    const auto s_dup =
+        policy.ComputeCopySchedule(VSYNC0 + 12 * MS, VSYNC0, PERIOD, SAFE_START, SAFE_END);
+    CHECK(s_dup.deferred_for_monotonic_slot);
+    CHECK(s_dup.slot_index == s_early.slot_index + 1);
+    CHECK(s_dup.sleep_until_ns == VSYNC0 + PERIOD + SAFE_START);
+
+    // 6. Sustained wraps trigger automatic session fallback; clean frames decay wrap streak.
+    for (u32 i = 0; i < Policy::Thresholds::MAX_CONSECUTIVE_WRAPS - 1; ++i) {
+        const auto w = policy.RecordCopyComplete(VSYNC0 + (i + 2) * PERIOD + 1 * MS,
+                                                 VSYNC0 + (i + 2) * PERIOD, 0,
+                                                 s_early.slot_index + 2 + i);
+        CHECK(w.wrapped);
+        CHECK_FALSE(w.should_fallback);
+    }
+    // One clean frame decays the streak by 1.
+    const auto clean = policy.RecordCopyComplete(VSYNC0 + 20 * PERIOD - 4 * MS,
+                                                 VSYNC0 + 20 * PERIOD, 0,
+                                                 s_early.slot_index + 20);
+    CHECK_FALSE(clean.wrapped);
+    CHECK_FALSE(clean.should_fallback);
+
+    // Two more wraps reach MAX_CONSECUTIVE_WRAPS and disengage for the session.
+    const auto w1 = policy.RecordCopyComplete(VSYNC0 + 21 * PERIOD + 1 * MS, VSYNC0 + 21 * PERIOD,
+                                              0, s_early.slot_index + 21);
+    CHECK_FALSE(w1.should_fallback);
+    const auto w2 = policy.RecordCopyComplete(VSYNC0 + 22 * PERIOD + 1 * MS, VSYNC0 + 22 * PERIOD,
+                                              0, s_early.slot_index + 22);
+    CHECK(w2.should_fallback);
+    CHECK(policy.IsDisengaged());
+
+    // Disengaged policy rejects eligibility until Reset().
+    const Policy::EligibilityInputs ok_in{
+        .enabled = true,
+        .is_main_window = true,
+        .is_vsync_enabled = true,
+        .frame_limit_percent = 100.0,
+        .active_period_ns = PERIOD,
+        .active_refresh_hz = 60.0,
+        .max_supported_refresh_hz = 120.0,
+        .platform_supported = true,
+    };
+    CHECK_FALSE(policy.EvaluateEligibility(ok_in).allow);
+
+    policy.Reset();
+    CHECK_FALSE(policy.IsDisengaged());
+    CHECK(policy.EvaluateEligibility(ok_in).allow);
 }
 
 } // namespace

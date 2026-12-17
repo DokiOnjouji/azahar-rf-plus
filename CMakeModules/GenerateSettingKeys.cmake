@@ -49,7 +49,7 @@ foreach(KEY IN ITEMS
     "shaders_accurate_mul"
     "use_vsync"
     "use_limit_frames_ahead_of_gpu"
-    "low_latency_pacing"
+    "latency_mode"
     "use_skip_duplicate_frames"
     "use_display_refresh_rate_detection"
     "use_shader_jit"

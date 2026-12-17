@@ -472,7 +472,7 @@ bool Instance::CreateDevice() {
         return false;
     }
 
-    boost::container::static_vector<const char*, 25> enabled_extensions;
+    boost::container::static_vector<const char*, 32> enabled_extensions;
     const auto add_extension = [&](std::string_view extension, bool blacklist = false,
                                    std::string_view reason = "") -> bool {
         const auto result =
@@ -520,6 +520,10 @@ bool Instance::CreateDevice() {
     vk_without = without;
 
     add_extension(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+#ifdef ANDROID
+    add_extension("VK_ANDROID_external_memory_android_hardware_buffer");
+    add_extension(VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);
+#endif
     image_format_list = add_extension(VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME);
     separate_stencil_usage = add_extension(VK_EXT_SEPARATE_STENCIL_USAGE_EXTENSION_NAME);
     display_timing = add_extension(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);

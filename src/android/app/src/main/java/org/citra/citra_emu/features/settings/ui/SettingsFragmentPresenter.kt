@@ -1533,13 +1533,15 @@ class SettingsFragmentPresenter(
                 )
             )
             add(
-                SwitchSetting(
+                SingleChoiceSetting(
                     editingSettings,
-                    BooleanSetting.LOW_LATENCY_PACING,
-                    R.string.low_latency_pacing,
-                    R.string.low_latency_pacing_description,
-                    BooleanSetting.LOW_LATENCY_PACING.key,
-                    BooleanSetting.LOW_LATENCY_PACING.defaultValue
+                    IntSetting.LATENCY_MODE,
+                    R.string.latency_mode,
+                    R.string.latency_mode_description,
+                    R.array.latencyModeNames,
+                    R.array.latencyModeValues,
+                    IntSetting.LATENCY_MODE.key,
+                    IntSetting.LATENCY_MODE.defaultValue
                 )
             )
 

@@ -134,6 +134,7 @@ add_library(video_core STATIC EXCLUDE_FROM_ALL
     frame_liveness_explain.cpp
     heuristics/blur_target_policy.h
     heuristics/downscaled_target_policy.h
+    heuristics/front_buffer_pacing_policy.h
     heuristics/late_readback_policy.h
     heuristics/low_latency_pacing_policy.h
     heuristics/pacing_policy.h
@@ -246,6 +247,8 @@ if (ENABLE_VULKAN)
         renderer_vulkan/vk_pipeline_cache.h
         $<$<NOT:$<BOOL:${ENABLE_LIBRETRO}>>:renderer_vulkan/vk_platform.cpp>
         renderer_vulkan/vk_platform.h
+        $<$<NOT:$<BOOL:${ENABLE_LIBRETRO}>>:renderer_vulkan/vk_front_buffer.cpp>
+        $<$<NOT:$<BOOL:${ENABLE_LIBRETRO}>>:renderer_vulkan/vk_front_buffer.h>
         $<$<NOT:$<BOOL:${ENABLE_LIBRETRO}>>:renderer_vulkan/vk_present_window.cpp>
         $<$<NOT:$<BOOL:${ENABLE_LIBRETRO}>>:renderer_vulkan/vk_present_window.h>
         renderer_vulkan/vk_render_manager.cpp

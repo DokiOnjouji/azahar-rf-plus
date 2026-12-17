@@ -126,11 +126,6 @@ enum class BooleanSetting(
         CitraSettings.SECTION_RENDERER,
         false
     ),
-    LOW_LATENCY_PACING(
-        SettingKeys.low_latency_pacing(),
-        CitraSettings.SECTION_RENDERER,
-        false
-    ),
     USE_SKIP_DUPLICATE_FRAMES(
         SettingKeys.use_skip_duplicate_frames(),
         CitraSettings.SECTION_RENDERER,
