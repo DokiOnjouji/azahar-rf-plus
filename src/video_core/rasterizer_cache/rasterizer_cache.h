@@ -1405,7 +1405,27 @@ FramebufferHelper<T> RasterizerCache<T>::GetFramebufferSurfaces(bool using_color
         // (Monster Hunter 4 Ultimate with the top screen at 7x and the bottom screen at 1x: the
         // bottom screen's picture made seven times as large each way for the top screen's
         // clear, 4 million pixels a frame, more than drawing the bottom screen at 7x costs.)
-        const bool brings_color = !(color_overwritten && ScreensDiffer());
+        bool mismatched_stride_only = false;
+        if (color_overwritten && !ScreensDiffer() && !boost::icl::is_empty(color_vp_interval)) {
+            bool saw_mismatched = false;
+            bool saw_fill_or_matching = false;
+            ForEachSurfaceInRegion(
+                boost::icl::first(color_vp_interval), boost::icl::length(color_vp_interval),
+                [&](SurfaceId sid, Surface& other) {
+                    const SurfaceInterval overlap = other.GetInterval() & color_vp_interval;
+                    if (sid == color_id || boost::icl::is_empty(overlap) ||
+                        boost::icl::contains(other.invalid_regions, overlap)) {
+                        return;
+                    }
+                    if (other.type == SurfaceType::Fill || other.stride == color_params.stride) {
+                        saw_fill_or_matching = true;
+                    } else {
+                        saw_mismatched = true;
+                    }
+                });
+            mismatched_stride_only = saw_mismatched && !saw_fill_or_matching;
+        }
+        const bool brings_color = !(color_overwritten && (ScreensDiffer() || mismatched_stride_only));
         ValidateSurface(color_id, boost::icl::first(color_vp_interval),
                         boost::icl::length(color_vp_interval), true, brings_color,
                         ScreensDiffer() && !shadow_rendering);

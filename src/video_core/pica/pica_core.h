@@ -275,7 +275,7 @@ private:
     /// Geometry cover & texture/colour/depth probes (draw_facts.cpp).
     bool CoversViewport(bool is_indexed, bool* exactly = nullptr);
     bool MeshCoversViewport(bool is_indexed, bool* exactly);
-    bool LargeMeshCoversPixels(bool is_indexed, u64 state);
+    bool LargeMeshCoversPixels(bool is_indexed, u64 state, bool* exact_edges = nullptr);
     template <typename Sink>
     bool ForDrawnTriangles(bool is_indexed, u32 most_vertices, f32& width, f32& height,
                            Sink&& sink);

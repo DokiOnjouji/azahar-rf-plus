@@ -16,6 +16,7 @@
 #include "video_core/frame_liveness.h"
 #include "video_core/gpu.h"
 #include "video_core/gpu_impl.h"
+#include "video_core/pica/texture_usage_policy.h"
 #include "video_core/pica_types.h"
 #include "video_core/rasterizer_cache/utils.h"
 
@@ -227,10 +228,14 @@ bool FrameLiveness::WantsTextureRows(const Pica::RegsInternal& regs) const {
     if (!active || regs.pipeline.num_vertices > 6) {
         return false;
     }
+    const u32 sampled_units = Pica::TextureUsagePolicy::SampledUnits(regs);
+    if (sampled_units == 0) {
+        return false;
+    }
     const auto textures = regs.texturing.GetTextures();
     for (std::size_t unit = 0; unit < textures.size(); unit++) {
         const auto& texture = textures[unit];
-        if (!texture.enabled || texture.config.lod.max_level != 0 ||
+        if (((sampled_units >> unit) & 1u) == 0 || texture.config.lod.max_level != 0 ||
             (unit == 0 && texture.config.type.Value() != TexturingRegs::TextureConfig::Texture2D)) {
             continue;
         }
@@ -298,12 +303,16 @@ bool FrameLiveness::SamplesWritten(const Pica::RegsInternal& regs) const {
         const PAddr address = config.GetPhysicalAddress();
         return WrittenIntersects(MemoryRange{address, address + size});
     };
-    return samples(texturing.main_config.texture0_enable != 0, texturing.texture0,
-                   texturing.texture0_format, true) ||
-           samples(texturing.main_config.texture1_enable != 0, texturing.texture1,
-                   texturing.texture1_format, false) ||
-           samples(texturing.main_config.texture2_enable != 0, texturing.texture2,
-                   texturing.texture2_format, false);
+    const u32 sampled_units = Pica::TextureUsagePolicy::SampledUnits(regs);
+    if (sampled_units == 0) {
+        return false;
+    }
+    return samples((sampled_units & (1u << 0)) != 0, texturing.texture0, texturing.texture0_format,
+                   true) ||
+           samples((sampled_units & (1u << 1)) != 0, texturing.texture1, texturing.texture1_format,
+                   false) ||
+           samples((sampled_units & (1u << 2)) != 0, texturing.texture2, texturing.texture2_format,
+                   false);
 }
 
 FrameLiveness::DrawSignature FrameLiveness::SignatureOf(const Pica::RegsInternal& regs,
@@ -370,7 +379,7 @@ Vote FrameLiveness::OnDraw(DrawFacts& facts) {
     // two eyes of a game, and a backdrop resets the depth before each: asked there only.
     // (Kirby: Planet Robobot draws its flat layers as meshes of a few hundred vertices with
     // the depth test off, twice a frame, for one eye.)
-    const bool may_ask = !facts.CoverTestIsCostly() || shared_depth;
+    const bool may_ask = !facts.CoverTestIsCostly() || shared_depth || facts.MayOverwriteColour();
     const auto covers = [&] { return may_ask && facts.CoversViewport(); };
     const bool replaces_target = MayReplaceTarget(regs) && covers();
     DrawTextureRows texture_rows;
@@ -708,10 +717,11 @@ bool FrameLiveness::ShouldAllowDraw(const Pica::RegsInternal& regs, bool replace
         step.last_row = 0;
     }
 
+    const u32 sampled_units = Pica::TextureUsagePolicy::SampledUnits(regs);
     const auto textures = regs.texturing.GetTextures();
     for (std::size_t unit = 0; unit < textures.size(); unit++) {
         const auto& texture = textures[unit];
-        if (!texture.enabled) {
+        if (((sampled_units >> unit) & 1u) == 0) {
             continue;
         }
         const auto type =

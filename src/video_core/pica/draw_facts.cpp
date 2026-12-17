@@ -40,7 +40,9 @@
 #include "video_core/pica/pica_core.h"
 #include "video_core/pica/pica_core_internal.h"
 #include "video_core/pica/used_of_light.h"
+#include "video_core/pica/texture_usage_policy.h"
 #include "video_core/pica/vertex_loader.h"
+#include "video_core/pica/viewport_cover_policy.h"
 #include "video_core/rasterizer_interface.h"
 #include "video_core/shader/debug_data.h"
 #include "video_core/shader/shader.h"
@@ -863,7 +865,10 @@ bool PicaCore::MeshCoversViewport(bool is_indexed, bool* exactly) {
     return true;
 }
 
-bool PicaCore::LargeMeshCoversPixels(bool is_indexed, u64 state) {
+bool PicaCore::LargeMeshCoversPixels(bool is_indexed, u64 state, bool* exact_edges) {
+    if (exact_edges != nullptr) {
+        *exact_edges = false;
+    }
     // A mesh that was found not to cover its viewport a few times running is not looked at
     // for a while: looking shades all its vertices, and one that covers nothing would cost
     // that with every frame. (One that does cover is looked at every time: that it did the
@@ -893,6 +898,7 @@ bool PicaCore::LargeMeshCoversPixels(bool is_indexed, u64 state) {
     u32 words = 0;
     bool usable = true;
     u32 triangles = 0;
+    ViewportEdgeCoverage edge_coverage;
     const bool shaded = ForDrawnTriangles(
         is_indexed, MAX_COVER_VERTICES_LARGE, width, height, [&](Polygon&& shape) {
             if (rows == 0) {
@@ -908,6 +914,9 @@ bool PicaCore::LargeMeshCoversPixels(bool is_indexed, u64 state) {
                 cover_cache.bits.assign(std::size_t{rows} * words, 0);
             }
             triangles++;
+            if (exact_edges != nullptr) {
+                edge_coverage.AddPolygon(shape.data(), shape.size(), width, height);
+            }
             // Its edges, each from its lower end to its upper one, with how far it goes
             // sideways for each row it goes up: a row asks every edge where it is at the
             // row's height, which is then a multiplication and no division
@@ -992,6 +1001,9 @@ bool PicaCore::LargeMeshCoversPixels(bool is_indexed, u64 state) {
                      triangles, covers ? "covers" : "does not cover");
 
     if (covers) {
+        if (exact_edges != nullptr) {
+            *exact_edges = edge_coverage.CoversAllEdges(width, height);
+        }
         if (known != nullptr) {
             known->misses = 0;
         }
@@ -1168,11 +1180,12 @@ u32 PicaCore::OwnPixelUnitsOfDraw(bool is_indexed) {
     }
     const u32 width = target.GetWidth();
     const u32 height = target.GetHeight();
+    const u32 sampled_units = TextureUsagePolicy::SampledUnits(regs.internal);
     const auto textures = texturing.GetTextures();
     u32 units = 0;
     for (u32 unit = 0; unit < textures.size(); unit++) {
         const auto& texture = textures[unit];
-        if (!texture.enabled || texture.config.GetPhysicalAddress() != color_address) {
+        if (((sampled_units >> unit) & 1u) == 0 || texture.config.GetPhysicalAddress() != color_address) {
             continue;
         }
         if ((unit == 0 && texture.config.type != TexturingRegs::TextureConfig::Texture2D) ||
@@ -1384,10 +1397,11 @@ u32 PicaCore::MultiDrawTexelStepUnits(bool is_indexed) {
         return 0;
     }
 
+    const u32 sampled_units = TextureUsagePolicy::SampledUnits(regs.internal);
     const auto textures = texturing.GetTextures();
     u32 active_unit = 3;
     for (u32 unit = 0; unit < textures.size(); ++unit) {
-        if (!textures[unit].enabled) {
+        if (((sampled_units >> unit) & 1u) == 0) {
             continue;
         }
         if (active_unit != 3) {

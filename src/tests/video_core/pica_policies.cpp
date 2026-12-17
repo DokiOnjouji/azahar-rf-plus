@@ -7,6 +7,8 @@
 #include <catch2/catch_test_macros.hpp>
 #include "video_core/pica/list_repeat_policy.h"
 #include "video_core/pica/program_analysis.h"
+#include "video_core/pica/texture_usage_policy.h"
+#include "video_core/pica/viewport_cover_policy.h"
 #include "video_core/pica/wide_screen_policy.h"
 
 namespace Pica {
@@ -415,5 +417,144 @@ TEST_CASE("ListRepeatPolicy bottom-screen, role-move, prefix, and backoff helper
     CHECK(ListRepeatPolicy::NextRecordAfterCheckFailure(100, 2) == 164);
 }
 
+TEST_CASE("TextureUsagePolicy identifies referenced vs unreferenced PICA texture units",
+          "[video_core][pica_texture_usage]") {
+    using Stage = TexturingRegs::TevStageConfig;
+    using Source = Stage::Source;
+    using Op = Stage::Operation;
+    using TexType = TexturingRegs::TextureConfig::TextureType;
+
+    auto make_base = [] {
+        RegsInternal regs{};
+        regs.lighting.disable.Assign(1);
+        for (auto* stage : {&regs.texturing.tev_stage0, &regs.texturing.tev_stage1,
+                            &regs.texturing.tev_stage2, &regs.texturing.tev_stage3,
+                            &regs.texturing.tev_stage4, &regs.texturing.tev_stage5}) {
+            stage->color_op.Assign(Op::Replace);
+            stage->alpha_op.Assign(Op::Replace);
+            stage->color_source1.Assign(Source::Previous);
+            stage->alpha_source1.Assign(Source::Previous);
+        }
+        return regs;
+    };
+
+    // DQXI sky-dome case: texture0 enabled as 2D, but TEV stage 0 only uses PrimaryColor * Constant.
+    {
+        auto regs = make_base();
+        regs.texturing.main_config.texture0_enable.Assign(1);
+        regs.texturing.texture0.type.Assign(TexType::Texture2D);
+        regs.texturing.tev_stage0.color_op.Assign(Op::Modulate);
+        regs.texturing.tev_stage0.alpha_op.Assign(Op::Modulate);
+        regs.texturing.tev_stage0.color_source1.Assign(Source::PrimaryColor);
+        regs.texturing.tev_stage0.color_source2.Assign(Source::Constant);
+        regs.texturing.tev_stage0.alpha_source1.Assign(Source::PrimaryColor);
+        regs.texturing.tev_stage0.alpha_source2.Assign(Source::Constant);
+        // Unused operand3 pointing at Texture0 must be ignored for 2-operand Modulate.
+        regs.texturing.tev_stage0.color_source3.Assign(Source::Texture0);
+        CHECK(TextureUsagePolicy::SampledUnits(regs) == 0u);
+        CHECK_FALSE(TextureUsagePolicy::IsUnitSampled(regs, 0));
+    }
+
+    // Active TEV references in color, alpha, and 3-operand Lerp are detected accurately.
+    {
+        auto regs = make_base();
+        regs.texturing.main_config.texture0_enable.Assign(1);
+        regs.texturing.main_config.texture1_enable.Assign(1);
+        regs.texturing.main_config.texture2_enable.Assign(1);
+        regs.texturing.texture0.type.Assign(TexType::Texture2D);
+        regs.texturing.tev_stage0.color_op.Assign(Op::Modulate);
+        regs.texturing.tev_stage0.color_source1.Assign(Source::PrimaryColor);
+        regs.texturing.tev_stage0.color_source2.Assign(Source::Texture1);
+        regs.texturing.tev_stage1.alpha_op.Assign(Op::Lerp);
+        regs.texturing.tev_stage1.alpha_source1.Assign(Source::Previous);
+        regs.texturing.tev_stage1.alpha_source2.Assign(Source::Constant);
+        regs.texturing.tev_stage1.alpha_source3.Assign(Source::Texture2);
+        CHECK(TextureUsagePolicy::SampledUnits(regs) == ((1u << 1) | (1u << 2)));
+        CHECK_FALSE(TextureUsagePolicy::IsUnitSampled(regs, 0));
+        CHECK(TextureUsagePolicy::IsUnitSampled(regs, 1));
+        CHECK(TextureUsagePolicy::IsUnitSampled(regs, 2));
+    }
+
+    // Disabled texture0 type rejects unit 0 even if referenced by TEV.
+    {
+        auto regs = make_base();
+        regs.texturing.main_config.texture0_enable.Assign(1);
+        regs.texturing.texture0.type.Assign(TexType::Disabled);
+        regs.texturing.tev_stage0.color_source1.Assign(Source::Texture0);
+        CHECK(TextureUsagePolicy::SampledUnits(regs) == 0u);
+    }
+
+    // Lighting bump mapping & shadow lookup mark bump_selector / shadow_selector when lighting is enabled.
+    {
+        auto regs = make_base();
+        regs.texturing.main_config.texture0_enable.Assign(1);
+        regs.texturing.main_config.texture1_enable.Assign(1);
+        regs.texturing.texture0.type.Assign(TexType::Shadow2D);
+        regs.lighting.disable.Assign(0);
+        regs.lighting.config0.bump_mode.Assign(LightingRegs::LightingBumpMode::NormalMap);
+        regs.lighting.config0.bump_selector.Assign(1);
+        regs.lighting.config0.enable_shadow.Assign(1);
+        regs.lighting.config0.shadow_selector.Assign(0);
+        CHECK(TextureUsagePolicy::SampledUnits(regs) == ((1u << 0) | (1u << 1)));
+
+        // Disabling lighting clears bump/shadow texture reads.
+        regs.lighting.disable.Assign(1);
+        CHECK(TextureUsagePolicy::SampledUnits(regs) == 0u);
+    }
+}
+
+TEST_CASE("ViewportEdgeCoverage verifies continuous 4-edge boundary coverage for large backdrops",
+          "[video_core][viewport_cover]") {
+    ViewportEdgeCoverage cov;
+    constexpr f32 W = 480.f;
+    constexpr f32 H = 400.f;
+
+    // Full-screen two-triangle quad covering [0, W] x [0, H] passes all 4 edges.
+    const std::array<Common::Vec2<f32>, 3> t0{{{0.f, 0.f}, {W, 0.f}, {W, H}}};
+    const std::array<Common::Vec2<f32>, 3> t1{{{0.f, 0.f}, {W, H}, {0.f, H}}};
+    cov.AddPolygon(t0.data(), t0.size(), W, H);
+    cov.AddPolygon(t1.data(), t1.size(), W, H);
+    CHECK(cov.CoversAllEdges(W, H));
+
+    // Quad stopping 0.4 px short of the outer edge (covers pixel centers 0.5..W-0.5, NOT host subpixels)
+    // must be rejected.
+    cov.Reset();
+    const std::array<Common::Vec2<f32>, 4> inset_quad{
+        {{0.4f, 0.4f}, {W - 0.4f, 0.4f}, {W - 0.4f, H - 0.4f}, {0.4f, H - 0.4f}}};
+    cov.AddPolygon(inset_quad.data(), inset_quad.size(), W, H);
+    CHECK_FALSE(cov.CoversAllEdges(W, H));
+
+    // Multi-triangle mesh tiling the edges with tiny sub-1e-3f clip seams passes; a real 0.2 px gap fails.
+    cov.Reset();
+    const std::array<Common::Vec2<f32>, 4> left_half{
+        {{-10.f, -10.f}, {W * 0.5f, -10.f}, {W * 0.5f, H + 10.f}, {-10.f, H + 10.f}}};
+    const std::array<Common::Vec2<f32>, 4> right_half_seam{
+        {{W * 0.5f + 0.0005f, -10.f}, {W + 10.f, -10.f}, {W + 10.f, H + 10.f}, {W * 0.5f + 0.0005f, H + 10.f}}};
+    cov.AddPolygon(left_half.data(), left_half.size(), W, H);
+    cov.AddPolygon(right_half_seam.data(), right_half_seam.size(), W, H);
+    CHECK(cov.CoversAllEdges(W, H));
+
+    cov.Reset();
+    const std::array<Common::Vec2<f32>, 4> right_half_gap{
+        {{W * 0.5f + 0.2f, -10.f}, {W + 10.f, -10.f}, {W + 10.f, H + 10.f}, {W * 0.5f + 0.2f, H + 10.f}}};
+    cov.AddPolygon(left_half.data(), left_half.size(), W, H);
+    cov.AddPolygon(right_half_gap.data(), right_half_gap.size(), W, H);
+    CHECK_FALSE(cov.CoversAllEdges(W, H));
+
+    // Exceeding MAX_EDGE_SPANS conservatively reports not-exact until Reset().
+    cov.Reset();
+    for (std::size_t i = 0; i <= ViewportEdgeCoverage::Thresholds::MAX_EDGE_SPANS; ++i) {
+        const std::array<Common::Vec2<f32>, 3> tiny{
+            {{0.f, 0.f}, {1.f, 0.f}, {0.5f, 1.f}}};
+        cov.AddPolygon(tiny.data(), tiny.size(), W, H);
+    }
+    CHECK_FALSE(cov.CoversAllEdges(W, H));
+    cov.Reset();
+    cov.AddPolygon(t0.data(), t0.size(), W, H);
+    cov.AddPolygon(t1.data(), t1.size(), W, H);
+    CHECK(cov.CoversAllEdges(W, H));
+}
+
 } // namespace
 } // namespace Pica
+

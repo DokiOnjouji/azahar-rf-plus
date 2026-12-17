@@ -19,6 +19,7 @@
 #include "core/memory.h"
 #include "video_core/frame_state_dump.h"
 #include "video_core/pica/pica_core.h"
+#include "video_core/pica/texture_usage_policy.h"
 #include "video_core/renderer_vulkan/pica_to_vk.h"
 #include "video_core/renderer_vulkan/renderer_vulkan.h"
 #include "video_core/renderer_vulkan/vk_clear_substitution.h"
@@ -1302,21 +1303,26 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed, const VideoCore::D
     // colour buffer held there, unless it reads the buffer it goes into: a texture unit that
     // takes its memory (a filter over the picture, done in place) reads it before it is
     // written. What the cache makes of that: GetFramebufferSurfaces.
+    const u32 sampled_units = Pica::TextureUsagePolicy::SampledUnits(regs);
     const bool color_overwritten = hints.overwrites_color && needs_color_fb &&
                                    !shadow_rendering && [&] {
+        if (sampled_units == 0) {
+            return true;
+        }
         const auto textures = regs.texturing.GetTextures();
         using TextureType = Pica::TexturingRegs::TextureConfig::TextureType;
-        if (textures[0].enabled && (textures[0].config.type == TextureType::ShadowCube ||
-                                    textures[0].config.type == TextureType::TextureCube)) {
+        if (((sampled_units & 1u) != 0) && (textures[0].config.type == TextureType::ShadowCube ||
+                                            textures[0].config.type == TextureType::TextureCube)) {
             return false;
         }
         // (At the most four bytes a pixel, of the buffer and of a texture)
         const u64 begin = target.color_addr;
         const u64 end = begin + u64{target.width} * target.height * 4;
-        for (const auto& texture : textures) {
-            if (!texture.enabled) {
+        for (u32 unit = 0; unit < textures.size(); ++unit) {
+            if (((sampled_units >> unit) & 1u) == 0) {
                 continue;
             }
+            const auto& texture = textures[unit];
             const u64 first = texture.config.GetPhysicalAddress();
             const u64 bytes = static_cast<u64>(texture.config.width.Value()) *
                               static_cast<u64>(texture.config.height.Value()) * 4;
@@ -1930,9 +1936,10 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
     // draw before them had, and then that draw's set is used again instead of a new one being
     // taken and written; the writing alone was 2% of the emulation thread in one game. Not
     // with a cube in unit 0, which fills its bindings itself and needs the set for that.
+    const u32 sampled_units = Pica::TextureUsagePolicy::SampledUnits(regs);
     const bool cube =
-        pica_textures[0].enabled && (pica_textures[0].config.type == TextureType::ShadowCube ||
-                                     pica_textures[0].config.type == TextureType::TextureCube);
+        ((sampled_units & 1u) != 0) && (pica_textures[0].config.type == TextureType::ShadowCube ||
+                                        pica_textures[0].config.type == TextureType::TextureCube);
     std::array<TextureBinding, 4> wanted{};
     bool reusable = !cube;
     draw_reads_known = !cube;
@@ -1951,12 +1958,12 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
     for (u32 texture_index = 0; texture_index < pica_textures.size(); ++texture_index) {
         const auto& texture = pica_textures[texture_index];
 
-        // If the texture unit is disabled bind a null surface to it. (With the null sampler: a
-        // surface id is no sampler id, though both are slot ids. The cube's, 1, named a sampler
-        // a fresh cache has not made yet, and what its slot held went to the driver as one,
-        // right after a save state was loaded: Fire Emblem Awakening, which leaves a cube in
-        // a unit it switches off.)
-        if (!texture.enabled) {
+        // If the texture unit is disabled or unreferenced by TEV/bump/shadow, bind a null surface
+        // to it without touching the rasterizer cache. (With the null sampler: a surface id is no
+        // sampler id, though both are slot ids. The cube's, 1, named a sampler a fresh cache has
+        // not made yet, and what its slot held went to the driver as one, right after a save state
+        // was loaded: Fire Emblem Awakening, which leaves a cube in a unit it switches off.)
+        if (((sampled_units >> texture_index) & 1u) == 0) {
             const Sampler& null_sampler = res_cache.GetSampler(VideoCore::NULL_SAMPLER_ID);
             switch (texture.config.type.Value()) {
             case TextureType::TextureCube:
