@@ -106,7 +106,10 @@ android {
                     "-DENABLE_GDBSTUB=OFF", // Disable GDB stub
                     // Vulkan only: the GPU decoder thread and what is built on it need it,
                     // and a second renderer is a second path through all of that
-                    "-DENABLE_OPENGL=OFF"
+                    "-DENABLE_OPENGL=OFF",
+                    // The Android app does not run the unit tests, and the tests executable does
+                    // not link the JNI bridge the Android-only font atlas code calls.
+                    "-DENABLE_TESTS=OFF"
                 )
             }
         }
