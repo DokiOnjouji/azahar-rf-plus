@@ -135,7 +135,8 @@ public:
     /// Returns a reference to the sampler object matching the provided configuration
     /// With `nearest` the sampler does not filter, whatever the texture and the settings ask
     /// for: for textures whose texels are not colours to blend
-    Sampler& GetSampler(const Pica::TexturingRegs::TextureConfig& config, bool nearest = false);
+    Sampler& GetSampler(const Pica::TexturingRegs::TextureConfig& config, bool nearest = false,
+                        bool isotropic = false);
     Sampler& GetSampler(SamplerId sampler_id);
 
     /// Copy one surface's region to another

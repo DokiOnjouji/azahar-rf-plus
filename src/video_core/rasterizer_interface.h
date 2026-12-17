@@ -39,6 +39,7 @@ using DiskResourceLoadCallback =
 /// the unit's texture as the game sized it, x along its width and y along its rows. Known only
 /// for a draw whose texture coordinates all lie within the texture.
 struct DrawTexelBounds {
+    bool sprite{}; // Unit zero maps an axis-aligned quad to whole texels.
     std::array<bool, 3> known{};
     std::array<float, 3> x0{};
     std::array<float, 3> y0{};
@@ -153,6 +154,11 @@ public:
     /// which a draw that samples the target makes it do. Both zero if there is none.
     virtual std::pair<PAddr, PAddr> MemoryWithPartsLeftBehind() const {
         return {0, 0};
+    }
+
+    /// True only when an ordinary linear sampler cannot be overridden by HD text.
+    virtual bool UsesAnisotropyForLinear([[maybe_unused]] u32 unit) const {
+        return false;
     }
 
     /// Whether the renderer holds a picture of the stretch newer than the guest memory: one the

@@ -649,6 +649,8 @@
     <string name="game_controlled">由游戏控制</string>
     <string name="nearest_neighbor">最近邻</string>
     <string name="linear">线性过滤</string>
+    <string name="smart_sampling">智能采样</string>
+    <string name="sharp_linear">锐利线性</string>
 
     <!-- Sound output modes -->
     <string name="mono">单声道</string>

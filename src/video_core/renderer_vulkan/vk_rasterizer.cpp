@@ -18,6 +18,7 @@
 #include "core/loader/loader.h"
 #include "core/memory.h"
 #include "video_core/frame_state_dump.h"
+#include "video_core/heuristics/texture_sampling.h"
 #include "video_core/pica/pica_core.h"
 #include "video_core/renderer_vulkan/pica_to_vk.h"
 #include "video_core/renderer_vulkan/renderer_vulkan.h"
@@ -750,6 +751,11 @@ bool RasterizerVulkan::SetupGeometryShader() {
         site->has_gs = true;
     }
     return usable;
+}
+
+bool RasterizerVulkan::UsesAnisotropyForLinear(u32 unit) const {
+    return instance.IsAnisotropicFilteringSupported() &&
+           (unit != 0 || !UiHd::mode.load(std::memory_order_relaxed));
 }
 
 bool RasterizerVulkan::AccelerateDrawBatch(bool is_indexed) {
@@ -1606,6 +1612,7 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed, const VideoCore::D
         .color_unused = color_unused,
         .rows_from_top = rows_from_top,
         .own_pixel = own_pixel,
+        .ui_hd = ui_hd,
         .flat_tables = flat_tables,
     };
     if (site_matches && site->has_fs && site->fs_depth_from_viewport == depth_range.has_value() &&
@@ -1961,6 +1968,9 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
         // right after a save state was loaded: Fire Emblem Awakening, which leaves a cube in
         // a unit it switches off.)
         if (!texture.enabled) {
+            if (texture_index == 1 && ui_hd == Pica::Shader::TextureConfig::FilteredSprite) {
+                continue; // Already bound to the sprite's unfiltered edges.
+            }
             const Sampler& null_sampler = res_cache.GetSampler(VideoCore::NULL_SAMPLER_ID);
             switch (texture.config.type.Value()) {
             case TextureType::TextureCube:
@@ -1986,6 +1996,16 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
             continue;
         }
 
+        const auto set_size = [&](u32 width, u32 height, bool shadow = false) {
+            const auto w = static_cast<f32>(width);
+            const auto h = static_cast<f32>(height);
+            const Common::Vec4f size{w, h, shadow ? 1.f / w : 0.f, shadow ? 1.f / h : 0.f};
+            if (fs_data.tex_size[texture_index] != size) {
+                fs_data.tex_size[texture_index] = size;
+                fs_data_dirty = true;
+            }
+        };
+
         // Handle special tex0 configurations
         if (texture_index == 0) {
             switch (texture.config.type.Value()) {
@@ -1993,14 +2013,7 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
                 Surface& surface = res_cache.GetTextureSurface(texture);
                 // The shader looks the shadow map up by texel, and is told its size
                 const auto shadow_extent = surface.RealExtent();
-                const Common::Vec4f shadow_size{static_cast<f32>(shadow_extent.width),
-                                                static_cast<f32>(shadow_extent.height),
-                                                1.f / static_cast<f32>(shadow_extent.width),
-                                                1.f / static_cast<f32>(shadow_extent.height)};
-                if (fs_data.tex_size[texture_index] != shadow_size) {
-                    fs_data.tex_size[texture_index] = shadow_size;
-                    fs_data_dirty = true;
-                }
+                set_size(shadow_extent.width, shadow_extent.height, true);
                 // The shader gathers the texels, which hold depths as integers: a sampler
                 // that filters has no business with those
                 Sampler& sampler = res_cache.GetSampler(texture.config, true);
@@ -2025,6 +2038,7 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
         // Bind the texture provided by the rasterizer cache
         Surface& surface = res_cache.GetTextureSurface(texture);
         const u8 hd_mode = texture_index == 0 ? UiHd::mode.load(std::memory_order_relaxed) : 0;
+        bool color_ui = false;
         if (hd_mode) [[unlikely]] {
             using Format = VideoCore::PixelFormat;
             using Flags = VideoCore::SurfaceFlagBits;
@@ -2036,7 +2050,7 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
             const auto& blend = m.alpha_blending;
             const auto fmt = surface.pixel_format;
             const auto scale = framebuffer->Scaling();
-            ui_hd = UiHd::Select(hd_mode, {
+            const UiHd::Draw draw{
                 .width = surface.width,
                 .height = surface.height,
                 .scale_x_eighths = scale.EighthsX(),
@@ -2068,13 +2082,88 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
                             Settings::values.texture_sampling.GetValue() !=
                                 Settings::TextureSampling::NearestNeighbor,
                 .alpha_only = fmt == Format::A4 || fmt == Format::A8,
-            });
+            };
+            ui_hd = UiHd::Select(hd_mode, draw);
+            color_ui = ui_hd && draw.color_with_alpha;
+        }
+        // For a single verified sprite, the two disabled units leave room in
+        // tex_size for the atlas cell and the part untouched by filter spill.
+        using Key = Pica::Shader::TextureConfig;
+        // A colour icon can pass the HD UI heuristic. For a verified atlas cell,
+        // keep sharpening inside that cell. Masks and actual glyph replacements
+        // still use the font path.
+        bool font = texture_index == 0 && ui_hd;
+        bool native_atlas = false;
+        bool smooth_sprite = false;
+        bool bounded = false;
+        if (texture_index == 0 && texel_bounds && texel_bounds->sprite &&
+            (!font || color_ui) && !native_blur_dst && !surface.IsCustom() &&
+            !surface.keeps_etc_blocks && !surface.HasPartsLeftBehind() && surface.levels == 1 &&
+            surface.addr != 0 && surface.addr == texture.config.GetPhysicalAddress() &&
+            surface.width == texture.config.width && surface.height == texture.config.height &&
+            surface.FramebufferView() != color_view &&
+            !True(surface.flags & (VideoCore::SurfaceFlagBits::RenderTarget |
+                                   VideoCore::SurfaceFlagBits::ShadowSource))) {
+            using Mode = Settings::TextureSampling;
+            using Filter = Settings::TextureFilter;
+            const auto mode = Settings::values.texture_sampling.GetValue();
+            const auto filter = Settings::values.texture_filter.GetValue();
+            const bool adaptive = mode == Mode::Smart || mode == Mode::SharpBilinear;
+            const auto& box = *texel_bounds;
+            const float w = static_cast<float>(surface.width);
+            const float h = static_cast<float>(surface.height);
+            const float x0 = std::round(box.x0[0]), y0 = std::round(box.y0[0]);
+            const float x1 = std::round(box.x1[0]), y1 = std::round(box.y1[0]);
+            const bool atlas = x0 > 0 || y0 > 0 || x1 < w || y1 < h;
+            const bool clean = atlas && surface.IsScaled() && surface.HasCompleteBase();
+            native_atlas = adaptive && clean;
+            smooth_sprite = adaptive || mode == Mode::Linear;
+            bounded = atlas || (!font && mode == Mode::SharpBilinear);
+            if (bounded) {
+                const auto set_box = [&](u32 unit, float margin) {
+                    const Common::Vec4f limits{(x0 == 0 ? .5f : x0 + margin) / w,
+                                               (y0 == 0 ? .5f : y0 + margin) / h,
+                                               (x1 == w ? w - .5f : x1 - margin) / w,
+                                               (y1 == h ? h - .5f : y1 - margin) / h};
+                    if (fs_data.tex_size[unit] != limits) {
+                        fs_data.tex_size[unit] = limits;
+                        fs_data_dirty = true;
+                    }
+                };
+                set_box(1, .5f);
+                ui_hd =
+                    color_ui || mode == Mode::SharpBilinear ? Key::SharpSprite : Key::BoundedSprite;
+                smooth_sprite |= color_ui;
+                font = false;
+                // A full upload can bake neighbours into a filtered atlas before the
+                // draw. Preserve the filtered interior, using the base only at inner
+                // edges. Never replace a unit the guest combiner actually references.
+                const bool interpolating = filter == Filter::Bicubic ||
+                                           filter == Filter::ScaleForce || filter == Filter::Anime4K;
+                if (!adaptive && clean && interpolating) {
+                    const auto stages = regs.texturing.GetTevStages();
+                    const bool uses_one =
+                        std::any_of(stages.begin(), stages.end(), [](const auto& stage) {
+                            using Source = Pica::TexturingRegs::TevStageConfig::Source;
+                            return stage.color_source1 == Source::Texture1 ||
+                                   stage.color_source2 == Source::Texture1 ||
+                                   stage.color_source3 == Source::Texture1 ||
+                                   stage.alpha_source1 == Source::Texture1 ||
+                                   stage.alpha_source2 == Source::Texture1 ||
+                                   stage.alpha_source3 == Source::Texture1;
+                        });
+                    if (!uses_one) {
+                        set_box(2, filter == Filter::Bicubic ? 2.f : 3.f);
+                        ui_hd = Key::FilteredSprite;
+                    }
+                }
+            }
         }
         // The remapped coordinates require linear interpolation. Keep the guest sampler
         // and every other texture binding unchanged, even if they share the same atlas.
         Sampler& sampler = [&]() -> Sampler& {
-            if (texture_index == 0 && ui_hd) {
-                if (!(ui_hd_reported & (1u << ui_hd))) {
+            if (font || smooth_sprite) {
+                if (font && ui_hd && !(ui_hd_reported & (1u << ui_hd))) {
                     LOG_INFO(Render_Vulkan,
                              "[UIHD] First matching texture {}x{} ({}) adaptive mode={}",
                              surface.width, surface.height,
@@ -2085,10 +2174,14 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
                 using Filter = Pica::TexturingRegs::TextureConfig::TextureFilter;
                 linear.mag_filter.Assign(Filter::Linear);
                 linear.min_filter.Assign(Filter::Linear);
-                return res_cache.GetSampler(linear);
+                return res_cache.GetSampler(linear, false, true);
             }
-            return res_cache.GetSampler(texture.config);
+            return res_cache.GetSampler(texture.config, false, bounded);
         }();
+        if (texture_index == 0 && ui_hd == Key::FilteredSprite) {
+            bind(1, surface.ImageView(ViewType::Sample, Type::Base), sampler.Handle());
+            reads_image(surface.Image(Type::Base));
+        }
         if (Common::Hitches::IsEnabled()) [[unlikely]] {
             const u32 summary = Common::Hitches::SummaryNumber();
             const bool first = surface.sampled_in_summary != summary;
@@ -2103,15 +2196,16 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
                                                surface.GetInternalBytesPerPixel(),
                 pixels * VideoCore::GetFormatBpp(surface.pixel_format) / 8, first);
         }
+        if (native_atlas) {
+            set_size(surface.width, surface.height);
+            bind(texture_index, surface.ImageView(ViewType::Sample, Type::Base), sampler.Handle());
+            reads_image(surface.Image(Type::Base));
+            continue;
+        }
         // The fragment shader works the level of detail out from the size of the host texture,
         // which it is told instead of asking the texture for it at every fragment
         const auto extent = surface.RealExtent();
-        const Common::Vec4f tex_size{static_cast<f32>(extent.width),
-                                     static_cast<f32>(extent.height), 0.f, 0.f};
-        if (fs_data.tex_size[texture_index] != tex_size) {
-            fs_data.tex_size[texture_index] = tex_size;
-            fs_data_dirty = true;
-        }
+        set_size(extent.width, extent.height);
         const vk::ImageView surface_view = surface.FramebufferView();
         vk::ImageView texture_view;
         if ((Common::TraceMarkers::Experiments4() & Common::TraceMarkers::SkipEtcTextures) &&
@@ -2162,7 +2256,8 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
                 reads_image(averaged_image);
                 continue;
             }
-            if (surface.HasPartsLeftBehind() && texel_bounds != nullptr &&
+            if (surface.HasPartsLeftBehind() && sampler.FetchRadius() >= 0 &&
+                texel_bounds != nullptr &&
                 texel_bounds->known[texture_index] &&
                 surface.addr == texture.config.GetPhysicalAddress() &&
                 surface.width == texture.config.width && surface.height == texture.config.height)
@@ -2179,20 +2274,13 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
                     static_cast<f32>(surface.GetScaledWidth()) / static_cast<f32>(surface.width);
                 const f32 scale_y =
                     static_cast<f32>(surface.GetScaledHeight()) / static_cast<f32>(surface.height);
-                const f32 margin = texture.config.mag_filter != Filter::Nearest ||
-                                           texture.config.min_filter != Filter::Nearest
-                                       ? 1.f
-                                       : 0.f;
-                const auto low = [margin](f32 texel, f32 scale) {
-                    return static_cast<u32>(std::max(std::floor(texel * scale) - margin, 0.f));
-                };
-                const auto high = [margin](f32 texel, f32 scale) {
-                    return static_cast<u32>(std::max(std::ceil(texel * scale) + margin, 0.f));
-                };
-                const Common::Rectangle<u32> within{low(bounds.x0[texture_index], scale_x),
-                                                    high(bounds.y1[texture_index], scale_y),
-                                                    high(bounds.x1[texture_index], scale_x),
-                                                    low(bounds.y0[texture_index], scale_y)};
+                const auto x = VideoCore::Sampling::SampledAxis(
+                    bounds.x0[texture_index], bounds.x1[texture_index], scale_x,
+                    surface.GetScaledWidth(), sampler.FetchRadius(), texture.config.wrap_s);
+                const auto y = VideoCore::Sampling::SampledAxis(
+                    bounds.y0[texture_index], bounds.y1[texture_index], scale_y,
+                    surface.GetScaledHeight(), sampler.FetchRadius(), texture.config.wrap_t);
+                const Common::Rectangle<u32> within{x.begin, y.end, x.end, y.begin};
                 texture_view = surface.ImageView(ViewType::Sample, Type::Current, &within);
             } else {
                 texture_view = surface.ImageView();

@@ -18,6 +18,7 @@
 #include "video_core/custom_textures/custom_tex_manager.h"
 #include "video_core/frame_liveness.h"
 #include "video_core/frame_state_dump.h"
+#include "video_core/heuristics/texture_sampling.h"
 #include "video_core/pica/regs_external.h"
 #include "video_core/pica/regs_internal.h"
 #include "video_core/rasterizer_cache/rasterizer_cache_base.h"
@@ -744,23 +745,12 @@ typename T::Sampler& RasterizerCache<T>::GetSampler(SamplerId sampler_id) {
 
 template <class T>
 typename T::Sampler& RasterizerCache<T>::GetSampler(
-    const Pica::TexturingRegs::TextureConfig& config, bool nearest) {
+    const Pica::TexturingRegs::TextureConfig& config, bool nearest, bool isotropic) {
     using TextureFilter = Pica::TexturingRegs::TextureConfig::TextureFilter;
 
-    const auto get_filter = [nearest](TextureFilter filter) {
-        if (nearest) {
-            return TextureFilter::Nearest;
-        }
-        switch (Settings::values.texture_sampling.GetValue()) {
-        case Settings::TextureSampling::GameControlled:
-            return filter;
-        case Settings::TextureSampling::NearestNeighbor:
-            return TextureFilter::Nearest;
-        case Settings::TextureSampling::Linear:
-            return TextureFilter::Linear;
-        default:
-            return filter;
-        }
+    const auto sampling = Settings::values.texture_sampling.GetValue();
+    const auto get_filter = [nearest, sampling](TextureFilter filter) {
+        return nearest ? TextureFilter::Nearest : Sampling::Resolve(filter, sampling);
     };
 
     const SamplerParams params = {
@@ -773,6 +763,7 @@ typename T::Sampler& RasterizerCache<T>::GetSampler(
         .lod_min = config.lod.min_level,
         .lod_max = config.lod.max_level,
         .lod_bias = config.lod.bias,
+        .isotropic = isotropic,
     };
 
     for (const auto& [asked, id] : recent_samplers) {

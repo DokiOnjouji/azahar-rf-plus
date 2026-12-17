@@ -139,6 +139,7 @@ add_library(video_core STATIC EXCLUDE_FROM_ALL
     heuristics/resolution_policy.h
     heuristics/scale_policy.h
     heuristics/subpixel_cull_policy.h
+    heuristics/texture_sampling.h
     heuristics/ui_hd_policy.h
     liveness/column_use.h
     liveness/frame_graph.cpp
@@ -267,6 +268,7 @@ if (ENABLE_VULKAN)
         renderer_vulkan/vk_texture_runtime.cpp
         renderer_vulkan/vk_texture_runtime.h
         shader/generator/spv_fs_shader_gen.cpp
+        shader/generator/spv_fs_interface.h
         shader/generator/spv_fs_shader_gen.h
         shader/generator/spv_vs_shader_gen.cpp
         shader/generator/spv_vs_shader_gen.h

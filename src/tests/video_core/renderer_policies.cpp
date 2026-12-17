@@ -13,6 +13,7 @@
 #include "video_core/heuristics/resolution_policy.h"
 #include "video_core/heuristics/scale_policy.h"
 #include "video_core/heuristics/subpixel_cull_policy.h"
+#include "video_core/heuristics/texture_sampling.h"
 #include "video_core/heuristics/ui_hd_policy.h"
 #include "video_core/liveness/column_use.h"
 #include "video_core/liveness/memory_ranges.h"
@@ -1489,6 +1490,72 @@ TEST_CASE("Nested lower viewports retain the current image across menu changes",
         CHECK_FALSE(Policy::SnapshotLower(0, top, top, bottom));
         CHECK_FALSE(Policy::SnapshotLower(-1, top, top, bottom));
     }
+}
+
+TEST_CASE("Deferred texture regions respect the effective sampler", "[video_core]") {
+    using namespace VideoCore::Sampling;
+    CHECK(FetchRadius(false, false, true, false, false) == 0);
+    CHECK(FetchRadius(true, false, true, false, false) == 1);
+    CHECK(FetchRadius(true, true, true, false, false) < 0);
+    CHECK(FetchRadius(true, true, false, false, false) == 1);
+    CHECK(FetchRadius(false, false, false, true, false) < 0);
+    CHECK(FetchRadius(false, true, false, false, true) < 0);
+    for (const u32 scale : {1u, 5u}) {
+        const u32 size = 256 * scale;
+        const auto axis = [=](float x, Config::WrapMode wrap) {
+            return SampledAxis(x, x, static_cast<float>(scale), size, 0, wrap);
+        };
+        const auto first = axis(0, Config::ClampToEdge);
+        CHECK(first.begin == 0);
+        CHECK(first.end == 1);
+        const auto last = axis(256, Config::ClampToEdge);
+        CHECK(last.begin == size - 1);
+        CHECK(last.end == size);
+        const auto middle = axis(100, Config::ClampToEdge);
+        CHECK(middle.begin == 100 * scale);
+        CHECK(middle.end == middle.begin + 1);
+        for (auto wrap : {Config::Repeat, Config::MirroredRepeat, Config::Repeat2}) {
+            const auto seam = axis(256, wrap);
+            CHECK(seam.begin == 0);
+            CHECK(seam.end == size);
+            CHECK(axis(120, wrap).begin == 120 * scale);
+        }
+        const auto normal = SampledAxis(10, 20, float(scale), size, 1, Config::ClampToEdge);
+        CHECK(normal.begin == 10 * scale - 1);
+        CHECK(normal.end == 20 * scale + 1);
+    }
+}
+
+TEST_CASE("Texture overrides and sprite sampling have separate scopes", "[video_core]") {
+    using namespace VideoCore::Sampling;
+    CHECK(Resolve(Config::Nearest, Mode::Linear) == Config::Linear);
+    CHECK(Resolve(Config::Linear, Mode::NearestNeighbor) == Config::Nearest);
+    for (auto mode : {Mode::GameControlled, Mode::Smart, Mode::SharpBilinear}) {
+        CHECK(Resolve(Config::Nearest, mode) == Config::Nearest);
+        CHECK(Resolve(Config::Linear, mode) == Config::Linear);
+    }
+}
+
+TEST_CASE("Atlas bounds require two triangles mapping one rectangle", "[video_core]") {
+    using namespace VideoCore::Sampling;
+    const Vertex a{0, 0, 0, 1, 8, 0}, b{1, 0, 0, 1, 8, 32};
+    const Vertex c{0, 1, 0, 1, 24, 0}, d{1, 1, 0, 1, 24, 32};
+    std::array<Vertex, 6> quad{a, b, c, d};
+    CHECK(IsSprite(quad, 4, false, 8, 0, 24, 32));
+    CHECK_FALSE(IsSprite(quad, 4, true, 8, 0, 24, 32));
+    CHECK(IsSprite({a, b, d, c}, 4, true, 8, 0, 24, 32));
+    CHECK(IsSprite({a, c, b, b, c, d}, 6, false, 8, 0, 24, 32));
+    CHECK_FALSE(IsSprite({a, b, c, a, b, d}, 6, false, 8, 0, 24, 32));
+    CHECK_FALSE(IsSprite({a, b, c, a, a, d}, 6, false, 8, 0, 24, 32));
+    CHECK_FALSE(IsSprite(quad, 4, false, 8.5f, 0, 24, 32));
+    quad[3].w = 2;
+    CHECK_FALSE(IsSprite(quad, 4, false, 8, 0, 24, 32));
+    quad[3] = d;
+    quad[3].x = 2;
+    CHECK_FALSE(IsSprite(quad, 4, false, 8, 0, 24, 32));
+    quad[3] = d;
+    std::swap(quad[1].u, quad[3].u);
+    CHECK_FALSE(IsSprite(quad, 4, false, 8, 0, 24, 32));
 }
 
 } // namespace

@@ -103,6 +103,7 @@ RasterizerVulkan::StandInEntry* RasterizerVulkan::StandInEntryOfDraw(u32 rate) {
         fs.framebuffer.depth_from_viewport.Assign(stand_in_draw.depth_from_viewport);
         fs.texture.rows_from_top.Assign(stand_in_draw.rows_from_top);
         fs.texture.own_pixel.Assign(stand_in_draw.own_pixel);
+        fs.texture.SetUiHd(stand_in_draw.ui_hd);
         if (stand_in_draw.host_scissor &&
             fs.framebuffer.scissor_test_mode == Pica::RasterizerRegs::ScissorMode::Include) {
             fs.framebuffer.scissor_test_mode.Assign(Pica::RasterizerRegs::ScissorMode::Disabled);

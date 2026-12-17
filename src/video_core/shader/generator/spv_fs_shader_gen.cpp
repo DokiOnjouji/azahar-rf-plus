@@ -1234,6 +1234,46 @@ void FragmentModule::DefineTexSampler(u32 texture_unit) {
             return result;
         };
         if (texture_unit == 0 && config.texture.ui_hd) {
+            const auto sample_ui = [&](Id uv) {
+                if (config.texture.IsBoundedSprite()) {
+                    const Id bounds = GetShaderDataMember(vec_ids.Get(4), ConstS32(30), ConstU32(1u));
+                    const Id v2 = vec_ids.Get(2);
+                    uv = OpFClamp(v2, uv, OpVectorShuffle(v2, bounds, bounds, 0, 1),
+                                  OpVectorShuffle(v2, bounds, bounds, 2, 3));
+                }
+                const auto lookup = [&](Id image) {
+                    return sampled([&] {
+                        return OpImageSampleExplicitLod(vec_ids.Get(4), image, uv,
+                                                        spv::ImageOperandsMask::Lod, ConstF32(0.f));
+                    });
+                };
+                if (config.texture.ui_hd != TextureConfig::FilteredSprite) {
+                    return lookup(sampled_image);
+                }
+                // Only the narrow rim needs the unfiltered upload. Take one
+                // explicit-LOD sample on either side of the branch.
+                const Id inset = GetShaderDataMember(vec_ids.Get(4), ConstS32(30), ConstU32(2u));
+                const Id lo = OpVectorShuffle(vec_ids.Get(2), inset, inset, 0, 1);
+                const Id hi = OpVectorShuffle(vec_ids.Get(2), inset, inset, 2, 3);
+                const Id low = OpFOrdLessThan(bvec_ids.Get(2), uv, lo);
+                const Id high = OpFOrdGreaterThan(bvec_ids.Get(2), uv, hi);
+                const Id edge = OpAny(bool_id, OpCompositeConstruct(bvec_ids.Get(4), low, high));
+                const Id rim = OpLabel(), inner = OpLabel(), merge = OpLabel();
+                OpSelectionMerge(merge, spv::SelectionControlMask::MaskNone);
+                OpBranchConditional(edge, rim, inner);
+                AddLabel(rim);
+                const Id base = lookup(OpLoad(TypeSampledImage(image2d_id), tex1_id));
+                OpBranch(merge);
+                AddLabel(inner);
+                const Id filtered = lookup(sampled_image);
+                OpBranch(merge);
+                AddLabel(merge);
+                return OpPhi(vec_ids.Get(4), base, rim, filtered, inner);
+            };
+            if (config.texture.ui_hd == TextureConfig::BoundedSprite ||
+                config.texture.ui_hd == TextureConfig::FilteredSprite) {
+                return sample_ui(texcoord);
+            }
             // Footprint-adaptive bilinear interpolation, matching glsl_fs_shader_gen.cpp.
             // Full precision until the final sample, including on large font sheets.
             const Id v2 = vec_ids.Get(2);
@@ -1289,11 +1329,7 @@ void FragmentModule::DefineTexSampler(u32 texture_unit) {
             const Id weight = OpFClamp(v2, contour ? OpFAdd(v2, base, shift) : base,
                                        ConstF32(0.f, 0.f), one);
             const Id center = OpFAdd(v2, OpFloor(v2, p), mid);
-            const Id uv = OpFDiv(v2, OpFAdd(v2, center, weight), size);
-            return sampled([&] {
-                return OpImageSampleExplicitLod(vec_ids.Get(4), sampled_image, uv,
-                                                spv::ImageOperandsMask::Lod, ConstF32(0.f));
-            });
+            return sample_ui(OpFDiv(v2, OpFAdd(v2, center, weight), size));
         }
         if (config.texture.single_level & (1u << texture_unit)) {
             // The one level the texture has, whatever the formula below would come to

@@ -950,6 +950,8 @@
     <string name="game_controlled">Game Controlled</string>
     <string name="nearest_neighbor">Nearest Neighbor</string>
     <string name="linear">Linear</string>
+    <string name="smart_sampling">Smart Sampling</string>
+    <string name="sharp_linear">Sharp Linear</string>
 
     <!-- Sound output modes -->
     <string name="mono">Mono</string>

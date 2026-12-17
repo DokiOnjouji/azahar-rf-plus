@@ -36,6 +36,7 @@
 #include "core/memory.h"
 #include "video_core/debug_utils/debug_utils.h"
 #include "video_core/frame_state_dump.h"
+#include "video_core/heuristics/texture_sampling.h"
 #include "video_core/pica/output_vertex.h"
 #include "video_core/pica/pica_core.h"
 #include "video_core/pica/pica_core_internal.h"
@@ -1541,7 +1542,14 @@ VideoCore::SubpixelCullPolicy::Decision PicaCore::SubpixelCullFlatDraw(bool is_i
 
 bool PicaCore::TexelBoundsOfDraw(bool is_indexed, VideoCore::DrawTexelBounds& bounds) {
     const auto [first, last] = rasterizer->MemoryWithPartsLeftBehind();
-    if (first == last) [[likely]] {
+    using Mode = Settings::TextureSampling;
+    const auto mode = Settings::values.texture_sampling.GetValue();
+    using Filter = Settings::TextureFilter;
+    const auto filter = Settings::values.texture_filter.GetValue();
+    const bool inspect = mode == Mode::Smart || mode == Mode::SharpBilinear ||
+                         mode == Mode::Linear || filter == Filter::Bicubic ||
+                         filter == Filter::ScaleForce || filter == Filter::Anime4K;
+    if (first == last && !inspect) [[likely]] {
         return false;
     }
     const auto& pipeline = regs.internal.pipeline;
@@ -1552,15 +1560,43 @@ bool PicaCore::TexelBoundsOfDraw(bool is_indexed, VideoCore::DrawTexelBounds& bo
         count > 6) {
         return false;
     }
-    // The units that take such memory, as a 2D image
     const auto textures = texturing.GetTextures();
-    u32 units = 0;
+    using Config = TexturingRegs::TextureConfig;
+    using Topology = PipelineRegs::TriangleTopology;
+    const auto topology = pipeline.triangle_topology.Value();
+    const auto& config = textures[0].config;
+    const auto& merger = regs.internal.framebuffer.output_merger;
+    const bool candidate =
+        inspect && Settings::values.graphics_api.GetValue() == Settings::GraphicsAPI::Vulkan &&
+        ((count == 4 && (topology == Topology::Strip || topology == Topology::Fan)) ||
+         (count == 6 && topology == Topology::List)) &&
+        textures[0].enabled && !textures[1].enabled && !textures[2].enabled &&
+        !texturing.main_config.texture3_enable && config.type == Config::Texture2D &&
+        config.wrap_s == Config::ClampToEdge && config.wrap_t == Config::ClampToEdge &&
+        !config.lod.max_level && !config.lod.min_level && regs.internal.lighting.disable &&
+        merger.fragment_operation_mode == FramebufferRegs::FragmentOperationMode::Default &&
+        !merger.depth_write_enable && !merger.depth_test_enable;
+    if (!candidate && first == last) {
+        return false;
+    }
+    std::array<VideoCore::Sampling::Vertex, 6> points;
+    u32 units = candidate ? 1u : 0u;
     for (u32 unit = 0; unit < textures.size(); unit++) {
         const auto& texture = textures[unit];
         const PAddr address = texture.config.GetPhysicalAddress();
         if (texture.enabled && address >= first && address < last &&
-            (unit != 0 || texture.config.type == TexturingRegs::TextureConfig::Texture2D)) {
-            units |= 1u << unit;
+            (unit != 0 || texture.config.type == Config::Texture2D)) {
+            // Candidate unit 0 is already in units. Keep it for sprite recognition
+            // even if the ordinary sampler would have needed the whole image.
+            if (unit == 0 && candidate)
+                continue;
+            const auto& cfg = texture.config;
+            const bool mag = VideoCore::Sampling::Resolve(cfg.mag_filter, mode) == Config::Linear;
+            const bool min = VideoCore::Sampling::Resolve(cfg.min_filter, mode) == Config::Linear;
+            const bool wraps = cfg.wrap_s > Config::ClampToBorder || cfg.wrap_t > Config::ClampToBorder;
+            const bool aniso = mag && min && rasterizer->UsesAnisotropyForLinear(unit);
+            if (VideoCore::Sampling::FetchRadius(mag, min, aniso, cfg.lod.max_level != 0, wraps) >= 0)
+                units |= 1u << unit;
         }
     }
     if (units == 0) {
@@ -1572,10 +1608,13 @@ bool PicaCore::TexelBoundsOfDraw(bool is_indexed, VideoCore::DrawTexelBounds& bo
     // clamped anywhere else
     const PAddr base_address = pipeline.vertex_attributes.GetPhysicalBaseAddress();
     const auto& index_info = pipeline.index_array;
-    const u8* index_address_8 = memory.GpuRead(
-        base_address + index_info.offset, pipeline.num_vertices * (index_info.format != 0 ? 2 : 1));
-    if (is_indexed && index_address_8 == nullptr) {
-        return false;
+    const u8* index_address_8 = nullptr;
+    if (is_indexed) {
+        index_address_8 = memory.GpuRead(base_address + index_info.offset,
+                                         count * (index_info.format != 0 ? 2 : 1));
+        if (!index_address_8) {
+            return false;
+        }
     }
     const u16* index_address_16 = reinterpret_cast<const u16*>(index_address_8);
     const bool index_u16 = index_info.format != 0;
@@ -1612,6 +1651,10 @@ bool PicaCore::TexelBoundsOfDraw(bool is_indexed, VideoCore::DrawTexelBounds& bo
             }
             const f32 x = s * static_cast<f32>(textures[unit].config.width);
             const f32 y = t * static_cast<f32>(textures[unit].config.height);
+            if (candidate && unit == 0) {
+                points[index] = {shaded.pos.x.ToFloat32(), shaded.pos.y.ToFloat32(),
+                                 shaded.pos.z.ToFloat32(), shaded.pos.w.ToFloat32(), x, y};
+            }
             if (index == 0) {
                 bounds.x0[unit] = bounds.x1[unit] = x;
                 bounds.y0[unit] = bounds.y1[unit] = y;
@@ -1629,7 +1672,11 @@ bool PicaCore::TexelBoundsOfDraw(bool is_indexed, VideoCore::DrawTexelBounds& bo
     for (u32 unit = 0; unit < textures.size(); unit++) {
         bounds.known[unit] = ((units >> unit) & 1) != 0;
     }
-    return true;
+    bounds.sprite = candidate && bounds.known[0] &&
+                    VideoCore::Sampling::IsSprite(points, count, topology == Topology::Fan,
+                                                   bounds.x0[0], bounds.y0[0],
+                                                   bounds.x1[0], bounds.y1[0]);
+    return first != last || bounds.sprite;
 }
 
 bool PicaCore::TextureRowsOfDraw(bool is_indexed, VideoCore::DrawTextureRows& rows) {
@@ -1775,7 +1822,8 @@ bool PicaCore::PixelCopyOfDraw(bool is_indexed, VideoCore::DrawPixelCopy& copy) 
         texturing.texture0_format != TexturingRegs::TextureFormat::RGBA8 ||
         target.color_format != FramebufferRegs::ColorFormat::RGBA8 || texture.width != width ||
         texture.height != height || texture.mag_filter != TexturingRegs::TextureConfig::Nearest ||
-        texture.min_filter != TexturingRegs::TextureConfig::Nearest || texture.lod.min_level != 0 ||
+        texture.min_filter != TexturingRegs::TextureConfig::Nearest ||
+        VideoCore::Sampling::LinearFootprint(texture) || texture.lod.min_level != 0 ||
         target.IsFlipped()) {
         return false;
     }

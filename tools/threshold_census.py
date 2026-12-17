@@ -22,6 +22,7 @@ DEFAULT_PATHS = [
     "src/video_core/heuristics/resolution_policy.h",
     "src/video_core/heuristics/scale_policy.h",
     "src/video_core/heuristics/subpixel_cull_policy.h",
+    "src/video_core/heuristics/texture_sampling.h",
     "src/video_core/heuristics/ui_hd_policy.h",
     "src/video_core/liveness/column_use.h",
     "src/video_core/liveness/frame_graph.h",

@@ -155,6 +155,8 @@ enum class TextureSampling : u32 {
     GameControlled = 0,
     NearestNeighbor = 1,
     Linear = 2,
+    Smart = 3,
+    SharpBilinear = 4,
 };
 
 /// What becomes of a draw whose shaders are still being compiled in the background (Vulkan)

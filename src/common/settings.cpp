@@ -68,6 +68,10 @@ std::string_view GetTextureSamplingName(TextureSampling sampling) {
         return "NearestNeighbor";
     case TextureSampling::Linear:
         return "Linear";
+    case TextureSampling::Smart:
+        return "Smart";
+    case TextureSampling::SharpBilinear:
+        return "SharpBilinear";
     default:
         return "Invalid";
     }

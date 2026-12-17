@@ -16,6 +16,7 @@
 #include <boost/container/static_vector.hpp>
 #include <vulkan/vulkan.hpp>
 #include "video_core/custom_textures/custom_tex_manager.h"
+#include "video_core/heuristics/texture_sampling.h"
 #include "video_core/rasterizer_cache/pixel_format.h"
 #include "video_core/rasterizer_cache/surface_params.h"
 #include "video_core/renderer_vulkan/vk_blit_helper.h"
@@ -2388,6 +2389,21 @@ void Surface::Upload(const VideoCore::BufferTextureCopy& upload,
     if (IsScaled()) {
         ASSERT_MSG(handles[Type::Scaled], "Scaled allocation missing during upload");
 
+        // ValidateSurface marks the upload valid once on return.
+        const auto& box = upload.texture_rect;
+        // Keep the whole base valid across one precisely covered invalidation.
+        // A GPU copy or intervening write advances the tick and rules this out.
+        const bool full = box.left == 0 && box.bottom == 0 && box.right == width && box.top == height;
+        const bool patch = !full && complete_base_tick != 0 &&
+                           complete_base_tick + 1 == ModificationTick() &&
+                           !True(flags & (VideoCore::SurfaceFlagBits::RenderTarget |
+                                          VideoCore::SurfaceFlagBits::ShadowSource)) &&
+                           !HasPartsLeftBehind() && invalid_regions.iterative_size() == 1 &&
+                           *invalid_regions.begin() == GetSubRectInterval(box);
+        complete_base_tick = levels == 1 && !upload.texture_level && (full || patch)
+                                 ? ModificationTick() + 1
+                                 : 0;
+
         const VideoCore::TextureBlit blit = {
             .src_level = upload.texture_level,
             .dst_level = upload.texture_level,
@@ -3842,9 +3858,15 @@ Sampler::Sampler(TextureRuntime& runtime, const VideoCore::SamplerParams& params
     // are only recommended (not enforced) to follow the mag/min filter in such cases.
     // Adreno drivers are an example of this, as they force linear filtering when using
     // anisotropic filtering.
-    const bool use_anisotropy = instance.IsAnisotropicFilteringSupported() &&
+    const bool use_anisotropy = !params.isotropic && instance.IsAnisotropicFilteringSupported() &&
                                 mag_filter == vk::Filter::eLinear &&
                                 min_filter == vk::Filter::eLinear;
+
+    const bool wraps = params.wrap_s > TextureConfig::ClampToBorder ||
+                       params.wrap_t > TextureConfig::ClampToBorder;
+    fetch_radius = VideoCore::Sampling::FetchRadius(mag_filter == vk::Filter::eLinear,
+                                                    min_filter == vk::Filter::eLinear,
+                                                    use_anisotropy, params.lod_max != 0, wraps);
 
     const vk::SamplerCreateInfo sampler_info = {
         .pNext = use_border_color ? &border_color_info : nullptr,

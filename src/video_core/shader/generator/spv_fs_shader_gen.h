@@ -11,11 +11,7 @@
 
 #include "video_core/pica/regs_framebuffer.h"
 #include "video_core/pica/regs_texturing.h"
-
-namespace Pica::Shader {
-struct FSConfig;
-struct Profile;
-} // namespace Pica::Shader
+#include "video_core/shader/generator/spv_fs_interface.h"
 
 namespace Pica::Shader::Generator::SPIRV {
 
@@ -411,16 +407,5 @@ private:
     Id noise2d_table{};
     Id lut_offsets{};
 };
-
-/**
- * Generates the SPIR-V fragment shader program source code for the current Pica state
- * @param config ShaderCacheKey object generated for the current Pica state, used for the shader
- *               configuration (NOTE: Use state in this struct only, not the Pica registers!)
- * @param half_combiners whether the combiners are marked as needing no more than half precision
- * @param light_blocks whether a light that adds nothing at a pixel is skipped there
- * @returns The words of the SPIR-V module
- */
-std::vector<u32> GenerateFragmentShader(const FSConfig& config, const Profile& profile,
-                                        bool half_combiners, bool light_blocks = true);
 
 } // namespace Pica::Shader::Generator::SPIRV

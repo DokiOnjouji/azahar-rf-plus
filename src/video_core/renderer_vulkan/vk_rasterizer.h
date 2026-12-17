@@ -76,6 +76,7 @@ public:
                            u32 pixel_stride, ScreenInfo& screen_info);
     bool AccelerateDrawBatch(bool is_indexed) override;
     bool AccelerateDrawBatch(bool is_indexed, const VideoCore::DrawHints& hints) override;
+    bool UsesAnisotropyForLinear(u32 unit) const override;
     bool IsUpscaled() const override {
         return res_cache.IsUpscaled();
     }
@@ -384,6 +385,7 @@ private:
         bool color_unused{};
         u32 rows_from_top{};
         u32 own_pixel{};
+        u8 ui_hd{};
         u64 flat_tables{};
     };
     StandInDraw stand_in_draw{};

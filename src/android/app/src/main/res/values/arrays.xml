@@ -362,11 +362,15 @@
         <item>@string/game_controlled</item>
         <item>@string/nearest_neighbor</item>
         <item>@string/linear</item>
+        <item>@string/smart_sampling</item>
+        <item>@string/sharp_linear</item>
     </string-array>
     <integer-array name="textureSamplingValues">
         <item>0</item>
         <item>1</item>
         <item>2</item>
+        <item>3</item>
+        <item>4</item>
     </integer-array>
 
     <string-array name="staticThemeNames">

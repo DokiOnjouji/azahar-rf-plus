@@ -168,7 +168,7 @@ layout (set = 0, binding = 2, std140) uniform fs_data {
     ivec4 si_frame;
     // A texture unit. x: 0 not sampled, 1 its only level, 2 the GPU's level with the bias, 3 the
     // level by the PICA's formula, 4 (unit 0) projected; y: 1 the border colour outside 0..1 in
-    // s, 2 in t; z: rows from the top; w: of unit 0 a shadow map without perspective, of unit 2
+    // s, 2 in t; z: rows from the top; w: unit 0 orthographic shadow (1), sprite (2) or filtered sprite (3), unit 2
     // sampled with the coordinates of unit 1
     ivec4 si_units[3];
     // x: the lights (0: no lighting); y: 0 no bump mapping, 1 a normal map, 2 a tangent map;
@@ -310,6 +310,14 @@ MED vec4 Sample2D(sampler2D tex, int unit, vec2 coord) {
     ivec4 how = si_units[unit];
     MED vec4 texel = vec4(0.0);
     BRANCH if (how.x != 0) {
+        // Keep the atlas isolated even on the first draw while the final shader compiles.
+        if (unit == 0 && how.w >= 2) {
+            coord = clamp(coord, tex_size[1].xy, tex_size[1].zw);
+            if (how.w == 3 && (any(lessThan(coord, tex_size[2].xy)) ||
+                               any(greaterThan(coord, tex_size[2].zw)))) {
+                return textureLod(tex1, coord, 0.0);
+            }
+        }
 #if FAST_STAND_IN
         vec2 at = how.z != 0 ? vec2(coord.x, 1.0 - coord.y) : coord;
         texel = texture(tex, at);

@@ -103,6 +103,7 @@ layout (binding = 2, std140) uniform fs_data {
     vec3 tex_lod_bias;
     vec4 tex_border_color[3];
     vec4 blend_color;
+    vec4 tex_size[3];
 };
 )";
 
@@ -1847,7 +1848,15 @@ void FragmentModule::DefineTexUnitSampler(u32 texture_unit) {
         switch (config.texture.texture0_type) {
         case TexturingRegs::TextureConfig::Texture2D: {
             const std::string tc = coord_of("texcoord0");
-            if (config.texture.ReconstructGlyph()) {
+            if (config.texture.ui_hd == TextureConfig::FilteredSprite) {
+                out += fmt::format("vec2 uv = clamp({}, tex_size[1].xy, tex_size[1].zw);\n", tc);
+                out += "if (any(lessThan(uv, tex_size[2].xy)) || any(greaterThan(uv, tex_size[2].zw)))\n"
+                       "    return textureLod(tex1, uv, 0.0);\n"
+                       "return textureLod(tex0, uv, 0.0);";
+            } else if (config.texture.ui_hd == TextureConfig::BoundedSprite) {
+                out += fmt::format("return textureLod(tex0, clamp({}, tex_size[1].xy, "
+                                   "tex_size[1].zw), 0.0);", tc);
+            } else if (config.texture.ReconstructGlyph()) {
                 // Fit a C1 Catmull-Rom alpha field. Each column of rows holds
                 // one horizontal scanline, in increasing texture coordinates.
                 out += fmt::format("vec2 glyphUv = {};\n", tc);
@@ -1926,8 +1935,11 @@ return base;
                 if (!config.texture.ReconstructUiContour()) {
                     out += "vec2 w = clamp((fract(p) - 0.5) * gain + 0.5, 0.0, 1.0);\n";
                 }
-                out += "vec2 uv = (floor(p) + 0.5 + w) / size0;\n"
-                       "return textureLod(tex0, uv, 0.0);";
+                out += "vec2 uv = (floor(p) + 0.5 + w) / size0;\n";
+                if (config.texture.IsBoundedSprite()) {
+                    out += "uv = clamp(uv, tex_size[1].xy, tex_size[1].zw);\n";
+                }
+                out += "return textureLod(tex0, uv, 0.0);";
             } else if (config.texture.single_level & 1u) {
                 out += fmt::format("return textureLod(tex0, {}, 0.0);", tc);
             } else if (config.texture.hardware_lod) {
