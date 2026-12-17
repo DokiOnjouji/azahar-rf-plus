@@ -106,7 +106,11 @@ void KernelSystem::SetCPUs(std::vector<std::shared_ptr<Core::ARM_Interface>> cpu
 }
 
 void KernelSystem::SetRunningCPU(Core::ARM_Interface* cpu) {
-    if (current_process && stored_processes[current_cpu->GetID()] != current_process) {
+    if (current_cpu == cpu) {
+        return;
+    }
+    if (current_cpu && current_process &&
+        stored_processes[current_cpu->GetID()] != current_process) {
         stored_processes[current_cpu->GetID()] = current_process;
     }
     current_cpu = cpu;

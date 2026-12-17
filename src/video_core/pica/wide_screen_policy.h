@@ -136,11 +136,13 @@ public:
     }
 
     /// Pure heuristic: returns true when a small draw on the whole top screen is an unlit,
-    /// non-depth-writing, screen-parallel full-screen overlay quad drawn through a perspective
-    /// shader (e.g. atmospheric tint or fade placed at constant eye-space depth).
+    /// non-depth-writing (depth test or depth write disabled), screen-parallel full-screen overlay
+    /// quad drawn through a perspective shader (e.g. atmospheric tint or NW4C layout fade placed at
+    /// constant eye-space depth).
     [[nodiscard]] static bool IsFullScreenPerspectiveOverlay(const RegsInternal& regs,
                                                              const DrawBox& box) noexcept {
-        if (!regs.lighting.disable || regs.framebuffer.output_merger.depth_write_enable) {
+        const auto& om = regs.framebuffer.output_merger;
+        if (!regs.lighting.disable || (om.depth_test_enable && om.depth_write_enable)) {
             return false;
         }
         if (box.left > -Thresholds::FULL_SCREEN_EDGE || box.right < Thresholds::FULL_SCREEN_EDGE ||
@@ -157,6 +159,20 @@ public:
         const f32 z_spread = box.max_z - box.min_z;
         return w_spread <= Thresholds::SCREEN_PARALLEL_W_TOLERANCE * box.max_w &&
                z_spread <= Thresholds::SCREEN_PARALLEL_Z_TOLERANCE;
+    }
+
+    /// Pure heuristic: returns true when a draw with a detected perspective projection matrix is
+    /// unambiguously a 3D lit mesh rather than a flat 2D HUD/filter/clear quad that merely left a
+    /// stale projection matrix in the uniform bank. Keeping `flat == y` on such draws eliminates
+    /// the `|w - 1.0| < 1e-4` cliff in ApplyWide/WidenVertex so animated 3D meshes whose clip-space
+    /// `w` crosses 1.0 (e.g. Mario Golf's 480x400 Toad or shadow-sampling 3D geometry) never spike
+    /// individual vertices horizontally.
+    [[nodiscard]] static bool IsLitPerspectiveMesh(const RegsInternal& regs) noexcept {
+        if (regs.lighting.disable) {
+            return false;
+        }
+        const auto& om = regs.framebuffer.output_merger;
+        return om.depth_test_enable || om.depth_write_enable;
     }
 
     /// Decides scales for the draw about to be issued. Templated callbacks avoid virtual/heap cost.
@@ -202,10 +218,11 @@ public:
                     NoteGpuPictureFlat();
                 }
             }
+            const auto& om = regs.framebuffer.output_merger;
             const bool need_flat_check = keeps_flat_shape && !gpu_picture;
             const bool need_perspective_check =
                 axis >= 0 && regs.lighting.disable &&
-                !regs.framebuffer.output_merger.depth_write_enable;
+                !(om.depth_test_enable && om.depth_write_enable);
             if ((need_flat_check || need_perspective_check) &&
                 regs.pipeline.num_vertices <= Thresholds::MAX_SMALL_DRAW_VERTICES) {
                 DrawBox box{};
@@ -226,6 +243,9 @@ public:
                     }
                 }
             }
+        }
+        if (out.x == 1.f && out.y != 1.f && out.flat != out.y && IsLitPerspectiveMesh(regs)) {
+            out.flat = out.y;
         }
         NoteDecision(current_factor, out);
         return out;

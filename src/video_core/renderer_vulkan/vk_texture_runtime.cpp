@@ -650,6 +650,21 @@ bool TextureRuntime::Reinterpret(Surface& source, Surface& dest,
         return blit_helper.ConvertD16ToRG8(source, dest, copy);
     }
 
+    if (src_format == PixelFormat::RG8 && dst_format == PixelFormat::D16 &&
+        source.sample_count == 1 && dest.sample_count == 1) {
+        return blit_helper.ConvertRG8ToD16(source, dest, copy);
+    }
+
+    if (src_format == PixelFormat::RGBA8 && dst_format == PixelFormat::D24S8 &&
+        source.sample_count == 1 && dest.sample_count == 1) {
+        return blit_helper.ConvertRGBA8ToDS24S8(source, dest, copy);
+    }
+
+    if (src_format == PixelFormat::RGBA4 && dst_format == PixelFormat::RGB5A1 &&
+        source.sample_count == 1 && dest.sample_count == 1) {
+        return blit_helper.ConvertRGBA4ToRGB5A1(source, dest, copy);
+    }
+
     LOG_WARNING(Render_Vulkan, "Unimplemented reinterpretation {}({}) -> {}({})",
                 VideoCore::PixelFormatAsString(src_format), vk::to_string(source.traits.native),
                 VideoCore::PixelFormatAsString(dst_format), vk::to_string(dest.traits.native));
@@ -2003,13 +2018,20 @@ bool TextureRuntime::BlitTextures(Surface& source, Surface& dest,
 
     renderpass_cache.EndRendering();
 
-    // Must resolve images first
-    // Todo(wunk): Add a "dirty" flag for msaa resolves to avoid redundant image resolves
-    if (source.sample_count > 1) {
+    // Only resolve color MSAA surfaces that have unresolved writes in Type::MultiSampled.
+    // MSAA renderpasses (including ClearWithRenderpass) already resolve via pResolveAttachments /
+    // pDepthStencilResolveAttachment at endRenderPass, and vkCmdResolveImage is invalid on
+    // depth/stencil images. Skip resolving dest when the blit completely overwrites it.
+    if (source.NeedsMsaaResolve() && source.Aspect() == vk::ImageAspectFlagBits::eColor) {
         blit_helper.ResolveTexture(source);
     }
-    if (dest.sample_count > 1) {
-        blit_helper.ResolveTexture(dest);
+    const bool dest_overwritten = blit.dst_level == 0 && blit.dst_rect == dest.GetScaledRect();
+    if (dest.NeedsMsaaResolve() && dest.Aspect() == vk::ImageAspectFlagBits::eColor) {
+        if (dest_overwritten) {
+            dest.ClearMsaaDirty();
+        } else {
+            blit_helper.ResolveTexture(dest);
+        }
     }
 
     const RecordParams params = {
@@ -2605,6 +2627,7 @@ void Surface::ScaleUp(Common::ResolutionScale new_scale, u8 new_sample_count) {
 
     if ((res_scale_modified || sample_count != new_sample_count) && new_sample_count > 1) {
         sample_count = new_sample_count;
+        msaa_resolve_dirty = false;
         RetireForNewImages(Type::MultiSampled);
         image_generation++;
         handles[Type::MultiSampled].Create(

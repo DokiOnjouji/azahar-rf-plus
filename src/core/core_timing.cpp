@@ -283,7 +283,7 @@ s64 Timing::Timer::GetNextEventTime() const {
     return event_queue.empty() ? -1 : event_queue.front().time;
 }
 
-void Timing::Timer::Advance() {
+bool Timing::Timer::AdvanceFast() {
     MoveEvents();
 
     s64 cycles_executed = slice_length - downcount;
@@ -292,6 +292,15 @@ void Timing::Timer::Advance() {
     slice_length = 0;
     downcount = 0;
 
+    if (!event_queue.empty() && event_queue.front().time <= executed_ticks) {
+        return true;
+    }
+
+    is_timer_sane = false;
+    return false;
+}
+
+void Timing::Timer::FireDueEvents() {
     is_timer_sane = true;
 
     while (!event_queue.empty() && event_queue.front().time <= executed_ticks) {
@@ -306,6 +315,12 @@ void Timing::Timer::Advance() {
     }
 
     is_timer_sane = false;
+}
+
+void Timing::Timer::Advance() {
+    if (AdvanceFast()) {
+        FireDueEvents();
+    }
 }
 
 void Timing::Timer::SetNextSlice(s64 max_slice_length) {

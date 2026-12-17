@@ -429,6 +429,8 @@ private:
     struct LateReadbackState {
         bool pending{};
         u64 pending_tick{};
+        SurfaceId last_surface_id{};
+        u64 last_modification_tick{};
         StagingData staging{};
         SurfaceParams info{};
         bool convert{};

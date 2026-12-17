@@ -26,6 +26,7 @@
 #include "common/zstd_compression.h"
 #include "core/file_sys/disk_archive.h"
 #include "core/file_sys/path_parser.h"
+#include "core/file_sys/romfs_reader.h"
 #include "core/file_sys/savedata_archive.h"
 
 TEST_CASE("SplitFilename83 Sanity", "[common]") {
@@ -336,6 +337,81 @@ TEST_CASE("Z3DSReadIOFile concurrent OpenCopy over dup'd fd:// handles", "[commo
         ::close(raw_fd);
 #endif
     }
+
+    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("DirectRomFSReader CacheReady accuracy and concurrent thread-safety", "[common]") {
+    const auto dir = std::filesystem::temp_directory_path() / "azahar_test_romfs_reader";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    const std::string path = (dir / "romfs.bin").string();
+
+    // 320 KiB + 137 bytes (non-page-aligned tail, larger than the 256 KiB cache)
+    constexpr std::size_t TOTAL_SIZE = 320 * 1024 + 137;
+    std::vector<u8> ground_truth(TOTAL_SIZE);
+    for (std::size_t i = 0; i < TOTAL_SIZE; ++i) {
+        ground_truth[i] = static_cast<u8>((i * 131u + 17u) & 0xFFu);
+    }
+    {
+        FileUtil::IOFile out(path, "wb");
+        REQUIRE(out.IsOpen());
+        REQUIRE(out.WriteBytes(ground_truth.data(), ground_truth.size()) == ground_truth.size());
+    }
+
+    auto io = std::make_unique<FileUtil::IOFile>(path, "rb");
+    REQUIRE(io->IsOpen());
+    FileSys::DirectRomFSReader reader(std::move(io));
+
+    // Zero-length & past-EOF are immediately ready; >8 KiB always bypasses cache.
+    REQUIRE(reader.CacheReady(0, 0));
+    REQUIRE(reader.CacheReady(TOTAL_SIZE, 64));
+    REQUIRE_FALSE(reader.CacheReady(0, 8193));
+
+    // Cold small read reports CacheReady == false, then true after populating the page.
+    REQUIRE_FALSE(reader.CacheReady(0x1F00, 0x200)); // straddles page 0 and page 1
+    std::array<u8, 0x200> span_buf{};
+    REQUIRE(reader.ReadFile(0x1F00, 0x200, span_buf.data()) == 0x200);
+    REQUIRE(std::memcmp(span_buf.data(), ground_truth.data() + 0x1F00, 0x200) == 0);
+    REQUIRE(reader.CacheReady(0x1F00, 0x200));
+    REQUIRE(reader.CacheReady(0x0000, 0x2000));
+    REQUIRE(reader.CacheReady(0x2000, 0x2000));
+    REQUIRE_FALSE(reader.CacheReady(0x4000, 0x10));
+
+    // Tail read past EOF clamps cleanly.
+    std::array<u8, 256> tail_buf{};
+    REQUIRE(reader.ReadFile(TOTAL_SIZE - 50, 256, tail_buf.data()) == 50);
+    REQUIRE(std::memcmp(tail_buf.data(), ground_truth.data() + TOTAL_SIZE - 50, 50) == 0);
+
+    // Multi-threaded stress: mix concurrent CacheReady, small cached reads, straddling reads,
+    // and large >8 KiB uncached reads.
+    std::atomic<u32> mismatches{0};
+    auto worker = [&](u32 seed) {
+        std::vector<u8> buf(16384);
+        u32 rng = seed;
+        for (int iter = 0; iter < 300; ++iter) {
+            rng = rng * 1664525u + 1013904223u;
+            const std::size_t len = (iter % 5 == 0) ? (8193u + (rng % 4096u)) : (1u + (rng % 8192u));
+            rng = rng * 1664525u + 1013904223u;
+            const std::size_t off = rng % (TOTAL_SIZE - 1);
+            const std::size_t expected = std::min(len, TOTAL_SIZE - off);
+            (void)reader.CacheReady(off, len);
+            const std::size_t got = reader.ReadFile(off, len, buf.data());
+            if (got != expected ||
+                std::memcmp(buf.data(), ground_truth.data() + off, expected) != 0) {
+                mismatches.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    };
+
+    std::vector<std::thread> threads;
+    for (u32 t = 0; t < 4; ++t) {
+        threads.emplace_back(worker, 0x1001u * (t + 1));
+    }
+    for (auto& t : threads) {
+        t.join();
+    }
+    REQUIRE(mismatches.load() == 0);
 
     std::filesystem::remove_all(dir);
 }

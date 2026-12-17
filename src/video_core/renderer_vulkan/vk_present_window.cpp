@@ -746,7 +746,7 @@ void PresentWindow::DirectPresentThread(std::stop_token token) {
 }
 
 bool PresentWindow::IsOutdated() {
-    return swapchain.IsOutputOutdated();
+    return swapchain.IsOutputOutdated() || swapchain.IsPresentModeOutdated();
 }
 
 bool PresentWindow::AcquireAhead(std::chrono::nanoseconds patience, std::stop_token token) {
@@ -920,6 +920,9 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
         recreate_swapchain(false);
     }
 #endif
+    if (swapchain.IsPresentModeOutdated()) [[unlikely]] {
+        recreate_swapchain(false);
+    }
 
 #ifndef ANDROID
     const bool use_vsync = Settings::values.use_vsync.GetValue();

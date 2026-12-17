@@ -3,6 +3,7 @@ add_executable(tests
     common/file_util.cpp
     common/param_package.cpp
     common/slot_vector.cpp
+    common/zstd_compression.cpp
     core/core_timing.cpp
     core/file_sys/builtin_seeds.cpp
     core/file_sys/bundled_mods.cpp
@@ -44,6 +45,9 @@ target_link_libraries(tests PRIVATE citra_common citra_core video_core audio_cor
 # (citra_core links it privately).
 target_link_libraries(tests PRIVATE cryptopp)
 target_link_libraries(tests PRIVATE ${PLATFORM_LIBRARIES} catch2 nihstro-headers Threads::Threads)
+if (ENABLE_VULKAN)
+    target_link_libraries(tests PRIVATE sirit)
+endif()
 
 if (ENABLE_LIBRETRO)
     target_link_libraries(tests PRIVATE $<TARGET_OBJECTS:citra_libretro_common>)
