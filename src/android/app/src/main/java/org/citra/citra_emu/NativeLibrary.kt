@@ -266,6 +266,12 @@ object NativeLibrary {
     external fun setDisplayRefreshInfo(activeHz: Float, maxSupportedHz: Float)
 
     /**
+     * Reports the secondary display's active refresh rate and maximum supported refresh rate
+     * (in Hz), or (0, 0) when detached / on the hidden virtual display.
+     */
+    external fun setSecondaryDisplayRefreshInfo(activeHz: Float, maxSupportedHz: Float)
+
+    /**
      * Sets how the screens are brought to the size they are shown in, from the next frame on.
      */
     external fun setScreenUpscaling(

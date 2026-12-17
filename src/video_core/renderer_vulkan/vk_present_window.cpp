@@ -125,7 +125,7 @@ PresentWindow::PresentWindow(Frontend::EmuWindow& emu_window_, const Instance& i
       last_render_surface{emu_window.GetWindowInfo().render_surface}, copy_meter{instance} {
 #ifdef ANDROID
     const bool use_front_buffer = FrontBuffer::IsDisplayEligibleNow(
-        is_main_window, vsync_enabled, Settings::GetFrameLimit());
+        is_main_window, low_refresh_rate, vsync_enabled, Settings::GetFrameLimit());
     draws_into_swapchain = use_present_thread && !use_front_buffer;
 #else
     const bool use_front_buffer = false;
@@ -142,7 +142,10 @@ PresentWindow::PresentWindow(Frontend::EmuWindow& emu_window_, const Instance& i
         front_buffer = std::make_unique<FrontBuffer>(instance, scheduler);
     }
 
-    const u32 num_images = use_front_buffer ? 2u : swapchain.GetImageCount();
+    // Secondary front-buffer sleeps on CPU for the secondary panel's independent CRTC idle porch;
+    // giving it 4 offscreen frames avoids back-pressuring GetRenderFrame() on the primary display.
+    const u32 num_images =
+        use_front_buffer ? (is_main_window ? 2u : 4u) : swapchain.GetImageCount();
     const vk::Device device = instance.GetDevice();
 
     const vk::CommandPoolCreateInfo pool_info = {
@@ -596,6 +599,9 @@ void PresentWindow::Present(Frame* frame, u64 vblank) {
     }
     if (!use_present_thread) {
         scheduler.WaitWorker();
+        if (front_buffer && is_main_window && frame->present_id != 0) {
+            pacer.NoteQueued(frame->present_id, std::chrono::steady_clock::now());
+        }
         CopyToSwapchain(frame);
         free_queue.push(frame);
         return;
@@ -621,6 +627,9 @@ void PresentWindow::Present(Frame* frame, u64 vblank) {
             if (!shown) {
                 return;
             }
+        }
+        if (front_buffer && is_main_window && shown->present_id != 0) {
+            pacer.NoteQueued(shown->present_id, std::chrono::steady_clock::now());
         }
         present_queue.push(shown);
         if (draws_into_swapchain) {
@@ -960,8 +969,9 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
             .desired_time = frame->desired_time,
             .filter_linear = Settings::values.filter_mode.GetValue(),
         };
-        if (front_buffer->Present(front_in, is_main_window, Settings::values.use_vsync.GetValue(),
-                                  Settings::GetFrameLimit(), pacer)) {
+        if (front_buffer->Present(front_in, is_main_window, low_refresh_rate,
+                                  Settings::values.use_vsync.GetValue(), Settings::GetFrameLimit(),
+                                  pacer)) {
             return;
         }
     }

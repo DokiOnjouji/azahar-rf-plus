@@ -18,9 +18,11 @@ namespace Vulkan {
 class Instance;
 class Scheduler;
 
-/// Stores the primary Android display's active refresh rate and maximum supported refresh rate
-/// (in Hz) reported from Java Display.getMode() / Display.getSupportedModes(). Thread-safe.
-void SetDisplayRefreshRates(f32 active_hz, f32 max_supported_hz);
+/// Stores the primary or secondary Android display's active refresh rate and maximum supported
+/// refresh rate (in Hz) reported from Java Display.getMode() / Display.getSupportedModes().
+/// Passing 0 for the secondary display clears its eligibility (e.g. detached / hidden virtual
+/// display). Thread-safe.
+void SetDisplayRefreshRates(f32 active_hz, f32 max_supported_hz, bool is_secondary = false);
 
 /// Direct Android front-buffer presenter backed by ASurfaceControl +
 /// AHARDWAREBUFFER_USAGE_FRONT_BUFFER + VK_ANDROID_external_memory_android_hardware_buffer.
@@ -48,8 +50,10 @@ public:
 
     /// Checks whether the current display mode and Android runtime satisfy
     /// FrontBufferPacingPolicy eligibility right now (used at PresentWindow creation so 120 Hz
-    /// modes or 60 Hz-max panels keep the zero-copy direct-to-swapchain path from frame 0).
-    [[nodiscard]] static bool IsDisplayEligibleNow(bool is_main_window, bool is_vsync_enabled,
+    /// modes, 60 Hz-max panels, or unsupported drivers keep the zero-copy direct-to-swapchain
+    /// path from frame 0).
+    [[nodiscard]] static bool IsDisplayEligibleNow(bool is_main_window, bool is_low_refresh_rate,
+                                                   bool is_vsync_enabled,
                                                    double frame_limit_percent);
 
     FrontBuffer(const Instance& instance, Scheduler& scheduler);
@@ -59,11 +63,12 @@ public:
     FrontBuffer& operator=(const FrontBuffer&) = delete;
 
     /// Presents one rendered offscreen frame into the pinned live front buffer, phase-locked to
-    /// the hardware VSync idle window. Returns true if presented directly; returns false (and hides
-    /// the front-buffer overlay) when ineligible or auto-disengaged so the caller seamlessly falls
-    /// back to VkSwapchainKHR.
-    [[nodiscard]] bool Present(const FrameInput& in, bool is_main_window, bool is_vsync_enabled,
-                               double frame_limit_percent, VideoCore::FramePacer& pacer);
+    /// the target display's hardware VSync / CRTC idle window. Returns true if presented directly;
+    /// returns false (and hides any front-buffer overlays) when ineligible, unsupported, or
+    /// auto-disengaged so the caller seamlessly falls back to VkSwapchainKHR.
+    [[nodiscard]] bool Present(const FrameInput& in, bool is_main_window, bool is_low_refresh_rate,
+                               bool is_vsync_enabled, double frame_limit_percent,
+                               VideoCore::FramePacer& pacer);
 
     /// Tears down the child ASurfaceControl and imported AHardwareBuffer when the parent
     /// ANativeWindow is being destroyed or recreated, and resets session policy state.

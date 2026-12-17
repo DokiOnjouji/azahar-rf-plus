@@ -83,7 +83,7 @@
 
 #ifdef ENABLE_VULKAN
 namespace Vulkan {
-void SetDisplayRefreshRates(f32 active_hz, f32 max_supported_hz);
+void SetDisplayRefreshRates(f32 active_hz, f32 max_supported_hz, bool is_secondary = false);
 }
 #endif
 #include "video_core/renderer_base.h"
@@ -685,7 +685,15 @@ void Java_org_citra_citra_1emu_NativeLibrary_setDisplayRefreshInfo([[maybe_unuse
                                                                    jfloat active_hz,
                                                                    jfloat max_supported_hz) {
 #ifdef ENABLE_VULKAN
-    Vulkan::SetDisplayRefreshRates(active_hz, max_supported_hz);
+    Vulkan::SetDisplayRefreshRates(active_hz, max_supported_hz, false);
+#endif
+}
+
+void Java_org_citra_citra_1emu_NativeLibrary_setSecondaryDisplayRefreshInfo(
+    [[maybe_unused]] JNIEnv* env, [[maybe_unused]] jobject obj, jfloat active_hz,
+    jfloat max_supported_hz) {
+#ifdef ENABLE_VULKAN
+    Vulkan::SetDisplayRefreshRates(active_hz, max_supported_hz, true);
 #endif
 }
 
