@@ -169,7 +169,21 @@ TEST_CASE("WideScreenPolicy projection detection, config parsing, and draw decis
         CHECK(lit.y == factor);
         regs.lighting.disable.Assign(1);
 
-        // Guard: depth write enabled -> keep perspective scale.
+        // Positive case: depth_write_enable set while depth_test_enable is off (NW4C / MK7 fade
+        // overlays leave depth_write_enable dirty with depth testing disabled, so no depth is
+        // written).
+        regs.framebuffer.output_merger.depth_test_enable.Assign(0);
+        regs.framebuffer.output_merger.depth_write_enable.Assign(1);
+        const WideScales ztest_off = policy.Decide(
+            regs, vs_setup, [] { return false; },
+            [&](DrawBox& box) {
+                box = fe_overlay;
+                return true;
+            });
+        CHECK(ztest_off == WideScales{1.f, 1.f, 1.f});
+
+        // Guard: depth test and depth write both enabled -> keep perspective scale.
+        regs.framebuffer.output_merger.depth_test_enable.Assign(1);
         regs.framebuffer.output_merger.depth_write_enable.Assign(1);
         const WideScales depth_write = policy.Decide(
             regs, vs_setup, [] { return false; },
@@ -178,6 +192,7 @@ TEST_CASE("WideScreenPolicy projection detection, config parsing, and draw decis
                 return true;
             });
         CHECK(depth_write.y == factor);
+        regs.framebuffer.output_merger.depth_test_enable.Assign(0);
         regs.framebuffer.output_merger.depth_write_enable.Assign(0);
 
         // Guard: varying clip W (tilted 3D plane) -> keep perspective scale.

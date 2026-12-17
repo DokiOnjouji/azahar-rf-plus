@@ -136,11 +136,13 @@ public:
     }
 
     /// Pure heuristic: returns true when a small draw on the whole top screen is an unlit,
-    /// non-depth-writing, screen-parallel full-screen overlay quad drawn through a perspective
-    /// shader (e.g. atmospheric tint or fade placed at constant eye-space depth).
+    /// non-depth-writing (depth test or depth write disabled), screen-parallel full-screen overlay
+    /// quad drawn through a perspective shader (e.g. atmospheric tint or NW4C layout fade placed at
+    /// constant eye-space depth).
     [[nodiscard]] static bool IsFullScreenPerspectiveOverlay(const RegsInternal& regs,
                                                              const DrawBox& box) noexcept {
-        if (!regs.lighting.disable || regs.framebuffer.output_merger.depth_write_enable) {
+        const auto& om = regs.framebuffer.output_merger;
+        if (!regs.lighting.disable || (om.depth_test_enable && om.depth_write_enable)) {
             return false;
         }
         if (box.left > -Thresholds::FULL_SCREEN_EDGE || box.right < Thresholds::FULL_SCREEN_EDGE ||
@@ -216,10 +218,11 @@ public:
                     NoteGpuPictureFlat();
                 }
             }
+            const auto& om = regs.framebuffer.output_merger;
             const bool need_flat_check = keeps_flat_shape && !gpu_picture;
             const bool need_perspective_check =
                 axis >= 0 && regs.lighting.disable &&
-                !regs.framebuffer.output_merger.depth_write_enable;
+                !(om.depth_test_enable && om.depth_write_enable);
             if ((need_flat_check || need_perspective_check) &&
                 regs.pipeline.num_vertices <= Thresholds::MAX_SMALL_DRAW_VERTICES) {
                 DrawBox box{};
