@@ -555,6 +555,7 @@ void PresentWindow::Present(Frame* frame, u64 vblank) {
         frame->present_id = next_present_id;
 
         // At another speed than the normal one there is no pace to keep
+        pacer.SetLowLatency(Settings::values.low_latency_pacing.GetValue());
         if (can_pace && Settings::GetFrameLimit() == 100.0) {
             frame->desired_time = pacer.Schedule(frame->present_id, vblank, now);
         } else {

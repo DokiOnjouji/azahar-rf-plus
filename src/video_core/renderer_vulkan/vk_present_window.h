@@ -131,6 +131,10 @@ public:
         return pacer.SpeedScale();
     }
 
+    bool IsPacingActive() const {
+        return pacer.IsActive();
+    }
+
     /// This is called to notify the rendering backend of a surface change
     void NotifySurfaceChanged();
 

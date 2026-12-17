@@ -1532,6 +1532,16 @@ class SettingsFragmentPresenter(
                     BooleanSetting.USE_LIMIT_FRAMES_AHEAD_OF_GPU.defaultValue
                 )
             )
+            add(
+                SwitchSetting(
+                    editingSettings,
+                    BooleanSetting.LOW_LATENCY_PACING,
+                    R.string.low_latency_pacing,
+                    R.string.low_latency_pacing_description,
+                    BooleanSetting.LOW_LATENCY_PACING.key,
+                    BooleanSetting.LOW_LATENCY_PACING.defaultValue
+                )
+            )
 
             // Disabled until custom texture implementation gets rewrite, current one overloads RAM
             // and crashes Citra.

@@ -38,6 +38,7 @@ add_library(citra_core STATIC EXCLUDE_FROM_ALL
     core.h
     core_timing.cpp
     core_timing.h
+    heuristics/auto_frame_delay_policy.h
     heuristics/clock_governor_policy.h
     file_sys/archive_artic.cpp
     file_sys/archive_artic.h

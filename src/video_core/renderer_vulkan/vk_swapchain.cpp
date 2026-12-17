@@ -55,7 +55,9 @@ bool Swapchain::IsOutputOutdated() const {
 }
 
 bool Swapchain::IsPresentModeOutdated() const {
-    return speed_decides_mode && WantsUnpacedPresent(Settings::GetFrameLimit()) != applied_unpaced;
+    return (speed_decides_mode &&
+            WantsUnpacedPresent(Settings::GetFrameLimit()) != applied_unpaced) ||
+           Settings::values.low_latency_pacing.GetValue() != applied_low_latency;
 }
 
 bool Swapchain::WantsUnpacedPresent(double frame_limit) {
@@ -372,7 +374,8 @@ void Swapchain::SetSurfaceProperties() {
 
     // Select number of images in swap chain, we prefer one buffer in the background to work on
     image_count = capabilities.minImageCount + 1;
-    if (IsFifo() && instance.IsDisplayTimingSupported()) {
+    applied_low_latency = Settings::values.low_latency_pacing.GetValue();
+    if (IsFifo() && instance.IsDisplayTimingSupported() && !applied_low_latency) {
         // Images are queued ahead of the refresh they are meant for: room for one more
         image_count++;
     }

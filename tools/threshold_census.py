@@ -7,6 +7,7 @@ import re
 import sys
 
 DEFAULT_PATHS = [
+    "src/core/heuristics/auto_frame_delay_policy.h",
     "src/core/heuristics/clock_governor_policy.h",
     "src/core/memory/guard_policy.h",
     "src/core/memory/gpu_guard.h",
@@ -18,6 +19,7 @@ DEFAULT_PATHS = [
     "src/video_core/heuristics/blur_target_policy.h",
     "src/video_core/heuristics/downscaled_target_policy.h",
     "src/video_core/heuristics/late_readback_policy.h",
+    "src/video_core/heuristics/low_latency_pacing_policy.h",
     "src/video_core/heuristics/pacing_policy.h",
     "src/video_core/heuristics/resolution_policy.h",
     "src/video_core/heuristics/scale_policy.h",

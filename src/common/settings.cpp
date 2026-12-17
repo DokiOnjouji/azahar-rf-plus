@@ -113,6 +113,7 @@ void LogSettings() {
     log_setting("Renderer_SkipDuplicateFrames", values.use_skip_duplicate_frames.GetValue());
     log_setting("Renderer_UseLimitFramesAheadOfGPU",
                 values.use_limit_frames_ahead_of_gpu.GetValue());
+    log_setting("Renderer_LowLatencyPacing", values.low_latency_pacing.GetValue());
     log_setting("Renderer_PostProcessingShader", values.pp_shader_name.GetValue());
     log_setting("Renderer_ShaderPreset", values.shader_preset.GetValue());
     log_setting("Renderer_FilterMode", values.filter_mode.GetValue());
@@ -241,6 +242,7 @@ void RestoreGlobalState(bool is_powered_on) {
     values.use_vsync.SetGlobal(true);
     values.use_skip_duplicate_frames.SetGlobal(true);
     values.use_limit_frames_ahead_of_gpu.SetGlobal(true);
+    values.low_latency_pacing.SetGlobal(true);
     values.resolution_factor.SetGlobal(true);
     values.bottom_resolution_factor.SetGlobal(true);
     values.dynamic_resolution.SetGlobal(true);

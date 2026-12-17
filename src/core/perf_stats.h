@@ -13,6 +13,7 @@
 #include "common/bit_field.h"
 #include "common/common_types.h"
 #include "common/thread.h"
+#include "core/heuristics/auto_frame_delay_policy.h"
 
 namespace Core {
 
@@ -248,6 +249,10 @@ public:
         return pacing_scale.load(std::memory_order_relaxed);
     }
 
+    void SetPacingActive(bool active) {
+        pacing_active.store(active, std::memory_order_relaxed);
+    }
+
     /**
      * How fast emulated time has been passing lately, relative to real time: 1 when the
      * emulation keeps up, less when it does not. Measured over a second or so in a way that
@@ -282,6 +287,9 @@ private:
 
     /// Factor on the speed limit, see SetPacingScale
     std::atomic<double> pacing_scale{1.0};
+    std::atomic<bool> pacing_active{false};
+    bool low_latency_was_enabled = false;
+    AutoFrameDelayPolicy auto_frame_delay;
 
     // Measuring the speed of the emulation: over stretches of emulated frames that begin and
     // end where the emulation is least behind

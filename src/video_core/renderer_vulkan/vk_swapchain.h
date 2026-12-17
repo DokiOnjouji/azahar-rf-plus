@@ -198,6 +198,7 @@ private:
     /// Whether the speed limit chose the present mode, and which way it was taken then
     bool speed_decides_mode = false;
     bool applied_unpaced = false;
+    bool applied_low_latency = false;
 };
 
 } // namespace Vulkan
