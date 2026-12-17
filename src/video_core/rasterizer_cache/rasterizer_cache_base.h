@@ -524,17 +524,8 @@ private:
     void FollowHalfScaleDepth(SurfaceParams& color_params, SurfaceParams& depth_params,
                               const Common::Rectangle<u32>& viewport, bool reads_depth);
 
-    /// A small buffer that a filter steps through by its texels (NoteTexelStepped), and when
-    struct TexelSteppedBuffer {
-        PAddr addr;
-        u32 width;
-        u32 height;
-        u64 seen;
-    };
-    std::vector<TexelSteppedBuffer> texel_stepped_buffers;
-    /// The most pixels such a buffer has: a picture of the scene made small to be blurred, not
-    /// the scene itself
-    static constexpr u32 MAX_TEXEL_STEPPED_PIXELS = 128 * 256;
+    /// Isolated policy tracking small buffers stepped through by multi-unit filters/bloom pyramids
+    TexelSteppedPolicy texel_stepped_policy;
     /// Whether a filter stepped through the buffer of these parameters by its texels of late
     bool IsTexelStepped(const SurfaceParams& params) const;
 

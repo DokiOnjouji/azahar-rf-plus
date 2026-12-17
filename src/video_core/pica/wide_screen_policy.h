@@ -8,11 +8,13 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <limits>
 #include <string_view>
 #include "common/common_types.h"
 #include "video_core/pica/output_vertex.h"
 #include "video_core/pica/regs_internal.h"
 #include "video_core/pica/shader_setup.h"
+#include "video_core/pica/texture_usage_policy.h"
 #include "video_core/pica_types.h"
 
 namespace Pica {
@@ -67,8 +69,22 @@ public:
         static constexpr f32 SCREEN_PARALLEL_W_TOLERANCE = 1e-3f;
         /// NDC depth spread tolerance for a quad to count as parallel to the screen plane.
         static constexpr f32 SCREEN_PARALLEL_Z_TOLERANCE = 1e-3f;
+        /// Clip-W tolerance around 1.0 identifying a flat (non-perspective) vertex (matches ApplyWide).
+        static constexpr f32 FLAT_W_TOLERANCE = 1e-4f;
         /// Vertex cap for small flat-quad full-screen checks (up to 2 triangles).
         static constexpr u32 MAX_SMALL_DRAW_VERTICES = 6;
+        /// Vertex cap (32 quads of 6 vertices) for multi-quad full-screen flat overlays such as
+        /// Persona Q2's 20-quad (120-vertex) cutscene background blur.
+        static constexpr u32 MAX_MULTI_QUAD_VERTICES = 192;
+        /// Minimum unclamped NDC width and height (out of 2.0) each quad in a multi-quad flat
+        /// overlay must span, distinguishing full-screen offset blurs from batched HUD sprites.
+        static constexpr f32 MULTI_QUAD_MIN_SPAN = 1.90f;
+        /// Minimum clamped NDC reach on all four sides required per quad so offset full-screen
+        /// blur quads remain centered on the viewport (permits up to +/-20% screen-size shifts).
+        static constexpr f32 MULTI_QUAD_CENTER_EDGE = 0.80f;
+        /// Maximum unclamped |NDC| extent per vertex in a multi-quad flat overlay (permits wide
+        /// blur overscan while rejecting oversized 3D geometry).
+        static constexpr f32 MULTI_QUAD_MAX_ABS_NDC = 1.35f;
         /// Draws between periodic widescreen classification logs in profile builds.
         static constexpr u32 STATS_LOG_EVERY = 16384;
     };
@@ -127,7 +143,7 @@ public:
         if (scales == WideScales{}) {
             return;
         }
-        if (std::abs(vertex.pos.w.ToFloat32() - 1.f) < 0.0001f) {
+        if (std::abs(vertex.pos.w.ToFloat32() - 1.f) < Thresholds::FLAT_W_TOLERANCE) {
             vertex.pos.y = f24::FromFloat32(vertex.pos.y.ToFloat32() * scales.flat);
         } else {
             vertex.pos.x = f24::FromFloat32(vertex.pos.x.ToFloat32() * scales.x);
@@ -161,25 +177,205 @@ public:
                z_spread <= Thresholds::SCREEN_PARALLEL_Z_TOLERANCE;
     }
 
+    /// Pure heuristic: returns true when a small flat quad on the whole top screen is an
+    /// untextured, unlit, unconditional color+depth clear quad flush against a viewport corner
+    /// (e.g. clearing a corner scratchpad before rendering bloom/post-process tiles copied out
+    /// at fixed VRAM offsets).
+    [[nodiscard]] static bool IsCornerScratchClearQuad(const RegsInternal& regs,
+                                                       const DrawBox& box) noexcept {
+        if (!regs.lighting.disable) {
+            return false;
+        }
+        const auto& om = regs.framebuffer.output_merger;
+        if (om.depth_test_enable || !om.depth_write_enable || om.alpha_test.enable ||
+            om.stencil_test.enable) {
+            return false;
+        }
+        if (!om.red_enable || !om.green_enable || !om.blue_enable) {
+            return false;
+        }
+        if (om.alphablend_enable) {
+            const auto& blend = om.alpha_blending;
+            if (blend.blend_equation_rgb != FramebufferRegs::BlendEquation::Add ||
+                blend.factor_source_rgb != FramebufferRegs::BlendFactor::One ||
+                blend.factor_dest_rgb != FramebufferRegs::BlendFactor::Zero) {
+                return false;
+            }
+        } else if (om.logic_op != FramebufferRegs::LogicOp::Copy) {
+            return false;
+        }
+        const auto& tc = regs.texturing.main_config;
+        if (tc.texture0_enable || tc.texture1_enable || tc.texture2_enable) {
+            return false;
+        }
+        if (box.min_w > 0.f && (std::abs(box.min_w - 1.f) > Thresholds::FLAT_W_TOLERANCE ||
+                                std::abs(box.max_w - 1.f) > Thresholds::FLAT_W_TOLERANCE)) {
+            return false;
+        }
+        const bool touches_x_edge = box.left <= -Thresholds::FULL_SCREEN_EDGE ||
+                                    box.right >= Thresholds::FULL_SCREEN_EDGE;
+        const bool touches_y_edge = box.bottom <= -Thresholds::FULL_SCREEN_EDGE ||
+                                    box.top >= Thresholds::FULL_SCREEN_EDGE;
+        return touches_x_edge && touches_y_edge;
+    }
+
     /// Pure heuristic: returns true when a draw with a detected perspective projection matrix is
     /// unambiguously a 3D lit mesh rather than a flat 2D HUD/filter/clear quad that merely left a
     /// stale projection matrix in the uniform bank. Keeping `flat == y` on such draws eliminates
-    /// the `|w - 1.0| < 1e-4` cliff in ApplyWide/WidenVertex so animated 3D meshes whose clip-space
-    /// `w` crosses 1.0 (e.g. Mario Golf's 480x400 Toad or shadow-sampling 3D geometry) never spike
-    /// individual vertices horizontally.
+    /// the `|w - 1.0| < FLAT_W_TOLERANCE` cliff in ApplyWide/WidenVertex so animated 3D meshes
+    /// whose clip-space `w` crosses 1.0 (e.g. Mario Golf's 480x400 Toad or shadow-sampling 3D
+    /// geometry) never spike individual vertices horizontally.
     [[nodiscard]] static bool IsLitPerspectiveMesh(const RegsInternal& regs) noexcept {
-        if (regs.lighting.disable) {
+        if (!TextureUsagePolicy::UsesFragmentLighting(regs)) {
             return false;
         }
         const auto& om = regs.framebuffer.output_merger;
         return om.depth_test_enable || om.depth_write_enable;
     }
 
+    /// Pure helper: returns true when `box` represents flat (w == 1) vertices (or has unpopulated
+    /// `min_w == 0` in synthetic tests).
+    [[nodiscard]] static bool IsFlatBox(const DrawBox& box) noexcept {
+        return box.min_w == 0.f ||
+               (std::abs(box.min_w - 1.f) < Thresholds::FLAT_W_TOLERANCE &&
+                std::abs(box.max_w - 1.f) < Thresholds::FLAT_W_TOLERANCE);
+    }
+
+    /// Pure structural pre-filter: returns true when a draw may be a multi-quad full-screen flat
+    /// overlay (e.g. a 2D bokeh/blur pass composed of 2..32 offset full-screen quads) worth
+    /// verifying quad-by-quad. Rejects depth-writing 3D meshes and non-quad draws in O(1).
+    [[nodiscard]] static bool MayBeMultiQuadFullScreenFlat(const RegsInternal& regs) noexcept {
+        using Topology = PipelineRegs::TriangleTopology;
+        const auto& pipeline = regs.pipeline;
+        const u32 count = pipeline.num_vertices;
+        if (pipeline.use_gs != PipelineRegs::UseGS::No ||
+            (pipeline.triangle_topology != Topology::List &&
+             pipeline.triangle_topology != Topology::Shader)) {
+            return false;
+        }
+        if (count <= Thresholds::MAX_SMALL_DRAW_VERTICES ||
+            count > Thresholds::MAX_MULTI_QUAD_VERTICES || (count % 6u) != 0u) {
+            return false;
+        }
+        return !regs.framebuffer.output_merger.depth_write_enable;
+    }
+
+    /// Incremental per-quad validator for multi-quad full-screen flat overlays. Callers shade 6
+    /// vertices per quad and abort on the first failing quad (rejecting batched HUD sprites after
+    /// only 6 vertices).
+    class MultiQuadFlatClassifier {
+    public:
+        void BeginQuad() noexcept {
+            q_min_x = std::numeric_limits<f32>::max();
+            q_max_x = std::numeric_limits<f32>::lowest();
+            q_min_y = std::numeric_limits<f32>::max();
+            q_max_y = std::numeric_limits<f32>::lowest();
+            q_left = 1.f;
+            q_right = -1.f;
+            q_bottom = 1.f;
+            q_top = -1.f;
+            q_valid = true;
+            q_verts = 0;
+        }
+
+        void AddVertex(f32 clip_x, f32 clip_y, f32 clip_z, f32 clip_w) noexcept {
+            ++q_verts;
+            if (!q_valid) {
+                return;
+            }
+            if (!std::isfinite(clip_w) ||
+                std::abs(clip_w - 1.f) >= Thresholds::FLAT_W_TOLERANCE) {
+                q_valid = false;
+                return;
+            }
+            const f32 x = clip_x / clip_w;
+            const f32 y = clip_y / clip_w;
+            const f32 z = clip_z / clip_w;
+            if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) ||
+                std::abs(x) > Thresholds::MULTI_QUAD_MAX_ABS_NDC ||
+                std::abs(y) > Thresholds::MULTI_QUAD_MAX_ABS_NDC) {
+                q_valid = false;
+                return;
+            }
+            q_min_x = std::min(q_min_x, x);
+            q_max_x = std::max(q_max_x, x);
+            q_min_y = std::min(q_min_y, y);
+            q_max_y = std::max(q_max_y, y);
+            const f32 cx = std::clamp(x, -1.f, 1.f);
+            const f32 cy = std::clamp(y, -1.f, 1.f);
+            q_left = std::min(q_left, cx);
+            q_right = std::max(q_right, cx);
+            q_bottom = std::min(q_bottom, cy);
+            q_top = std::max(q_top, cy);
+        }
+
+        [[nodiscard]] bool FinishQuad() noexcept {
+            if (!q_valid || q_verts != 6u) {
+                return false;
+            }
+            // Off-viewport edge-feathering skirt quads (zero visible area inside [-1, 1], e.g.
+            // Persona Q2's 10-pixel alpha=0 framing strips around each full-screen blur quad) are
+            // accepted without contributing to viewport coverage.
+            if (q_max_x <= -1.f || q_min_x >= 1.f || q_max_y <= -1.f || q_min_y >= 1.f) {
+                return true;
+            }
+            if ((q_max_x - q_min_x) < Thresholds::MULTI_QUAD_MIN_SPAN ||
+                (q_max_y - q_min_y) < Thresholds::MULTI_QUAD_MIN_SPAN) {
+                return false;
+            }
+            if (q_left > -Thresholds::MULTI_QUAD_CENTER_EDGE ||
+                q_right < Thresholds::MULTI_QUAD_CENTER_EDGE ||
+                q_bottom > -Thresholds::MULTI_QUAD_CENTER_EDGE ||
+                q_top < Thresholds::MULTI_QUAD_CENTER_EDGE) {
+                return false;
+            }
+            u_left = std::min(u_left, q_left);
+            u_right = std::max(u_right, q_right);
+            u_bottom = std::min(u_bottom, q_bottom);
+            u_top = std::max(u_top, q_top);
+            ++quads;
+            return true;
+        }
+
+        [[nodiscard]] bool CoversViewport() const noexcept {
+            return quads >= 2u && u_left <= -Thresholds::FULL_SCREEN_EDGE &&
+                   u_right >= Thresholds::FULL_SCREEN_EDGE &&
+                   u_bottom <= -Thresholds::FULL_SCREEN_EDGE &&
+                   u_top >= Thresholds::FULL_SCREEN_EDGE;
+        }
+
+    private:
+        f32 q_min_x{};
+        f32 q_max_x{};
+        f32 q_min_y{};
+        f32 q_max_y{};
+        f32 q_left{1.f};
+        f32 q_right{-1.f};
+        f32 q_bottom{1.f};
+        f32 q_top{-1.f};
+        bool q_valid{false};
+        u32 q_verts{};
+
+        f32 u_left{1.f};
+        f32 u_right{-1.f};
+        f32 u_bottom{1.f};
+        f32 u_top{-1.f};
+        u32 quads{};
+    };
+
+    struct DefaultNoMultiQuad {
+        constexpr bool operator()() const noexcept {
+            return false;
+        }
+    };
+
     /// Decides scales for the draw about to be issued. Templated callbacks avoid virtual/heap cost.
-    template <typename TakesGpuPictureFn, typename SmallDrawBoxFn>
+    template <typename TakesGpuPictureFn, typename SmallDrawBoxFn,
+              typename MultiQuadFlatFn = DefaultNoMultiQuad>
     [[nodiscard]] WideScales Decide(const RegsInternal& regs, const ShaderSetup& vs_setup,
                                     TakesGpuPictureFn&& takes_gpu_picture,
-                                    SmallDrawBoxFn&& small_draw_box) {
+                                    SmallDrawBoxFn&& small_draw_box,
+                                    MultiQuadFlatFn&& is_multi_quad_full_screen_flat = {}) {
         WideScales out;
         const f32 current_factor = factor.load(std::memory_order_relaxed);
         draws_wide = current_factor != 1.f && enabled;
@@ -207,6 +403,7 @@ public:
             out.y = current_factor;
         }
 
+        bool full_screen_flat_verified = false;
         const bool whole_top_screen = half_width == 120.f && half_height == 200.f &&
                                       rasterizer.viewport_corner.x == 0 &&
                                       rasterizer.viewport_corner.y == 0;
@@ -228,10 +425,13 @@ public:
                 DrawBox box{};
                 if (small_draw_box(box)) {
                     bool full_screen_flat = false;
-                    if (need_flat_check && box.bottom <= -Thresholds::FULL_SCREEN_EDGE &&
-                        box.top >= Thresholds::FULL_SCREEN_EDGE) {
+                    if (need_flat_check &&
+                        ((box.bottom <= -Thresholds::FULL_SCREEN_EDGE &&
+                          box.top >= Thresholds::FULL_SCREEN_EDGE) ||
+                         IsCornerScratchClearQuad(regs, box))) {
                         out.flat = 1.f;
                         full_screen_flat = true;
+                        full_screen_flat_verified = IsFlatBox(box);
                         NoteFullScreenFlat();
                     }
                     if (need_perspective_check && IsFullScreenPerspectiveOverlay(regs, box)) {
@@ -242,9 +442,15 @@ public:
                         }
                     }
                 }
+            } else if (need_flat_check && MayBeMultiQuadFullScreenFlat(regs) &&
+                       is_multi_quad_full_screen_flat()) {
+                out.flat = 1.f;
+                full_screen_flat_verified = true;
+                NoteFullScreenFlat();
             }
         }
-        if (out.x == 1.f && out.y != 1.f && out.flat != out.y && IsLitPerspectiveMesh(regs)) {
+        if (out.x == 1.f && out.y != 1.f && out.flat != out.y && !full_screen_flat_verified &&
+            IsLitPerspectiveMesh(regs)) {
             out.flat = out.y;
         }
         NoteDecision(current_factor, out);

@@ -1260,4 +1260,178 @@ TEST_CASE("SubpixelCullPolicy culls flat 2D triangles missing 1x pixel centers a
     }
 }
 
+TEST_CASE("MultiUnitFilterDetector identifies blur taps and bloom pyramid combines",
+          "[video_core]") {
+    using VideoCore::MultiUnitFilterDetector;
+    auto make_quad = [](PAddr addr, u32 w, u32 h, f32 u0, f32 v0, f32 u1, f32 v1,
+                        bool linear = true) {
+        MultiUnitFilterDetector::UnitInfo u{};
+        u.enabled = true;
+        u.is_2d = true;
+        u.linear_filter = linear;
+        u.addr = addr;
+        u.width = w;
+        u.height = h;
+        u.format = 0;
+        u.tx = {u0, u1, u0, u1, u0, u1};
+        u.ty = {v0, v0, v1, v0, v1, v1};
+        return u;
+    };
+
+    SECTION("Axis-aligned and rotated/diagonal multi-tap blur draws match") {
+        MultiUnitFilterDetector::Draw axis{};
+        axis.count = 6;
+        axis.units[0] = make_quad(0x18422000, 32, 64, 0.f, 0.f, 32.f, 64.f);
+        axis.units[1] = make_quad(0x18422000, 32, 64, 1.f, 0.f, 33.f, 64.f);
+        CHECK(MultiUnitFilterDetector::DetectUnits(axis) == 0b011u);
+
+        MultiUnitFilterDetector::Draw diag1{};
+        diag1.count = 6;
+        diag1.units[0] = make_quad(0x18422000, 16, 32, 0.f, 0.f, 15.f, 25.f);
+        diag1.units[1] = make_quad(0x18422000, 16, 32, 0.5f, -1.5f, 15.5f, 23.5f);
+        diag1.units[2] = make_quad(0x18422000, 16, 32, -0.5f, 1.5f, 14.5f, 26.5f);
+        CHECK(MultiUnitFilterDetector::DetectUnits(diag1) == 0b111u);
+
+        MultiUnitFilterDetector::Draw diag2{};
+        diag2.count = 6;
+        diag2.units[0] = make_quad(0x18422000, 16, 32, 1.5f, 0.5f, 16.5f, 25.5f);
+        diag2.units[1] = make_quad(0x18422000, 16, 32, -1.5f, -0.5f, 13.5f, 24.5f);
+        CHECK(MultiUnitFilterDetector::DetectUnits(diag2) == 0b011u);
+    }
+
+    SECTION("Multi-level bloom pyramid atlas combine matches (Fire Emblem draw 156)") {
+        MultiUnitFilterDetector::Draw pyramid{};
+        pyramid.count = 6;
+        pyramid.units[0] = make_quad(0x18412000, 128, 128, 0.f, 0.f, 60.f, 100.f);
+        pyramid.units[1] = make_quad(0x18412000, 128, 128, 64.f, 0.f, 94.f, 50.f);
+        pyramid.units[2] = make_quad(0x18412000, 128, 128, 96.f, 0.f, 111.f, 25.f);
+        CHECK(MultiUnitFilterDetector::DetectUnits(pyramid) == 0b111u);
+    }
+
+    SECTION("Rejection guards exclude unrelated multi-unit draws") {
+        MultiUnitFilterDetector::Draw nearest{};
+        nearest.count = 6;
+        nearest.units[0] = make_quad(0x18412000, 128, 128, 0.f, 0.f, 60.f, 100.f, false);
+        nearest.units[1] = make_quad(0x18412000, 128, 128, 64.f, 0.f, 94.f, 50.f, false);
+        CHECK(MultiUnitFilterDetector::DetectUnits(nearest) == 0u);
+
+        MultiUnitFilterDetector::Draw far_apart{};
+        far_apart.count = 6;
+        far_apart.units[0] = make_quad(0x18412000, 128, 128, 0.f, 0.f, 32.f, 32.f);
+        far_apart.units[1] = make_quad(0x18412000, 128, 128, 32.f, 0.f, 64.f, 32.f);
+        CHECK(MultiUnitFilterDetector::DetectUnits(far_apart) == 0u);
+
+        MultiUnitFilterDetector::Draw full_scene{};
+        full_scene.count = 6;
+        full_scene.units[0] = make_quad(0x18368000, 256, 512, 0.f, 0.f, 240.f, 400.f);
+        full_scene.units[1] = make_quad(0x18368000, 256, 512, 1.f, 0.f, 241.f, 400.f);
+        CHECK(MultiUnitFilterDetector::DetectUnits(full_scene) == 0u);
+
+        MultiUnitFilterDetector::Draw diff_addr{};
+        diff_addr.count = 6;
+        diff_addr.units[0] = make_quad(0x18412000, 128, 128, 0.f, 0.f, 60.f, 100.f);
+        diff_addr.units[1] = make_quad(0x18422000, 128, 128, 64.f, 0.f, 94.f, 50.f);
+        CHECK(MultiUnitFilterDetector::CandidateUnits(diff_addr) == 0u);
+        CHECK(MultiUnitFilterDetector::DetectUnits(diff_addr) == 0u);
+
+        MultiUnitFilterDetector::Draw skewed{};
+        skewed.count = 6;
+        skewed.units[0] = make_quad(0x18412000, 128, 128, 0.f, 0.f, 60.f, 100.f);
+        skewed.units[1] = make_quad(0x18412000, 128, 128, 64.f, 0.f, 94.f, 100.f);
+        CHECK(MultiUnitFilterDetector::CandidateUnits(skewed) == 0b011u);
+        CHECK(MultiUnitFilterDetector::DetectUnits(skewed) == 0u);
+    }
+}
+
+TEST_CASE("TexelSteppedPolicy tracks small filter targets, expires, evicts LRU, and opts out on depth",
+          "[video_core]") {
+    using VideoCore::TexelSteppedPolicy;
+    TexelSteppedPolicy policy;
+
+    auto make_copy_req = [](PAddr addr, u32 w, u32 h, u64 frame) {
+        return TexelSteppedPolicy::TextureCopyRequest{
+            .dst_addr = addr,
+            .dst_width = w,
+            .dst_height = h,
+            .src_is_native = false,
+            .dst_is_tiled = true,
+            .dst_levels = 1,
+            .output_gap = 0,
+            .frame = frame,
+        };
+    };
+
+    SECTION("Positive tracking, texture copy downscale decision, and rejection guards") {
+        CHECK(policy.Empty());
+        CHECK(policy.NoteBuffer(0x18412000, 128, 128, 10));
+        // Refreshing an existing entry updates timestamp without claiming a new insertion.
+        CHECK_FALSE(policy.NoteBuffer(0x18412000, 128, 128, 12));
+        CHECK(policy.Count() == 1);
+        CHECK(policy.IsTracked(0x18412000, 128, 128, 12));
+
+        const auto valid = make_copy_req(0x18412000, 128, 128, 12);
+        CHECK(policy.ShouldDownscaleTextureCopy(valid));
+
+        auto native_src = valid;
+        native_src.src_is_native = true;
+        CHECK_FALSE(policy.ShouldDownscaleTextureCopy(native_src));
+
+        auto linear_dst = valid;
+        linear_dst.dst_is_tiled = false;
+        CHECK_FALSE(policy.ShouldDownscaleTextureCopy(linear_dst));
+
+        auto multi_level = valid;
+        multi_level.dst_levels = 2;
+        CHECK_FALSE(policy.ShouldDownscaleTextureCopy(multi_level));
+
+        auto gapped = valid;
+        gapped.output_gap = 64;
+        CHECK_FALSE(policy.ShouldDownscaleTextureCopy(gapped));
+
+        // Oversized or degenerate buffers are never accepted.
+        CHECK_FALSE(policy.NoteBuffer(0x18000000, 240, 400, 12));
+        CHECK_FALSE(policy.NoteBuffer(0x18420000, 0, 128, 12));
+        CHECK_FALSE(policy.NoteBuffer(0, 128, 128, 12));
+        CHECK(policy.Count() == 1);
+    }
+
+    SECTION("Depth opt-out disables downscaling until evicted or reset") {
+        CHECK(policy.NoteBuffer(0x18412000, 128, 128, 10));
+        CHECK(policy.ShouldDownscaleTextureCopy(make_copy_req(0x18412000, 128, 128, 10)));
+
+        policy.NoteDepthUse(0x18412000, 128, 128, 11);
+        CHECK_FALSE(policy.IsTracked(0x18412000, 128, 128, 11));
+        CHECK_FALSE(policy.ShouldDownscaleTextureCopy(make_copy_req(0x18412000, 128, 128, 11)));
+
+        // Re-observing a filter draw does not undo the depth opt-out on the same entry.
+        CHECK_FALSE(policy.NoteBuffer(0x18412000, 128, 128, 12));
+        CHECK_FALSE(policy.IsTracked(0x18412000, 128, 128, 12));
+    }
+
+    SECTION("VBlank expiry, LRU eviction at capacity, and Reset") {
+        constexpr u64 ttl = TexelSteppedPolicy::Thresholds::BUFFER_MEMORY_VBLANKS;
+        CHECK(policy.NoteBuffer(0x18412000, 128, 128, 100));
+        CHECK(policy.IsTracked(0x18412000, 128, 128, 100 + ttl));
+        CHECK_FALSE(policy.IsTracked(0x18412000, 128, 128, 100 + ttl + 1));
+
+        policy.Reset();
+        CHECK(policy.Empty());
+        CHECK_FALSE(policy.IsTracked(0x18412000, 128, 128, 100));
+
+        // Fill past MAX_TRACKED_BUFFERS and confirm oldest-seen entry is evicted.
+        constexpr std::size_t cap = TexelSteppedPolicy::Thresholds::MAX_TRACKED_BUFFERS;
+        for (std::size_t i = 0; i < cap; ++i) {
+            CHECK(policy.NoteBuffer(static_cast<PAddr>(0x18400000 + i * 0x1000), 64, 64, 10 + i));
+        }
+        CHECK(policy.Count() == cap);
+        // Refresh entry 0 so entry 1 becomes the least recently seen.
+        CHECK_FALSE(policy.NoteBuffer(0x18400000, 64, 64, 10 + cap));
+        CHECK(policy.NoteBuffer(0x18500000, 64, 64, 11 + cap));
+        CHECK(policy.Count() == cap);
+        CHECK(policy.IsTracked(0x18400000, 64, 64, 11 + cap));
+        CHECK_FALSE(policy.IsTracked(0x18401000, 64, 64, 11 + cap));
+        CHECK(policy.IsTracked(0x18500000, 64, 64, 11 + cap));
+    }
+}
+
 } // namespace

@@ -39,8 +39,8 @@
 #include "video_core/pica/output_vertex.h"
 #include "video_core/pica/pica_core.h"
 #include "video_core/pica/pica_core_internal.h"
-#include "video_core/pica/used_of_light.h"
 #include "video_core/pica/texture_usage_policy.h"
+#include "video_core/pica/used_of_light.h"
 #include "video_core/pica/vertex_loader.h"
 #include "video_core/pica/viewport_cover_policy.h"
 #include "video_core/rasterizer_interface.h"
@@ -243,6 +243,52 @@ bool PicaCore::SmallDrawBox(bool is_indexed, DrawBox& box, bool apply_wide) {
     }
     box = DrawBox{left, right, bottom, top, max_abs_ndc, min_w, max_w, min_z, max_z};
     return true;
+}
+
+bool PicaCore::IsMultiQuadFullScreenFlat(bool is_indexed) {
+    if (!primitive_assembler.IsEmpty() ||
+        !WideScreenPolicy::MayBeMultiQuadFullScreenFlat(regs.internal)) {
+        return false;
+    }
+    const auto& pipeline = regs.internal.pipeline;
+    const u32 count = pipeline.num_vertices;
+    const PAddr base_address = pipeline.vertex_attributes.GetPhysicalBaseAddress();
+    const auto& index_info = pipeline.index_array;
+    const u8* index_address_8 = memory.GpuRead(
+        base_address + index_info.offset, count * (index_info.format != 0 ? 2 : 1));
+    if (is_indexed && index_address_8 == nullptr) {
+        return false;
+    }
+    const u16* index_address_16 = reinterpret_cast<const u16*>(index_address_8);
+    const bool index_u16 = index_info.format != 0;
+
+    const VertexLoader loader(memory, pipeline);
+    ShaderUnit shader_unit;
+    ShaderEngine& engine = EngineForFewVertices();
+    WideScreenPolicy::MultiQuadFlatClassifier classifier;
+
+    for (u32 quad_start = 0; quad_start < count; quad_start += 6u) {
+        classifier.BeginQuad();
+        for (u32 i = 0; i < 6u; ++i) {
+            const u32 index = quad_start + i;
+            const u32 vertex = is_indexed
+                                   ? (index_u16 ? index_address_16[index] : index_address_8[index])
+                                   : (index + pipeline.vertex_offset);
+            AttributeBuffer input;
+            loader.LoadVertex(base_address, index, vertex, input, input_default_attributes);
+            shader_unit.LoadInput(regs.internal.vs, input);
+            engine.Run(vs_setup, shader_unit);
+            AttributeBuffer output;
+            shader_unit.WriteOutput(regs.internal.vs, output);
+            const OutputVertex shaded{regs.internal.rasterizer, output};
+            classifier.AddVertex(shaded.pos.x.ToFloat32(), shaded.pos.y.ToFloat32(),
+                                 shaded.pos.z.ToFloat32(), shaded.pos.w.ToFloat32());
+        }
+        if (!classifier.FinishQuad()) {
+            return false;
+        }
+    }
+    return classifier.CoversViewport();
 }
 
 bool PicaCore::CoversViewport(bool is_indexed, bool* exactly) {
@@ -1185,7 +1231,8 @@ u32 PicaCore::OwnPixelUnitsOfDraw(bool is_indexed) {
     u32 units = 0;
     for (u32 unit = 0; unit < textures.size(); unit++) {
         const auto& texture = textures[unit];
-        if (((sampled_units >> unit) & 1u) == 0 || texture.config.GetPhysicalAddress() != color_address) {
+        if (((sampled_units >> unit) & 1u) == 0 ||
+            texture.config.GetPhysicalAddress() != color_address) {
             continue;
         }
         if ((unit == 0 && texture.config.type != TexturingRegs::TextureConfig::Texture2D) ||
@@ -1272,31 +1319,30 @@ u32 PicaCore::TexelStepUnitsOfDraw(bool is_indexed) {
         count > 6) {
         return 0;
     }
-    // The units that take one texture between them, as a 2D image
+    // Pre-check that at least two units share the same small 2D texture before shading vertices.
+    const u32 sampled_units = TextureUsagePolicy::SampledUnits(regs.internal);
     const auto textures = texturing.GetTextures();
-    const auto same_texture = [&textures](u32 a, u32 b) {
-        const auto& one = textures[a];
-        const auto& other = textures[b];
-        return one.enabled && other.enabled &&
-               (a != 0 || one.config.type == TexturingRegs::TextureConfig::Texture2D) &&
-               one.config.GetPhysicalAddress() == other.config.GetPhysicalAddress() &&
-               one.config.width == other.config.width &&
-               one.config.height == other.config.height && one.format == other.format;
-    };
-    u32 units = 0;
-    for (u32 a = 0; a < textures.size(); a++) {
-        for (u32 b = a + 1; b < textures.size(); b++) {
-            if (same_texture(a, b)) {
-                units |= (1u << a) | (1u << b);
-            }
-        }
+    using Filter = TexturingRegs::TextureConfig::TextureFilter;
+    VideoCore::MultiUnitFilterDetector::Draw filter_draw{};
+    filter_draw.count = count;
+    for (u32 u = 0; u < textures.size(); ++u) {
+        const auto& tex = textures[u];
+        auto& info = filter_draw.units[u];
+        info.enabled = ((sampled_units >> u) & 1u) != 0;
+        info.is_2d = tex.config.type == TexturingRegs::TextureConfig::Texture2D;
+        info.linear_filter =
+            tex.config.min_filter == Filter::Linear && tex.config.mag_filter == Filter::Linear;
+        info.addr = tex.config.GetPhysicalAddress();
+        info.width = tex.config.width;
+        info.height = tex.config.height;
+        info.format = static_cast<u32>(tex.format);
     }
-    if (units == 0) {
+    const u32 candidate_units = VideoCore::MultiUnitFilterDetector::CandidateUnits(filter_draw);
+    if (candidate_units == 0) {
         return 0;
     }
 
-    // Where each vertex takes each of them, in texels, all vertices at one distance: what lies
-    // between two units' places at the vertices lies between them at every pixel
+    // Where each vertex takes each of them, in texels, all vertices at one distance.
     const PAddr base_address = pipeline.vertex_attributes.GetPhysicalBaseAddress();
     const auto& index_info = pipeline.index_array;
     const u8* index_address_8 = memory.GpuRead(
@@ -1309,7 +1355,6 @@ u32 PicaCore::TexelStepUnitsOfDraw(bool is_indexed) {
     const VertexLoader loader(memory, pipeline);
     ShaderUnit shader_unit;
     ShaderEngine& engine = EngineForFewVertices();
-    std::array<std::array<std::array<f32, 2>, 6>, 3> texel{};
     f32 first_w = 0.f;
     for (u32 index = 0; index < count; ++index) {
         const u32 vertex = is_indexed
@@ -1332,48 +1377,21 @@ u32 PicaCore::TexelStepUnitsOfDraw(bool is_indexed) {
             return 0;
         }
         for (u32 unit = 0; unit < textures.size(); unit++) {
-            if (((units >> unit) & 1) == 0) {
+            if (((candidate_units >> unit) & 1) == 0) {
                 continue;
             }
             const auto& coordinate = unit == 0 ? shaded.tc0
                                      : (unit == 1 || texturing.main_config.texture2_use_coord1 != 0)
                                          ? shaded.tc1
                                          : shaded.tc2;
-            texel[unit][index] = {
-                coordinate.x.ToFloat32() * static_cast<f32>(textures[unit].config.width),
-                coordinate.y.ToFloat32() * static_cast<f32>(textures[unit].config.height)};
+            filter_draw.units[unit].tx[index] =
+                coordinate.x.ToFloat32() * static_cast<f32>(textures[unit].config.width);
+            filter_draw.units[unit].ty[index] =
+                coordinate.y.ToFloat32() * static_cast<f32>(textures[unit].config.height);
         }
     }
 
-    // Two units whose places are the same distance apart at every vertex, about a texel along
-    // one way and none along the other: one tap of a filter and the next
-    constexpr f32 TOLERANCE = 1.f / 16.f;
-    constexpr f32 LEAST_STEP = 0.5f;
-    constexpr f32 MOST_STEP = 2.5f;
-    u32 stepping = 0;
-    for (u32 a = 0; a < textures.size(); a++) {
-        for (u32 b = a + 1; b < textures.size(); b++) {
-            if (!same_texture(a, b)) {
-                continue;
-            }
-            const f32 step_x = texel[b][0][0] - texel[a][0][0];
-            const f32 step_y = texel[b][0][1] - texel[a][0][1];
-            bool constant = std::isfinite(step_x) && std::isfinite(step_y);
-            for (u32 index = 1; index < count && constant; ++index) {
-                constant =
-                    std::abs(texel[b][index][0] - texel[a][index][0] - step_x) <= TOLERANCE &&
-                    std::abs(texel[b][index][1] - texel[a][index][1] - step_y) <= TOLERANCE;
-            }
-            const auto is_step = [](f32 along, f32 across) {
-                return std::abs(along) >= LEAST_STEP && std::abs(along) <= MOST_STEP &&
-                       std::abs(across) <= TOLERANCE;
-            };
-            if (constant && (is_step(step_x, step_y) || is_step(step_y, step_x))) {
-                stepping |= (1u << a) | (1u << b);
-            }
-        }
-    }
-    return stepping;
+    return VideoCore::MultiUnitFilterDetector::DetectUnits(filter_draw);
 }
 
 u32 PicaCore::MultiDrawTexelStepUnits(bool is_indexed) {

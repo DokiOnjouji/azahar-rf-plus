@@ -138,6 +138,72 @@ public:
         }
         return ((SampledUnits(regs) >> unit) & 1u) != 0;
     }
+
+    /// Returns true when fragment lighting is hardware-enabled AND at least one active TEV
+    /// combiner operand actually reads PrimaryFragmentColor or SecondaryFragmentColor.
+    /// Draws that leave `lighting.disable == 0` stale from an earlier 3D pass while combining
+    /// only PrimaryColor / Texture / Constant have zero lighting effect on PICA200 hardware.
+    [[nodiscard]] static bool UsesFragmentLighting(const RegsInternal& regs) noexcept {
+        if (regs.lighting.disable) {
+            return false;
+        }
+
+        using Stage = TexturingRegs::TevStageConfig;
+        using Source = Stage::Source;
+        using Operation = Stage::Operation;
+
+        const auto operand_count = [](Operation op) -> u32 {
+            switch (op) {
+            case Operation::Replace:
+                return 1;
+            case Operation::Modulate:
+            case Operation::Add:
+            case Operation::AddSigned:
+            case Operation::Subtract:
+            case Operation::Dot3_RGB:
+            case Operation::Dot3_RGBA:
+                return 2;
+            case Operation::Lerp:
+            case Operation::MultiplyThenAdd:
+            case Operation::AddThenMultiply:
+            default:
+                return 3;
+            }
+        };
+
+        const auto is_light_source = [](Source src) noexcept {
+            return src == Source::PrimaryFragmentColor || src == Source::SecondaryFragmentColor;
+        };
+
+        const auto stages = regs.texturing.GetTevStages();
+        for (u32 stage_index = 0; stage_index < stages.size(); ++stage_index) {
+            const auto& stage = stages[stage_index];
+            const auto resolve_color = [&](Source src) noexcept {
+                return (stage_index == 0 && src == Source::Previous) ? stage.color_source3.Value()
+                                                                     : src;
+            };
+            const auto resolve_alpha = [&](Source src) noexcept {
+                return (stage_index == 0 && src == Source::Previous) ? stage.alpha_source3.Value()
+                                                                     : src;
+            };
+
+            const u32 c_ops = operand_count(stage.color_op.Value());
+            if (is_light_source(resolve_color(stage.color_source1.Value())) ||
+                (c_ops >= 2 && is_light_source(resolve_color(stage.color_source2.Value()))) ||
+                (c_ops >= 3 && is_light_source(resolve_color(stage.color_source3.Value())))) {
+                return true;
+            }
+
+            const u32 a_ops = operand_count(stage.alpha_op.Value());
+            if (is_light_source(resolve_alpha(stage.alpha_source1.Value())) ||
+                (a_ops >= 2 && is_light_source(resolve_alpha(stage.alpha_source2.Value()))) ||
+                (a_ops >= 3 && is_light_source(resolve_alpha(stage.alpha_source3.Value())))) {
+                return true;
+            }
+        }
+
+        return false;
+    }
 };
 
 } // namespace Pica
