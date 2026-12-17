@@ -318,16 +318,69 @@ bool RasterizerCache<T>::AccelerateTextureCopy(const Pica::DisplayTransferConfig
     src_params.size = ((src_params.height - 1) * src_params.stride) + src_params.width;
     src_params.end = src_params.addr + src_params.size;
 
-    const auto [src_surface_id, src_subrect] = GetTexCopySurface(src_params);
+    std::optional<SurfaceParams::SplitTiledTexCopy> split_copy;
+    auto [src_surface_id, src_subrect] = GetTexCopySurface(src_params);
+    if (!src_surface_id && input_gap == 0 && output_gap == 0) {
+        const SurfaceInterval copy_interval{src_params.addr, src_params.end};
+        auto match_scale = Common::ResolutionScale::FromSteps(0);
+        u8 match_sample_count = 0;
+        bool match_valid = false;
+        SurfaceInterval match_interval{};
+        ForEachSurfaceInRegion(src_params.addr, src_params.size,
+                               [&](SurfaceId surface_id, Surface& surface) {
+                                   const auto candidate =
+                                       surface.TrySplitTiledTexCopy(src_params.addr, copy_size);
+                                   if (!candidate) {
+                                       return;
+                                   }
+                                   const bool is_valid = surface.IsRegionValid(copy_interval);
+                                   const SurfaceInterval interval = surface.GetInterval();
+                                   auto update = [&] {
+                                       src_surface_id = surface_id;
+                                       split_copy = candidate;
+                                       match_scale = surface.res_scale;
+                                       match_sample_count = surface.sample_count;
+                                       match_valid = is_valid;
+                                       match_interval = interval;
+                                   };
+                                   if (!src_surface_id || surface.res_scale > match_scale) {
+                                       update();
+                                       return;
+                                   }
+                                   if (surface.res_scale < match_scale) {
+                                       return;
+                                   }
+                                   if (surface.sample_count > match_sample_count) {
+                                       update();
+                                       return;
+                                   }
+                                   if (surface.sample_count < match_sample_count) {
+                                       return;
+                                   }
+                                   if (is_valid && !match_valid) {
+                                       update();
+                                       return;
+                                   }
+                                   if (is_valid != match_valid) {
+                                       return;
+                                   }
+                                   if (boost::icl::length(interval) >
+                                       boost::icl::length(match_interval)) {
+                                       update();
+                                   }
+                               });
+        if (src_surface_id) {
+            ValidateSurface(src_surface_id, src_params.addr, src_params.size);
+        }
+    }
     if (!src_surface_id) {
         return false;
     }
 
     const SurfaceParams src_info = slot_surfaces[src_surface_id];
-    const Common::Rectangle<u32> src_rect = src_info.Scaling().Rect(src_subrect);
     NoteFullSizeUse(src_info);
-    const u32 copy_width = src_subrect.GetWidth();
-    const u32 copy_height = src_subrect.GetHeight();
+    const u32 copy_width = split_copy ? split_copy->copy_width : src_subrect.GetWidth();
+    const u32 copy_height = split_copy ? split_copy->copy_height : src_subrect.GetHeight();
     if (output_gap != 0 &&
         (output_width != src_info.BytesInPixels(copy_width) * (src_info.is_tiled ? 8 : 1) ||
          output_gap % src_info.BytesInPixels(src_info.is_tiled ? 64 : 1) != 0)) {
@@ -340,6 +393,9 @@ bool RasterizerCache<T>::AccelerateTextureCopy(const Pica::DisplayTransferConfig
     dst_params.stride =
         dst_params.width + src_info.PixelsInBytes(src_info.is_tiled ? output_gap / 8 : output_gap);
     dst_params.height = copy_height;
+    if (split_copy) {
+        dst_params.levels = 1;
+    }
     dst_params.res_scale = src_info.res_scale;
     dst_params.UpdateParams();
 
@@ -446,29 +502,62 @@ bool RasterizerCache<T>::AccelerateTextureCopy(const Pica::DisplayTransferConfig
         return false;
     }
 
-    if (src_surface.Scaling() == dst_surface.Scaling() && !HasSameSize(src_rect, dst_rect)) {
-        const TextureBlit texture_blit = {
-            .src_level = src_surface.LevelOf(src_params.addr),
-            .dst_level = dst_surface.LevelOf(dst_params.addr),
-            .src_rect = src_rect,
-            .dst_rect = dst_rect,
-        };
-        runtime.BlitTextures(src_surface, dst_surface, texture_blit);
-    } else if (src_rect.GetWidth() != dst_rect.GetWidth()) {
-        LOG_ERROR(
-            HW_GPU,
-            "Surface source and destination width mismatch, skipping... src_width={}, dst_width={}",
-            src_rect.GetWidth(), dst_rect.GetHeight());
-        return false;
+    const u32 src_level = split_copy ? split_copy->level : src_surface.LevelOf(src_params.addr);
+    const u32 dst_level = dst_surface.LevelOf(dst_params.addr);
+    const auto emit_rect = [&](const Common::Rectangle<u32>& src_r,
+                               const Common::Rectangle<u32>& dst_r) -> bool {
+        if (src_surface.Scaling() == dst_surface.Scaling() && !HasSameSize(src_r, dst_r)) {
+            const TextureBlit texture_blit = {
+                .src_level = src_level,
+                .dst_level = dst_level,
+                .src_rect = src_r,
+                .dst_rect = dst_r,
+            };
+            runtime.BlitTextures(src_surface, dst_surface, texture_blit);
+        } else if (src_r.GetWidth() != dst_r.GetWidth()) {
+            LOG_ERROR(HW_GPU,
+                      "Surface source and destination width mismatch, skipping... src_width={}, "
+                      "dst_width={}",
+                      src_r.GetWidth(), dst_r.GetHeight());
+            return false;
+        } else {
+            const TextureCopy texture_copy = {
+                .src_level = src_level,
+                .dst_level = dst_level,
+                .src_offset = {src_r.left, src_r.bottom},
+                .dst_offset = {dst_r.left, dst_r.bottom},
+                .extent = {src_r.GetWidth(), src_r.GetHeight()},
+            };
+            runtime.CopyTextures(src_surface, dst_surface, texture_copy);
+        }
+        return true;
+    };
+
+    if (split_copy) {
+        const Common::Rectangle<u32> dst_unscaled = dst_surface.GetSubRect(dst_params);
+        const u32 left_w = split_copy->dst_left_width;
+        const Common::Rectangle<u32> src_left =
+            src_surface.Scaling().Rect(split_copy->src_left_strip);
+        const Common::Rectangle<u32> src_right =
+            src_surface.Scaling().Rect(split_copy->src_right_strip);
+        const Common::Rectangle<u32> dst_left = dst_surface.Scaling().Rect(
+            {dst_unscaled.left, dst_unscaled.top, dst_unscaled.left + left_w, dst_unscaled.bottom});
+        const Common::Rectangle<u32> dst_right = dst_surface.Scaling().Rect(
+            {dst_unscaled.left + left_w, dst_unscaled.top, dst_unscaled.right,
+             dst_unscaled.bottom});
+        const bool same_scale = src_surface.Scaling() == dst_surface.Scaling();
+        const bool ok_left = same_scale || HasSameSize(src_left, dst_left);
+        const bool ok_right = same_scale || HasSameSize(src_right, dst_right);
+        if (!ok_left || !ok_right || src_surface.sample_count != dst_surface.sample_count) {
+            return false;
+        }
+        emit_rect(src_left, dst_left);
+        emit_rect(src_right, dst_right);
     } else {
-        const TextureCopy texture_copy = {
-            .src_level = src_surface.LevelOf(src_params.addr),
-            .dst_level = dst_surface.LevelOf(dst_params.addr),
-            .src_offset = {src_rect.left, src_rect.bottom},
-            .dst_offset = {dst_rect.left, dst_rect.bottom},
-            .extent = {src_rect.GetWidth(), src_rect.GetHeight()},
-        };
-        runtime.CopyTextures(src_surface, dst_surface, texture_copy);
+        const Common::Rectangle<u32> src_rect = src_info.Scaling().Rect(src_subrect);
+        if (!emit_rect(src_rect, dst_rect)) {
+            return false;
+        }
     }
 
     if (rows_only) {

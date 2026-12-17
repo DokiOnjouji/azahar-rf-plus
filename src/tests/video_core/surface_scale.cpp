@@ -4,7 +4,9 @@
 
 #include <catch2/catch_test_macros.hpp>
 #include "common/color.h"
+#include "video_core/rasterizer_cache/surface_params.h"
 #include "video_core/rasterizer_cache/surface_scale.h"
+#include "video_core/rasterizer_cache/utils.h"
 
 using Common::ResolutionScale;
 using VideoCore::SurfaceScale;
@@ -152,5 +154,124 @@ TEST_CASE("Format reinterpretation bit-packing matches Common::Color codecs", "[
         REQUIRE(Common::Color::Convert5To8(static_cast<u8>(g5)) == dst_expected.g());
         REQUIRE(Common::Color::Convert5To8(static_cast<u8>(b5)) == dst_expected.b());
         REQUIRE(Common::Color::Convert1To8(static_cast<u8>(a1)) == dst_expected.a());
+    }
+}
+
+TEST_CASE("SurfaceParams::TrySplitTiledTexCopy decomposes tile-aligned row-unaligned copies",
+          "[video_core]") {
+    using VideoCore::PixelFormat;
+    using VideoCore::SurfaceParams;
+    using VideoCore::SurfaceType;
+
+    // Mario Kart 7 Neo Bowser City exact case: RGB565 256x416 tiled @ 0x180F8000,
+    // copying 131072 bytes (256x256) from 0x18102F80 (+0xAF80 = 10 tile rows + 31 tiles).
+    SurfaceParams src{};
+    src.addr = 0x180F8000;
+    src.width = 256;
+    src.stride = 256;
+    src.height = 416;
+    src.levels = 1;
+    src.is_tiled = true;
+    src.pixel_format = PixelFormat::RGB565;
+    src.UpdateParams();
+
+    const auto split = src.TrySplitTiledTexCopy(0x18102F80, 131072);
+    REQUIRE(split.has_value());
+    CHECK(split->level == 0);
+    CHECK(split->copy_width == 256);
+    CHECK(split->copy_height == 256);
+    CHECK(split->dst_left_width == 8);
+    CHECK(split->src_left_strip == Common::Rectangle<u32>{248, 336, 256, 80});
+    CHECK(split->src_right_strip == Common::Rectangle<u32>{0, 328, 248, 72});
+
+    // Exhaustively verify tile-by-tile bijection for every (dx, dy) in 32x32 destination tiles.
+    constexpr u32 STRIDE_TILES = 32;
+    constexpr u32 COPY_ROWS = 32;
+    constexpr u32 START_TILE = (0x18102F80 - 0x180F8000) / 128; // 351 = 10*32 + 31
+    for (u32 dy = 0; dy < COPY_ROWS; ++dy) {
+        for (u32 dx = 0; dx < STRIDE_TILES; ++dx) {
+            const u32 expected_src_tile = START_TILE + dy * STRIDE_TILES + dx;
+            const u32 dst_x = dx * 8;
+            u32 src_x = 0;
+            u32 src_y_top_down = 0;
+            if (dst_x < split->dst_left_width) {
+                src_x = split->src_left_strip.left + dst_x;
+                src_y_top_down = (src.height - split->src_left_strip.top) + dy * 8;
+            } else {
+                src_x = split->src_right_strip.left + (dst_x - split->dst_left_width);
+                src_y_top_down = (src.height - split->src_right_strip.top) + dy * 8;
+            }
+            const u32 actual_src_tile = (src_y_top_down / 8) * STRIDE_TILES + (src_x / 8);
+            REQUIRE(actual_src_tile == expected_src_tile);
+        }
+    }
+
+    // Mid-row split: RGBA8 256x256 tiled, offset = 3 tile rows + 12 tiles, copy 8 tile rows.
+    SurfaceParams rgba{};
+    rgba.addr = 0x18000000;
+    rgba.width = 256;
+    rgba.stride = 256;
+    rgba.height = 256;
+    rgba.levels = 1;
+    rgba.is_tiled = true;
+    rgba.pixel_format = PixelFormat::RGBA8;
+    rgba.UpdateParams();
+    constexpr u32 RGBA_TILE = 256;
+    constexpr u32 RGBA_ROW = 32 * RGBA_TILE;
+    const auto mid = rgba.TrySplitTiledTexCopy(rgba.addr + 3 * RGBA_ROW + 12 * RGBA_TILE, 8 * RGBA_ROW);
+    REQUIRE(mid.has_value());
+    CHECK(mid->dst_left_width == (32 - 12) * 8);
+    CHECK(mid->src_left_strip == Common::Rectangle<u32>{96, 256 - 24, 256, 256 - 88});
+    CHECK(mid->src_right_strip == Common::Rectangle<u32>{0, 256 - 32, 96, 256 - 96});
+
+    // Rejection guards:
+    // 1. Already tile-row aligned (handled by normal CanTexCopy)
+    CHECK_FALSE(src.TrySplitTiledTexCopy(0x18102000, 131072).has_value());
+    // 2. Not 8x8-tile-aligned (+16 bytes)
+    CHECK_FALSE(src.TrySplitTiledTexCopy(0x18102F90, 131072).has_value());
+    // 3. Size not a whole multiple of tile rows
+    CHECK_FALSE(src.TrySplitTiledTexCopy(0x18102F80, 131072 - 128).has_value());
+    // 4. Out of bounds
+    CHECK_FALSE(src.TrySplitTiledTexCopy(0x18102F80, 200000).has_value());
+    // 5. Linear surface
+    SurfaceParams linear = src;
+    linear.is_tiled = false;
+    linear.UpdateParams();
+    CHECK_FALSE(linear.TrySplitTiledTexCopy(0x18102F80, 131072).has_value());
+    // 6. Fill surface
+    SurfaceParams fill = src;
+    fill.type = SurfaceType::Fill;
+    CHECK_FALSE(fill.TrySplitTiledTexCopy(0x18102F80, 131072).has_value());
+}
+
+TEST_CASE("TextureByteSize matches exact PICA hardware mip-chain byte span", "[video_core]") {
+    using VideoCore::PixelFormat;
+    using VideoCore::SurfaceParams;
+    using VideoCore::TextureByteSize;
+
+    // MK7 t0 0x181DC280 128x128 ETC1 (4 bpp), 4 mip levels (max_level = 3):
+    // 0x2000 + 0x0800 + 0x0200 + 0x0080 = 0x2A80 -> ends at 0x181DED00 exact (zero overlap!).
+    CHECK(TextureByteSize(128, 128, 4, 0) == 0x2000u);
+    CHECK(TextureByteSize(128, 128, 4, 3) == 0x2A80u);
+    CHECK(0x181DC280u + TextureByteSize(128, 128, 4, 3) == 0x181DED00u);
+    // Clamped at 8x8 minimum tile: max_level = 7 stops at level 4 (8x8 = 0x20).
+    CHECK(TextureByteSize(128, 128, 4, 7) == 0x2AA0u);
+
+    // Non-square 128x64 RGB565 (16 bpp): levels are 128x64, 64x32, 32x16, 16x8 (stops at height 8).
+    const u32 expected_rect = (128 * 64 + 64 * 32 + 32 * 16 + 16 * 8) * 2;
+    CHECK(TextureByteSize(128, 64, 16, 7) == expected_rect);
+
+    // Matches SurfaceParams::CalculateSurfaceSize() for mipmapped surfaces.
+    for (u32 max_level : {0u, 1u, 2u, 3u, 4u}) {
+        SurfaceParams params{};
+        params.addr = 0x18100000;
+        params.width = 128;
+        params.stride = 128;
+        params.height = 128;
+        params.levels = VideoCore::MipLevels(128, 128, max_level);
+        params.is_tiled = true;
+        params.pixel_format = PixelFormat::ETC1;
+        params.UpdateParams();
+        CHECK(TextureByteSize(128, 128, 4, max_level) == params.size);
     }
 }

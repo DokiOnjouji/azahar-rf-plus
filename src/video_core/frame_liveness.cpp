@@ -17,6 +17,7 @@
 #include "video_core/gpu.h"
 #include "video_core/gpu_impl.h"
 #include "video_core/pica_types.h"
+#include "video_core/rasterizer_cache/utils.h"
 
 namespace VideoCore {
 
@@ -281,10 +282,8 @@ bool FrameLiveness::SamplesWritten(const Pica::RegsInternal& regs) const {
         if (type == TexturingRegs::TextureConfig::Disabled) {
             return false;
         }
-        u32 size = config.width * config.height * TextureBitsPerPixel(format) / 8;
-        if (config.lod.max_level != 0) {
-            size += size / 3 + 1;
-        }
+        const u32 size = TextureByteSize(config.width, config.height, TextureBitsPerPixel(format),
+                                         config.lod.max_level);
         if (type == TexturingRegs::TextureConfig::TextureCube ||
             type == TexturingRegs::TextureConfig::ShadowCube) {
             for (u32 face = 0; face < 6; face++) {
@@ -674,11 +673,8 @@ bool FrameLiveness::ShouldAllowDraw(const Pica::RegsInternal& regs, bool replace
         const u32 bits_per_pixel = TextureBitsPerPixel(texture.format);
         const u32 layout =
             MemoryLayout::Make(MemoryLayout::Texture, texture.config.width, bits_per_pixel);
-        u32 size = texture.config.width * texture.config.height * bits_per_pixel / 8;
-        if (texture.config.lod.max_level != 0) {
-            // The smaller levels follow the first in memory
-            size += size / 3 + 1;
-        }
+        const u32 size = TextureByteSize(texture.config.width, texture.config.height,
+                                         bits_per_pixel, texture.config.lod.max_level);
         if (type == TexturingRegs::TextureConfig::TextureCube ||
             type == TexturingRegs::TextureConfig::ShadowCube) {
             for (u32 face = 0; face < 6; face++) {
