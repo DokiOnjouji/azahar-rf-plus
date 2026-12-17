@@ -102,15 +102,16 @@ public:
 
     /// Called for each draw. Returns false for the ones to leave out, which are none if the
     /// draw cannot be left out any more.
-    /// overwrites_colour, overwrites_depth: the draw writes every pixel of the rows it is
-    /// confined to anew, the colour or depth and stencil of it, whatever those held: its
-    /// triangles cover its viewport, the viewport is as wide as the target (for the colour, as
-    /// what is in use of it), and no test or
-    /// blending lets through what was there (a clear done by drawing, also one that tests
-    /// nothing but still writes depth, which replaces_target does not take in).
+    /// overwrites_colour, overwrites_depth, overwrites_stencil: the draw writes every pixel of
+    /// the rows it is confined to anew for colour, depth values, or stencil values respectively,
+    /// whatever those held: its triangles cover its viewport, the viewport is as wide as the
+    /// target (for the colour, as what is in use of it), and no test or blending lets through
+    /// what was there (a clear done by drawing, also a backdrop that writes depth with the test
+    /// at always without touching stencil).
     bool ShouldAllowDraw(const Pica::RegsInternal& regs, bool replaces_target,
                          bool may_leave_out = true, const DrawTextureRows* texture_rows = nullptr,
-                         bool overwrites_colour = false, bool overwrites_depth = false);
+                         bool overwrites_colour = false, bool overwrites_depth = false,
+                         bool overwrites_stencil = false);
 
     /// Called for each texture copy and display transfer. Returns false for the ones to leave
     /// out; the game is told they are done as usual.
@@ -167,7 +168,8 @@ private:
     void Forget();
     static DrawSignature SignatureOf(const Pica::RegsInternal& regs, bool replaces_target,
                                      bool may_leave_out, bool overwrites_colour,
-                                     bool overwrites_depth, bool by_rows);
+                                     bool overwrites_depth, bool overwrites_stencil,
+                                     bool by_rows);
     /// Enters memory the GPU writes
     void NoteWritten(const MemoryRange& range);
     /// Whether the GPU wrote anything in the 64 KiB pieces of memory the range touches (two
@@ -211,14 +213,6 @@ private:
     bool explained = false;
     /// Whether the log was told of a draw that takes rows of a texture from past its edge
     bool past_edge_told = false;
-    /// Whether the game drew with the stencil test on lately (see OnDraw)
-    bool StencilInUse() const {
-        return stencil_seen && frame - stencil_last_frame <= STENCIL_FORGOTTEN_AFTER;
-    }
-    /// Frames without stencil-test draws before forgetting that the game uses stencil (10s @ 60fps).
-    static constexpr u32 STENCIL_FORGOTTEN_AFTER = 600;
-    bool stencil_seen = false;
-    u32 stencil_last_frame = 0;
     /// Colour-buffer column-usage and shared-depth trackers (liveness/column_use.h).
     ColumnUseTracker column_use_tracker;
     DepthUseTracker depth_use_tracker;
@@ -228,6 +222,8 @@ private:
     void NoteWholeWrite(const MemoryRange& range, PAddr but = 0);
     /// Whether the viewport of a draw is as wide as what is in use of its colour buffer
     bool ViewportSpansColumnsInUse(const Pica::RegsInternal& regs) const;
+    /// Whether the viewport of a draw is as wide as what is in use of its depth buffer
+    bool DepthViewportSpansColumnsInUse(const Pica::RegsInternal& regs) const;
     /// Notes which buffers the draw is made with, and tells whether its depth buffer has been
     /// drawn with more than one colour buffer lately (see OnDraw)
     bool NoteDepthUse(const Pica::RegsInternal& regs);

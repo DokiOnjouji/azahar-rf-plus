@@ -3145,7 +3145,8 @@ void RasterizerCache<T>::NoteReadbackForGame(PAddr addr, u32 size) {
     const SurfaceInterval interval(addr, addr + size);
     for (const auto& [region, surface_id] : RangeFromInterval(dirty_regions, interval)) {
         const Surface& surface = slot_surfaces[surface_id];
-        if (surface.type != SurfaceType::Color ||
+        if ((surface.type != SurfaceType::Color && surface.type != SurfaceType::Depth &&
+             surface.type != SurfaceType::DepthStencil) ||
             !LateReadbackPolicy::IsEligible(surface.width, surface.height, surface.levels)) {
             continue;
         }
@@ -3188,8 +3189,17 @@ void RasterizerCache<T>::ServeLateReadbacks() {
         for (const auto& [region, surface_id] : RangeFromInterval(dirty_regions, whole)) {
             Surface& surface = slot_surfaces[surface_id];
             if (surface.addr != policy_entry.addr || surface.size != policy_entry.size ||
-                surface.type != SurfaceType::Color || !surface.IsRegionValid(whole)) {
+                (surface.type != SurfaceType::Color && surface.type != SurfaceType::Depth &&
+                 surface.type != SurfaceType::DepthStencil) ||
+                !surface.IsRegionValid(whole)) {
                 continue;
+            }
+            if (surface_id == state.last_surface_id &&
+                surface.modification_tick == state.last_modification_tick) {
+                break;
+            }
+            if (frame_liveness != nullptr) {
+                frame_liveness->NoteGuestRead(policy_entry.addr, policy_entry.size);
             }
             const SurfaceParams info = surface.FromInterval(whole);
             const auto staging = runtime.FindStaging(
@@ -3201,6 +3211,8 @@ void RasterizerCache<T>::ServeLateReadbacks() {
                 .texture_level = surface.LevelOf(policy_entry.addr),
             };
             state.pending_tick = runtime.GetResourceTick();
+            state.last_surface_id = surface_id;
+            state.last_modification_tick = surface.modification_tick;
             surface.Download(download, staging, false);
             state.staging = staging;
             state.info = info;

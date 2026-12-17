@@ -309,7 +309,8 @@ bool FrameLiveness::SamplesWritten(const Pica::RegsInternal& regs) const {
 FrameLiveness::DrawSignature FrameLiveness::SignatureOf(const Pica::RegsInternal& regs,
                                                         bool replaces_target, bool may_leave_out,
                                                         bool overwrites_colour,
-                                                        bool overwrites_depth, bool by_rows) {
+                                                        bool overwrites_depth,
+                                                        bool overwrites_stencil, bool by_rows) {
     // Everything ShouldAllowDraw reads that is not a texture. What is read there and missing
     // here would make two different draws one: the comparison that is made now and then (see
     // there) is what would show it.
@@ -335,7 +336,8 @@ FrameLiveness::DrawSignature FrameLiveness::SignatureOf(const Pica::RegsInternal
                       (merger.alpha_enable ? 128u : 0u) | (merger.depth_write_enable ? 256u : 0u) |
                       (merger.depth_test_enable ? 512u : 0u) | (replaces_target ? 1024u : 0u) |
                       (may_leave_out ? 2048u : 0u) | (overwrites_colour ? 4096u : 0u) |
-                      (overwrites_depth ? 8192u : 0u) | (by_rows ? 16384u : 0u);
+                      (overwrites_depth ? 8192u : 0u) | (by_rows ? 16384u : 0u) |
+                      (overwrites_stencil ? 32768u : 0u);
     return signature;
 }
 
@@ -378,14 +380,16 @@ Vote FrameLiveness::OnDraw(DrawFacts& facts) {
     const bool overwrites_colour =
         facts.MayOverwriteColour() &&
         (facts.ViewportSpansTarget() || ViewportSpansColumnsInUse(regs)) && covers();
-    // Depth and stencil are one buffer. A draw that renews the depth of every pixel but
-    // leaves the stencil renews the buffer as far as anything goes that work left out could
-    // have changed, as long as the game draws nothing with the stencil test on: only such
-    // draws write stencil. (Star Fox 64 3D resets the depth its two eyes share with a
-    // backdrop before each eye, in a buffer whose stencil bits it never uses.)
-    const bool renews_depth =
-        facts.MayOverwriteDepth() || (facts.MayOverwriteDepthValues() && !StencilInUse());
-    const bool overwrites_depth = renews_depth && facts.ViewportSpansTarget() && covers();
+    // Depth and stencil are tracked as separate layouts (MemoryLayout::Depth and
+    // MemoryLayout::Stencil) over the shared depth/stencil buffer. A draw that overwrites depth
+    // values without touching stencil replaces only the Depth channel while preserving any live
+    // Stencil (or raw Bytes/Texture) dependencies; a draw that overwrites both (or targets a
+    // format without stencil) replaces the entire depth/stencil buffer.
+    const bool depth_spans =
+        facts.ViewportSpansTarget() || DepthViewportSpansColumnsInUse(regs);
+    const bool overwrites_depth =
+        (facts.MayOverwriteDepth() || facts.MayOverwriteDepthValues()) && depth_spans && covers();
+    const bool overwrites_stencil = facts.MayOverwriteDepth() && depth_spans && covers();
 #ifdef CITRA_ENABLE_TRACE_MARKERS
     // For the log of builds that say more: why a draw that gives every pixel it covers a new
     // depth is not taken to renew a depth buffer two targets share
@@ -401,15 +405,14 @@ Vote FrameLiveness::OnDraw(DrawFacts& facts) {
         LOG_INFO(HW_GPU,
                  "Unseen work: a draw of {} vertices that writes depth with the test at always "
                  "is not taken to renew the depth buffer at {:08X}: writes all of depth and "
-                 "stencil {}, stencil in use {}, viewport spans the target {}, covers its "
-                 "viewport {}",
+                 "stencil {}, viewport spans the target {}, covers its viewport {}",
                  static_cast<u32>(regs.pipeline.num_vertices),
                  regs.framebuffer.framebuffer.GetDepthBufferPhysicalAddress(),
-                 facts.MayOverwriteDepth(), StencilInUse(), facts.ViewportSpansTarget(), covers());
+                 facts.MayOverwriteDepth(), facts.ViewportSpansTarget(), covers());
     }
 #endif
     return ShouldAllowDraw(regs, replaces_target, true, rows_known ? &texture_rows : nullptr,
-                           overwrites_colour, overwrites_depth)
+                           overwrites_colour, overwrites_depth, overwrites_stencil)
                ? Vote::Carry
                : Vote::Unseen;
 }
@@ -426,11 +429,16 @@ void FrameLiveness::NoteColumns(const Pica::RegsInternal& regs) {
     const u32 width = framebuffer.GetWidth();
     const u32 columns =
         right > 0.f ? std::min(static_cast<u32>(std::min(std::ceil(right), 65535.f)), width) : 0;
+    const auto& merger = regs.framebuffer.output_merger;
+    const bool uses_depth =
+        !regs.framebuffer.IsShadowRendering() &&
+        (merger.depth_test_enable ||
+         (framebuffer.allow_depth_stencil_write != 0 &&
+          (merger.depth_write_enable ||
+           (regs.framebuffer.HasStencil() && merger.stencil_test.enable))));
     const ColumnUseTracker::DrawKey draw{
         .colour = framebuffer.allow_color_write != 0 ? colour : 0,
-        .depth = framebuffer.allow_depth_stencil_write != 0
-                     ? framebuffer.GetDepthBufferPhysicalAddress()
-                     : 0,
+        .depth = uses_depth ? framebuffer.GetDepthBufferPhysicalAddress() : 0,
         .size = (width << 16) | framebuffer.GetHeight(),
         .formats = (static_cast<u32>(framebuffer.color_format.Value()) << 8) |
                    static_cast<u32>(framebuffer.depth_format.Value()),
@@ -438,11 +446,12 @@ void FrameLiveness::NoteColumns(const Pica::RegsInternal& regs) {
         .frame = frame,
     };
     const u32 pixels = width * framebuffer.GetHeight();
-    const MemoryRange depth_buffer =
-        draw.depth != 0
-            ? MemoryRange{draw.depth, draw.depth + pixels * Pica::FramebufferRegs::BytesPerDepthPixel(
-                                                                framebuffer.depth_format)}
-            : MemoryRange{};
+    MemoryRange depth_buffer{};
+    if (draw.depth != 0) {
+        const u32 bytes = Pica::FramebufferRegs::BytesPerDepthPixel(framebuffer.depth_format);
+        depth_buffer = MemoryRange{draw.depth, draw.depth + pixels * bytes,
+                                   MemoryLayout::Make(MemoryLayout::Depth, width, bytes * 8)};
+    }
     MemoryRange colour_buffer{};
     if (draw.colour != 0) {
         const u32 bytes = Pica::FramebufferRegs::BytesPerColorPixel(framebuffer.color_format);
@@ -468,6 +477,18 @@ bool FrameLiveness::ViewportSpansColumnsInUse(const Pica::RegsInternal& regs) co
         colour, layout, rasterizer.viewport_corner.x, viewport_right, frame);
 }
 
+bool FrameLiveness::DepthViewportSpansColumnsInUse(const Pica::RegsInternal& regs) const {
+    const auto& framebuffer = regs.framebuffer.framebuffer;
+    const auto& rasterizer = regs.rasterizer;
+    const PAddr depth = framebuffer.GetDepthBufferPhysicalAddress();
+    const u32 bytes = Pica::FramebufferRegs::BytesPerDepthPixel(framebuffer.depth_format);
+    const u32 layout = MemoryLayout::Make(MemoryLayout::Depth, framebuffer.GetWidth(), bytes * 8);
+    const f32 viewport_right = static_cast<f32>(rasterizer.viewport_corner.x) +
+                               Pica::f24::FromRaw(rasterizer.viewport_size_x).ToFloat32() * 2.f;
+    return column_use_tracker.ViewportSpansColumnsInUse(
+        depth, layout, rasterizer.viewport_corner.x, viewport_right, frame);
+}
+
 bool FrameLiveness::NoteDepthUse(const Pica::RegsInternal& regs) {
     const auto& framebuffer = regs.framebuffer.framebuffer;
     return depth_use_tracker.NotePairing(framebuffer.GetDepthBufferPhysicalAddress(),
@@ -488,7 +509,8 @@ void FrameLiveness::OnFrameEnd([[maybe_unused]] const FrameFacts& facts) {
 
 bool FrameLiveness::ShouldAllowDraw(const Pica::RegsInternal& regs, bool replaces_target,
                                     bool may_leave_out, const DrawTextureRows* texture_rows,
-                                    bool overwrites_colour, bool overwrites_depth) {
+                                    bool overwrites_colour, bool overwrites_depth,
+                                    bool overwrites_stencil) {
     if (!active) {
         return true;
     }
@@ -503,8 +525,9 @@ bool FrameLiveness::ShouldAllowDraw(const Pica::RegsInternal& regs, bool replace
     constexpr bool by_rows = true;
 
     // The draw before once more, as far as anything here goes (see DrawMemo): the same answer
-    const DrawSignature signature = SignatureOf(regs, replaces_target, may_leave_out,
-                                                overwrites_colour, overwrites_depth, by_rows);
+    const DrawSignature signature =
+        SignatureOf(regs, replaces_target, may_leave_out, overwrites_colour, overwrites_depth,
+                    overwrites_stencil, by_rows);
     const bool plain = !SamplesWritten(regs);
     draws_asked++;
     bool compare = false;
@@ -604,6 +627,7 @@ bool FrameLiveness::ShouldAllowDraw(const Pica::RegsInternal& regs, bool replace
     }
     overwrites_colour = overwrites_colour && rows_exact && !shadow;
     overwrites_depth = overwrites_depth && rows_exact && !shadow;
+    overwrites_stencil = overwrites_stencil && rows_exact && !shadow;
 
     const PAddr colour = framebuffer.GetColorBufferPhysicalAddress();
     const bool writes_colour = colour != 0 && framebuffer.allow_color_write != 0 &&
@@ -625,22 +649,44 @@ bool FrameLiveness::ShouldAllowDraw(const Pica::RegsInternal& regs, bool replace
 
     const PAddr depth = framebuffer.GetDepthBufferPhysicalAddress();
     const bool writes_depth =
-        (merger.depth_write_enable && framebuffer.allow_depth_stencil_write != 0) || stencil;
+        merger.depth_write_enable && framebuffer.allow_depth_stencil_write != 0;
     const bool uses_depth = depth != 0 && !shadow && (merger.depth_test_enable || writes_depth);
+    const bool uses_stencil = depth != 0 && !shadow && stencil;
+    const bool writes_stencil = uses_stencil && framebuffer.allow_depth_stencil_write != 0;
+    const u32 depth_bytes_per_pixel =
+        (uses_depth || uses_stencil) ? FramebufferRegs::BytesPerDepthPixel(framebuffer.depth_format)
+                                     : 0;
     MemoryRange depth_range;
     if (uses_depth) {
-        const u32 bytes_per_pixel = FramebufferRegs::BytesPerDepthPixel(framebuffer.depth_format);
         step.buffer_start[1] = depth;
-        step.row_bytes[1] = width * bytes_per_pixel;
-        step.buffer_layout[1] = MemoryLayout::Make(MemoryLayout::Depth, width, bytes_per_pixel * 8);
+        step.row_bytes[1] = width * depth_bytes_per_pixel;
+        step.buffer_layout[1] =
+            MemoryLayout::Make(MemoryLayout::Depth, width, depth_bytes_per_pixel * 8);
         depth_range = LivenessGraphSolver::RowsOf(step, 1, step.first_row, step.last_row);
         if (writes_depth) {
             step.writes[1] = depth_range;
             NoteWritten(MemoryRange{depth_range.start, depth_range.end});
             // A clear done by drawing: games whose two eyes share a depth buffer clear it
-            // this way before each (Star Fox 64 3D), and what the other eye left in it is
-            // then no part of this one
+            // this way before each (Star Fox 64 3D, Nintendogs + Cats), and what the other eye
+            // left in its depth channel is then no part of this one. When the format has no
+            // stencil bits, overwriting depth overwrites the entire depth buffer.
             step.replaces_depth = overwrites_depth;
+            if (!regs.framebuffer.HasStencil()) {
+                step.replaces_stencil = overwrites_depth;
+            }
+        }
+    }
+    MemoryRange stencil_range;
+    if (uses_stencil) {
+        step.buffer_start[2] = depth;
+        step.row_bytes[2] = width * depth_bytes_per_pixel;
+        step.buffer_layout[2] =
+            MemoryLayout::Make(MemoryLayout::Stencil, width, depth_bytes_per_pixel * 8);
+        stencil_range = LivenessGraphSolver::RowsOf(step, 2, step.first_row, step.last_row);
+        if (writes_stencil) {
+            step.writes[2] = stencil_range;
+            NoteWritten(MemoryRange{stencil_range.start, stencil_range.end});
+            step.replaces_stencil = overwrites_stencil;
         }
     }
 
@@ -650,10 +696,13 @@ bool FrameLiveness::ShouldAllowDraw(const Pica::RegsInternal& regs, bool replace
     if (writes_colour && !step.replaces) {
         AddRead(step, colour_range, Link{.how = Link::How::Rows, .buffer = 0});
     }
-    if (!step.replaces_depth) {
+    if (uses_depth && !step.replaces_depth) {
         AddRead(step, depth_range, Link{.how = Link::How::Rows, .buffer = 1});
     }
-    if (step.writes[0].Empty() && step.writes[1].Empty()) {
+    if (uses_stencil && !step.replaces_stencil) {
+        AddRead(step, stencil_range, Link{.how = Link::How::Rows, .buffer = 2});
+    }
+    if (step.writes[0].Empty() && step.writes[1].Empty() && step.writes[2].Empty()) {
         // Nothing to go by rows with
         step.first_row = 0;
         step.last_row = 0;
@@ -749,15 +798,13 @@ bool FrameLiveness::ShouldAllowDraw(const Pica::RegsInternal& regs, bool replace
     u64 key = Mix(static_cast<u64>(Kind::Draw), anchor);
     key = Mix(key, (static_cast<u64>(colour_range.start) << 32) | colour_range.end);
     key = Mix(key, colour_range.layout);
-    key = Mix(key, (static_cast<u64>(depth_range.start) << 1) | (writes_depth ? 1 : 0));
+    key = Mix(key, (static_cast<u64>(uses_depth ? depth_range.start : stencil_range.start) << 2) |
+                       (writes_depth ? 1 : 0) | (writes_stencil ? 2 : 0));
     // (With the stencil test on it is another kind of work: it writes what a draw without
     // it does not, and what was learned of the one says nothing of the other)
     key = Mix(key, (step.replaces ? 1 : 0) | (may_leave_out ? 0 : 2) |
-                       (step.replaces_depth ? 4 : 0) | (stencil ? 8 : 0));
-    if (stencil) {
-        stencil_seen = true;
-        stencil_last_frame = frame;
-    }
+                       (step.replaces_depth ? 4 : 0) | (stencil ? 8 : 0) |
+                       (step.replaces_stencil ? 16 : 0));
     for (const MemoryRange& read : step.reads) {
         key = Mix(key, read.start);
     }
@@ -988,8 +1035,17 @@ void FrameLiveness::CarryOut(const Step& step) {
         if (step.renews) {
             stale.Remove(step.writes[0]);
         }
-        if (step.last_row != 0 && step.replaces_depth) {
-            stale.Remove(step.writes[1]);
+        if (step.last_row != 0) {
+            if (step.replaces_depth && step.replaces_stencil) {
+                stale.Remove(step.writes[1]);
+            } else {
+                if (step.replaces_depth) {
+                    stale.RemoveLayout(step.writes[1]);
+                }
+                if (step.replaces_stencil) {
+                    stale.RemoveLayout(step.writes[2]);
+                }
+            }
         }
     };
 #ifdef CITRA_ENABLE_TRACE_MARKERS
@@ -1019,7 +1075,7 @@ void FrameLiveness::CarryOut(const Step& step) {
             Mispredicted(names[kind], *stale_for_rows);
         } else {
             renew();
-            for (u32 buffer = 0; buffer < 2; buffer++) {
+            for (u32 buffer = 0; buffer < step.writes.size(); buffer++) {
                 if (!step.writes[buffer].Empty()) {
                     stale.Add(LivenessGraphSolver::RowsOf(step, buffer, first_stale, last_stale));
                 }
