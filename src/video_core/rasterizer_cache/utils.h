@@ -55,6 +55,8 @@ struct TextureBlit {
     /// The blit halves a picture the way the console's display transfer does: the pixels that
     /// fall into one are averaged, not one of them taken
     bool averages{};
+    /// Capture a reused render target at transfer time, before another pass can change it.
+    bool snapshot{};
     /// And what it makes is to hold no more detail than a picture of this many pixels, however
     /// many pixels its rectangle has (zero: as many as that has). See
     /// RasterizerCache::AccelerateDisplayTransfer.

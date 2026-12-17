@@ -1399,4 +1399,96 @@ TEST_CASE("UiHdPolicy resolves levels, guards thresholds, and selects shader var
     }
 }
 
+TEST_CASE("Nested lower viewports retain the current image across menu changes", "[video_core]") {
+    using Policy = VideoCore::ScalePolicy;
+    using Rect = Common::Rectangle<s32>;
+    using Range = Policy::SurfaceInterval;
+    using Scale = Common::ResolutionScale;
+    constexpr PAddr addr = 0x18000000;
+    constexpr Rect full{0, 320, 240, 0};
+    constexpr Rect menu{0, 240, 240, 80};
+    constexpr Rect partial{0, 360, 240, 160};
+    const Range rows{addr, addr + 320 * 240 * 4};
+    const Range inner{addr + 80 * 240 * 4, addr + 240 * 240 * 4};
+    const Range overlap{addr + 160 * 240 * 4, addr + 360 * 240 * 4};
+    const Scale top = Scale::FromSteps(20);
+    const Scale bottom = Scale::FromSteps(16);
+    Policy policy;
+    auto draw = [&](Rect area, Range span, u32 format = 0) -> Policy::TargetUse& {
+        return policy.NoteTargetUse(addr, 240, 400, format, area, area, [&] { return span; });
+    };
+    auto present = [&] {
+        policy.NoteCopiedOut(rows, 1);
+        policy.TickFrame(nullptr, top, bottom);
+    };
+    for (int i = 0; i < 3; ++i) {
+        draw(full, rows);
+        present();
+    }
+    SECTION("A new and an expired menu each inherit only the current lower parent") {
+        for (int i = 0; i < 2; ++i) {
+            CHECK(policy.ScaleOf(draw(full, rows), top, bottom) == bottom);
+            auto& popup = draw(menu, inner);
+            CHECK(policy.ScaleOf(popup, top, bottom) == bottom);
+            CHECK(policy.ScaleOf(popup, bottom, top) == top);
+            CHECK(policy.ScaleOf(popup, top, top) == top);
+            CHECK_FALSE(popup.mixed_scale);
+            CHECK(policy.ScaleOf(draw(menu, inner), top, bottom) == bottom);
+            CHECK(policy.ScaleOf(draw(full, rows), top, bottom) == bottom);
+            present();
+            for (u64 j = 0; j <= Policy::Thresholds::TARGET_USE_MARK_FRAMES; ++j) {
+                draw(full, rows);
+                present();
+            }
+        }
+    }
+    SECTION("Uncontained overlap keeps its own scale but needs the other image's contents") {
+        draw(full, rows);
+        auto& layer = draw(partial, overlap);
+        CHECK(policy.ScaleOf(layer, top, bottom) == top);
+        CHECK(layer.mixed_scale);
+        CHECK(draw(full, rows).mixed_scale);
+        CHECK(draw(full, rows).mixed_scale);
+    }
+    SECTION("An upper mark is never replaced by a provisional lower attribution") {
+        draw(full, rows);
+        auto& layer = draw(menu, inner);
+        layer.marked[0] = layer.used;
+        CHECK(policy.ScaleOf(layer, top, bottom) == top);
+        draw(full, rows);
+        CHECK(draw(menu, inner).mixed_scale);
+    }
+    SECTION("Other formats, completed transfers and prior frames cannot lend a scale") {
+        draw(full, rows);
+        CHECK(policy.ScaleOf(draw(menu, inner, 1), top, bottom) == top);
+        policy.TickFrame(nullptr, top, bottom);
+        CHECK(policy.ScaleOf(draw(menu, inner), top, bottom) == top);
+        policy.Reset();
+        CHECK_FALSE(draw(menu, inner).mixed_scale);
+        CHECK(policy.ScaleOf(draw(menu, inner), top, bottom) == top);
+    }
+    SECTION("A display transfer ends inheritance in the same frame") {
+        draw(full, rows);
+        policy.NoteCopiedOut(rows, 1);
+        CHECK(policy.ScaleOf(draw(menu, inner), top, bottom) == top);
+    }
+    SECTION("Eviction cannot retain a parent reference") {
+        draw(full, rows);
+        for (u32 i = 0; i < Policy::Thresholds::MOST_TARGET_USES + 2; ++i) {
+            policy.TickFrame(nullptr, top, bottom);
+            draw(menu, inner, i + 1);
+        }
+        CHECK(policy.ScaleOf(draw(menu, inner), top, bottom) == top);
+    }
+    SECTION("Only lower transfers sourced at a different upper scale need a snapshot") {
+        CHECK(Policy::SnapshotLower(1, top, top, bottom));
+        CHECK(Policy::SnapshotLower(1, bottom, bottom, top));
+        CHECK_FALSE(Policy::SnapshotLower(1, bottom, top, bottom));
+        CHECK_FALSE(Policy::SnapshotLower(1, top, top, top));
+        CHECK_FALSE(Policy::SnapshotLower(1, Scale{}, top, bottom));
+        CHECK_FALSE(Policy::SnapshotLower(0, top, top, bottom));
+        CHECK_FALSE(Policy::SnapshotLower(-1, top, top, bottom));
+    }
+}
+
 } // namespace

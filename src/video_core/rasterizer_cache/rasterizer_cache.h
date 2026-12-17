@@ -506,20 +506,35 @@ bool RasterizerCache<T>::AccelerateTextureCopy(const Pica::DisplayTransferConfig
     const u32 dst_level = dst_surface.LevelOf(dst_params.addr);
     const auto emit_rect = [&](const Common::Rectangle<u32>& src_r,
                                const Common::Rectangle<u32>& dst_r) -> bool {
-        if (src_surface.Scaling() == dst_surface.Scaling() && !HasSameSize(src_r, dst_r)) {
+        // Both rectangles describe the same guest pixels. A cached destination can have
+        // a different host scale on either axis. A raw copy would write the wrong extent.
+        if (!src_r.GetWidth() || !src_r.GetHeight() || !dst_r.GetWidth() || !dst_r.GetHeight()) {
+            return false;
+        }
+        if (!HasSameSize(src_r, dst_r)) {
+            if (src_surface_id == dst_surface_id) {
+                return false;
+            }
+            if (src_surface.Scaling() != dst_surface.Scaling() &&
+                (src_surface.type != SurfaceType::Color || dst_surface.type != SurfaceType::Color ||
+                 src_surface.pixel_format != dst_surface.pixel_format || src_surface.IsCustom() ||
+                 dst_surface.IsCustom() || src_surface.sample_count != 1 ||
+                 dst_surface.sample_count != 1 ||
+                 (src_params.addr < dst_params.end && dst_params.addr < src_params.end))) {
+                CITRA_FRAME_DUMP("  texcopy: software fallback for {}x{} to {}x{}",
+                                 src_r.GetWidth(), src_r.GetHeight(), dst_r.GetWidth(),
+                                 dst_r.GetHeight());
+                return false;
+            }
             const TextureBlit texture_blit = {
                 .src_level = src_level,
                 .dst_level = dst_level,
                 .src_rect = src_r,
                 .dst_rect = dst_r,
             };
-            runtime.BlitTextures(src_surface, dst_surface, texture_blit);
-        } else if (src_r.GetWidth() != dst_r.GetWidth()) {
-            LOG_ERROR(HW_GPU,
-                      "Surface source and destination width mismatch, skipping... src_width={}, "
-                      "dst_width={}",
-                      src_r.GetWidth(), dst_r.GetHeight());
-            return false;
+            if (!runtime.BlitTextures(src_surface, dst_surface, texture_blit)) {
+                return false;
+            }
         } else {
             const TextureCopy texture_copy = {
                 .src_level = src_level,
@@ -528,7 +543,9 @@ bool RasterizerCache<T>::AccelerateTextureCopy(const Pica::DisplayTransferConfig
                 .dst_offset = {dst_r.left, dst_r.bottom},
                 .extent = {src_r.GetWidth(), src_r.GetHeight()},
             };
-            runtime.CopyTextures(src_surface, dst_surface, texture_copy);
+            if (!runtime.CopyTextures(src_surface, dst_surface, texture_copy)) {
+                return false;
+            }
         }
         return true;
     };
@@ -551,8 +568,9 @@ bool RasterizerCache<T>::AccelerateTextureCopy(const Pica::DisplayTransferConfig
         if (!ok_left || !ok_right || src_surface.sample_count != dst_surface.sample_count) {
             return false;
         }
-        emit_rect(src_left, dst_left);
-        emit_rect(src_right, dst_right);
+        if (!emit_rect(src_left, dst_left) || !emit_rect(src_right, dst_right)) {
+            return false;
+        }
     } else {
         const Common::Rectangle<u32> src_rect = src_info.Scaling().Rect(src_subrect);
         if (!emit_rect(src_rect, dst_rect)) {
@@ -674,6 +692,8 @@ bool RasterizerCache<T>::AccelerateDisplayTransfer(const Pica::DisplayTransferCo
         .src_rect = src_rect,
         .dst_rect = dst_rect,
         .averages = averages,
+        .snapshot = ScalePolicy::SnapshotLower(screen, src_surface.res_scale,
+                                               resolution_scale_factor, bottom_scale_factor),
         .detail_width = console_detail ? dst_params.width : 0,
         .detail_height = console_detail ? dst_params.height : 0,
     };
@@ -1182,8 +1202,11 @@ FramebufferHelper<T> RasterizerCache<T>::GetFramebufferSurfaces(bool using_color
 #else
     const bool follows_uses = ScreensDiffer();
 #endif
+    bool mixed_color = false;
     if (follows_uses && using_color_fb && !shadow_rendering) {
-        target_scale = ScaleOf(NoteTargetUse());
+        const auto& use = NoteTargetUse();
+        target_scale = ScaleOf(use);
+        mixed_color = use.mixed_scale;
     }
     const LastTarget asked = {
         .valid = true,
@@ -1405,10 +1428,12 @@ FramebufferHelper<T> RasterizerCache<T>::GetFramebufferSurfaces(bool using_color
         // (Monster Hunter 4 Ultimate with the top screen at 7x and the bottom screen at 1x: the
         // bottom screen's picture made seven times as large each way for the top screen's
         // clear, 4 million pixels a frame, more than drawing the bottom screen at 7x costs.)
+        // A scale change inside the same composition does not start another screen.
+        // Keep the existing full-overwrite optimization, but preserve partial draws.
         const bool brings_color = !(color_overwritten && ScreensDiffer());
         ValidateSurface(color_id, boost::icl::first(color_vp_interval),
                         boost::icl::length(color_vp_interval), true, brings_color,
-                        ScreensDiffer() && !shadow_rendering);
+                        ScreensDiffer() && !shadow_rendering && !mixed_color);
     }
     if (depth_id) {
         // Validation can grow slot_surfaces, reference lifetime should expire after validation

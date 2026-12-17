@@ -60,6 +60,8 @@ public:
         Common::Rectangle<s32> area{};
         SurfaceInterval rows{};
         bool pending{};
+        bool inherited_bottom{};
+        bool mixed_scale{};
         u64 used{};
         std::array<u64, 2> marked{};
         u32 draws{};
@@ -83,6 +85,14 @@ public:
     [[nodiscard]] static bool ScreensDiffer(Common::ResolutionScale top_scale,
                                             Common::ResolutionScale bottom_scale) noexcept {
         return bottom_scale != top_scale;
+    }
+
+    // A shared target still at the upper scale can be reused for the next screen.
+    // In that case keep the lower display's own image instead of showing the shared source.
+    [[nodiscard]] static bool SnapshotLower(int screen, Common::ResolutionScale source,
+                                            Common::ResolutionScale top,
+                                            Common::ResolutionScale bottom) noexcept {
+        return screen == 1 && ScreensDiffer(top, bottom) && source == top;
     }
 
     /// Computes the scissored draw area within the viewport (matches Super Mario 3D Land's stored
@@ -204,7 +214,9 @@ public:
                    use.area.top == area.top && use.area.right == area.right &&
                    use.area.bottom == area.bottom && use.after == after;
         };
-        if (last_target_use >= target_uses.size() || !is_it(target_uses[last_target_use])) {
+        const bool changed =
+            last_target_use >= target_uses.size() || !is_it(target_uses[last_target_use]);
+        if (changed) {
             auto found = std::ranges::find_if(target_uses, is_it);
             if (found == target_uses.end()) {
                 if (target_uses.size() < Thresholds::MOST_TARGET_USES) {
@@ -247,8 +259,14 @@ public:
             last_target_use = static_cast<std::size_t>(found - target_uses.begin());
         }
         TargetUse& use = target_uses[last_target_use];
-        use.used = use_frame;
+        // Repeated draws to the same viewport keep the fast path. A newly opened
+        // viewport may have no history yet, or its last display mark may have expired.
+        const bool fresh = !use.pending || use.used != use_frame;
         use.pending = true;
+        if (changed || fresh) {
+            ResolveOverlap(use);
+        }
+        use.used = use_frame;
         use.draws++;
         use.drawn = ++use_draws;
         return use;
@@ -261,11 +279,7 @@ public:
         if (!ScreensDiffer(top_scale, bottom_scale)) {
             return top_scale;
         }
-        const auto marked = [&](u32 screen) {
-            return use.marked[screen] != 0 &&
-                   use_frame - use.marked[screen] <= Thresholds::TARGET_USE_MARK_FRAMES;
-        };
-        return marked(1) && !marked(0) ? bottom_scale : top_scale;
+        return IsBottom(use) ? bottom_scale : top_scale;
     }
 
     /// Records that `source` was copied out to a display buffer of `screen` (0 top, 1 bottom).
@@ -381,6 +395,47 @@ public:
     }
 
 private:
+    bool Marked(const TargetUse& use, u32 screen) const noexcept {
+        return use.marked[screen] != 0 &&
+               use_frame - use.marked[screen] <= Thresholds::TARGET_USE_MARK_FRAMES;
+    }
+
+    bool IsBottom(const TargetUse& use) const noexcept {
+        return (Marked(use, 1) || (use.pending && use.inherited_bottom)) && !Marked(use, 0);
+    }
+
+    void ResolveOverlap(TargetUse& use) const noexcept {
+        use.inherited_bottom = false;
+        use.mixed_scale = false;
+        if (use.after < 0 || boost::icl::is_empty(use.rows)) {
+            return;
+        }
+        // Only draws since the last display transfer can belong to this composition.
+        // Track both scales locally. A provisional choice never becomes a display mark.
+        bool upper = false;
+        bool lower = false;
+        bool enclosed = false;
+        for (const TargetUse& other : target_uses) {
+            if (&other == &use || !other.pending || other.used != use_frame ||
+                other.color_addr != use.color_addr || other.after != use.after ||
+                other.width != use.width || other.height != use.height ||
+                other.color_format != use.color_format ||
+                !boost::icl::intersects(other.rows, use.rows)) {
+                continue;
+            }
+            if (!IsBottom(other)) {
+                upper = true;
+                continue;
+            }
+            lower = true;
+            enclosed |= Marked(other, 1) && boost::icl::contains(other.rows, use.rows) &&
+                        other.area.left <= use.area.left && other.area.right >= use.area.right &&
+                        other.area.bottom <= use.area.bottom && other.area.top >= use.area.top;
+        }
+        use.inherited_bottom = enclosed && !upper && !Marked(use, 0) && !Marked(use, 1);
+        use.mixed_scale = IsBottom(use) ? upper : lower;
+    }
+
 #ifdef CITRA_ENABLE_TRACE_MARKERS
     struct Stats {
         u64 pixels_between_scales{};

@@ -1951,7 +1951,8 @@ bool TextureRuntime::BlitTextures(Surface& source, Surface& dest,
         blit.src_layer == 0 && blit.dst_layer == 0 &&
         source.Aspect() == vk::ImageAspectFlagBits::eColor &&
         dest.Aspect() == vk::ImageAspectFlagBits::eColor;
-    if (plain && (whole || HasPendingBlits())) {
+    const bool defer = whole && !blit.snapshot;
+    if (plain && (defer || HasPendingBlits())) {
         PendingBlit entry{
             .dst_serial = dest.Serial(),
             .src_serial = source.Serial(),
@@ -1993,7 +1994,7 @@ bool TextureRuntime::BlitTextures(Surface& source, Surface& dest,
             entry.src_height = source.ImageExtent().height;
             entry.src_format = source.traits.native;
         }
-        if (whole) {
+        if (defer) {
             CITRA_FRAME_DUMP("  vk blit of {}x{} waits until what it makes is used{}",
                              blit.dst_rect.GetWidth(), blit.dst_rect.GetHeight(),
                              through ? " (it reads through another that waits)" : "");
