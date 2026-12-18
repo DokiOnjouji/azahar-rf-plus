@@ -688,6 +688,8 @@ private:
     RunAheadPhase run_ahead_phase{RunAheadPhase::Idle};
     u32 run_ahead_target_depth{0};
     u32 run_ahead_remaining_prime{0};
+    bool run_ahead_defer_intermediate_ckpt{false};
+    bool run_ahead_ring_coalesced{false};
     RunAheadPolicy::InputSnapshot run_ahead_frozen_input{};
     struct RunAheadVmaSnapshots;
     std::array<std::vector<u8>, RunAheadRamDelta::MAX_SLOTS> run_ahead_checkpoint_ring;

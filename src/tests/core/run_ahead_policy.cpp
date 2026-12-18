@@ -433,4 +433,59 @@ TEST_CASE("RunAheadRamDelta InvalidateFaultView cleanly resets view after VMA ro
     REQUIRE(restored[0].paddr == 0x20000000u + 2 * 4096u);
 }
 
+TEST_CASE("RunAheadPolicy: defers intermediate checkpoint during continuous 2f rollback bursts",
+          "[core][run_ahead]") {
+    RunAheadPolicy policy;
+    RunAheadPolicy::FrameInput in{};
+    in.configured_frames = 2;
+    in.eligible = true;
+    in.frame_budget_us = 16'667;
+    in.last_work_us = 6'000;
+
+    for (std::uint32_t i = 0; i < RunAheadPolicy::Thresholds::PRIME_PREWARM_FRAMES; ++i) {
+        REQUIRE(policy.DecideFrame(in).action == RunAheadPolicy::Action::Bypass);
+    }
+    REQUIRE(policy.DecideFrame(in).action == RunAheadPolicy::Action::Prime);
+
+    // First single-frame input change (e.g. button tap) keeps full 2-slot checkpoint ring.
+    in.current_input.circle_x = 20;
+    const auto d1 = policy.DecideFrame(in);
+    REQUIRE(d1.action == RunAheadPolicy::Action::RollbackAndResim);
+    REQUIRE(d1.target_depth == 2);
+    REQUIRE_FALSE(d1.defer_intermediate_checkpoint);
+
+    // Subsequent consecutive input changes (continuous analog sweep) defer Slot-1 checkpoint.
+    in.current_input.circle_x = 40;
+    const auto d2 = policy.DecideFrame(in);
+    REQUIRE(d2.action == RunAheadPolicy::Action::RollbackAndResim);
+    REQUIRE(d2.defer_intermediate_checkpoint);
+
+    in.intermediate_checkpoint_deferred = true;
+    in.current_input.circle_x = 60;
+    const auto d3 = policy.DecideFrame(in);
+    REQUIRE(d3.action == RunAheadPolicy::Action::RollbackAndResim);
+    REQUIRE(d3.defer_intermediate_checkpoint);
+    REQUIRE(policy.GetStats().deferred_intermediate_checkpoints == 2);
+
+    // When continuous input stops while ring is coalesced, policy requests one non-deferred
+    // RollbackAndResim to re-materialize Slot 1 cleanly before resuming O(1) CommitAndStep.
+    const auto d_stop = policy.DecideFrame(in);
+    REQUIRE(d_stop.action == RunAheadPolicy::Action::RollbackAndResim);
+    REQUIRE_FALSE(d_stop.input_changed);
+    REQUIRE_FALSE(d_stop.defer_intermediate_checkpoint);
+
+    // Next calm frame resumes O(1) CommitAndStep.
+    in.intermediate_checkpoint_deferred = false;
+    const auto d_calm = policy.DecideFrame(in);
+    REQUIRE(d_calm.action == RunAheadPolicy::Action::CommitAndStep);
+    REQUIRE_FALSE(d_calm.defer_intermediate_checkpoint);
+
+    // Depth 1f never defers intermediate checkpoint (there is no Slot 1).
+    in.configured_frames = 1;
+    in.current_input.circle_x = 80;
+    REQUIRE_FALSE(policy.DecideFrame(in).defer_intermediate_checkpoint);
+    in.current_input.circle_x = 100;
+    REQUIRE_FALSE(policy.DecideFrame(in).defer_intermediate_checkpoint);
+}
+
 } // namespace Core

@@ -1623,8 +1623,11 @@ void System::DisengageRunAhead(bool keep_audio_margin) {
     }
     run_ahead_ckpt_ring_head = 0;
     run_ahead_ckpt_ring_count = 0;
+    run_ahead_ring_coalesced = false;
     run_ahead_target_depth = 0;
     run_ahead_remaining_prime = 0;
+    run_ahead_defer_intermediate_ckpt = false;
+    run_ahead_ring_coalesced = false;
     run_ahead_phase = RunAheadPhase::Idle;
     run_ahead_boundary_pending = false;
     run_ahead_speculation_aborted.store(false, std::memory_order_relaxed);
@@ -1970,6 +1973,7 @@ bool System::RestoreRunAheadCheckpoint(bool keep_ram_armed) {
     // (which would leak an extra immortal CheatCore::run_event on every rollback).
     run_ahead_ckpt_ring_head = 0;
     run_ahead_ckpt_ring_count = 0;
+    run_ahead_ring_coalesced = false;
 
     const auto t1 = std::chrono::steady_clock::now();
     run_ahead_last_rb_us = us_since(t0, t1);
@@ -2006,6 +2010,17 @@ void System::StepRunAheadAtBoundary() {
         }
         if (run_ahead_remaining_prime == 0 || !IsRunAheadEligible()) {
             DisengageRunAhead(keep_margin);
+            return;
+        }
+        if (run_ahead_defer_intermediate_ckpt && run_ahead_remaining_prime == 1) {
+            // Continuous 2f rollback burst: skip the redundant Slot-1 checkpoint + BeginSpeculation
+            // and keep recording writes for T+2->T+3 into Slot 0's undo log (~2.3 ms saved/frame).
+            frame_limiter.SyncEmulatedTime(timing->GetGlobalTimeUs());
+            --run_ahead_remaining_prime;
+            gpu->SetRunAheadSuppressPresent(false);
+            dsp_core->BeginSpeculativeAudioFrame();
+            run_ahead_ring_coalesced = true;
+            run_ahead_phase = RunAheadPhase::RunningSpeculative;
             return;
         }
         run_ahead_ram.SealActiveSlot();
@@ -2073,6 +2088,7 @@ void System::StepRunAheadAtBoundary() {
     const s64 budget_us = frame_limiter.LastIntervalEmulated().count();
     inputs.last_work_us = std::max<s64>(0, work_us);
     inputs.frame_budget_us = budget_us > 1000 ? budget_us : 16667;
+    inputs.intermediate_checkpoint_deferred = run_ahead_ring_coalesced;
 
     const auto decision = run_ahead_policy.DecideFrame(inputs);
 
@@ -2099,6 +2115,7 @@ void System::StepRunAheadAtBoundary() {
         }
         dsp_core->SetRunAheadAudioMode(decision.target_depth);
         run_ahead_target_depth = decision.target_depth;
+        run_ahead_defer_intermediate_ckpt = false;
         run_ahead_frozen_input = inputs.current_input;
         hid->SetRunAheadFrozenInput(inputs.current_input);
         const bool suppress_next = (run_ahead_target_depth > 1);
@@ -2114,6 +2131,7 @@ void System::StepRunAheadAtBoundary() {
     case RunAheadPolicy::Action::CommitAndStep: {
         const u32 dirty_now = run_ahead_ram.DirtyPageCount();
         run_ahead_target_depth = decision.target_depth;
+        run_ahead_defer_intermediate_ckpt = false;
         dsp_core->SetRunAheadAudioMode(decision.target_depth);
         // Always commit at least the oldest speculative frame; when stepping down (e.g. 2f -> 1f)
         // on a calm frame, drain extra buffered slots so the ring shrinks seamlessly without
@@ -2150,6 +2168,7 @@ void System::StepRunAheadAtBoundary() {
     case RunAheadPolicy::Action::RollbackAndResim: {
         const u32 dirty_now = run_ahead_ram.DirtyPageCount();
         run_ahead_target_depth = decision.target_depth;
+        run_ahead_defer_intermediate_ckpt = decision.defer_intermediate_checkpoint;
         dsp_core->SetRunAheadAudioMode(decision.target_depth);
         if (RestoreRunAheadCheckpoint()) {
             run_ahead_dirty_pages_sum += dirty_now;
@@ -2203,11 +2222,12 @@ void System::LogRunAheadTelemetryIfDue() {
             : 0.0;
 
     LOG_INFO(Core,
-             "[RUNAHEAD] active={} depth={} commits={} ({:.1f}%) rollbacks={} aborts={} overload={} "
-             "stepdowns={} ckpt={:.0f}us ({:.0f}KiB) rb={:.0f}us dirty={:.0f}pg hot={}pg "
-             "faults={:.1f}/f",
+             "[RUNAHEAD] active={} depth={} commits={} ({:.1f}%) rollbacks={} defer={} aborts={} "
+             "overload={} stepdowns={} ckpt={:.0f}us ({:.0f}KiB) rb={:.0f}us dirty={:.0f}pg "
+             "hot={}pg faults={:.1f}/f",
              run_ahead_policy.IsSpeculating(), run_ahead_policy.ActiveDepth(),
-             stats.frames_committed, commit_pct, stats.frames_rolled_back, stats.frames_aborted,
+             stats.frames_committed, commit_pct, stats.frames_rolled_back,
+             stats.deferred_intermediate_checkpoints, stats.frames_aborted,
              stats.overload_disengages, stats.depth_step_downs, avg_ckpt_us,
              static_cast<double>(run_ahead_last_ckpt_bytes) / 1024.0, avg_rb_us, avg_dirty,
              run_ahead_ram.HotPageCount(), avg_faults);

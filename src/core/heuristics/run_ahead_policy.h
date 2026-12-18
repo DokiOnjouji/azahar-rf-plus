@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 
 namespace Core {
 
@@ -121,6 +122,11 @@ public:
         /// Minimum frames (3 s at 60 Hz) to remain stepped down from 2f to 1f after sustained
         /// rollback overload before probing 2f again, preventing 2f <-> 0f overload flapping.
         static constexpr std::uint32_t STEP_DOWN_COOLDOWN_FRAMES = 180;
+
+        /// Consecutive input-change rollbacks at depth >= 2 before deferring the intermediate
+        /// (Slot 1) checkpoint during continuous stick/touch bursts; skips ~2.3 ms of redundant
+        /// serialization and hot-set backup every rollback frame while input keeps changing.
+        static constexpr std::uint32_t DEFER_SECOND_CKPT_STREAK = 2;
     };
 
     struct InputSnapshot {
@@ -166,6 +172,10 @@ public:
         std::int64_t last_work_us{};
         /// Target frame interval (e.g. 16667 us at 60 Hz, 33333 us at 30 Hz).
         std::int64_t frame_budget_us{};
+        /// True when the previous depth >= 2 step deferred its intermediate checkpoint (coalescing
+        /// both speculative frames into Slot 0). On the first calm input-match frame, the policy
+        /// requests one non-deferred RollbackAndResim to re-materialize the full 2-slot ring.
+        bool intermediate_checkpoint_deferred{};
     };
 
     struct Decision {
@@ -174,6 +184,9 @@ public:
         bool auto_disengaged{};
         /// Active target run-ahead depth (1..MAX_RUN_AHEAD_FRAMES) when priming/speculating.
         std::uint32_t target_depth{};
+        /// True when a depth >= 2 rollback should skip capturing the intermediate (Slot 1)
+        /// checkpoint and coalesce both speculative frames into Slot 0 during a continuous burst.
+        bool defer_intermediate_checkpoint{};
     };
 
     struct Stats {
@@ -183,6 +196,7 @@ public:
         std::uint64_t frames_aborted{};
         std::uint64_t overload_disengages{};
         std::uint64_t depth_step_downs{};
+        std::uint64_t deferred_intermediate_checkpoints{};
     };
 
     static std::int32_t QuantizeAxis(std::int16_t value) {
@@ -309,6 +323,7 @@ public:
             if (speculating) {
                 speculating = false;
                 active_depth = 0;
+                rollback_streak = 0;
                 observed_rollback_work_us = 0;
                 return Decision{
                     .action = Action::DisengageAndBypass,
@@ -317,6 +332,7 @@ public:
                     .target_depth = 0,
                 };
             }
+            rollback_streak = 0;
             return Decision{
                 .action = Action::Bypass,
                 .input_changed = false,
@@ -340,6 +356,7 @@ public:
             prewarm_depth = 0;
             speculating = true;
             active_depth = effective_wanted;
+            rollback_streak = 0;
             last_speculated_input = in.current_input;
             ++stats.frames_primed;
             return Decision{
@@ -361,16 +378,32 @@ public:
 
         if (in.speculation_aborted) {
             ++stats.frames_aborted;
+            rollback_streak = 0;
             last_decision_was_rollback = true;
             return Decision{
                 .action = Action::RollbackAndResim,
                 .input_changed = changed,
                 .auto_disengaged = false,
                 .target_depth = active_depth,
+                .defer_intermediate_checkpoint = false,
             };
         }
 
         if (!changed) {
+            rollback_streak = 0;
+            if (in.intermediate_checkpoint_deferred) {
+                // Continuous input burst ended: re-materialize the full 2-slot checkpoint ring
+                // once so subsequent calm frames resume O(1) CommitAndStep with zero audio gap.
+                ++stats.frames_rolled_back;
+                last_decision_was_rollback = true;
+                return Decision{
+                    .action = Action::RollbackAndResim,
+                    .input_changed = false,
+                    .auto_disengaged = false,
+                    .target_depth = active_depth,
+                    .defer_intermediate_checkpoint = false,
+                };
+            }
             ++stats.frames_committed;
             return Decision{
                 .action = Action::CommitAndStep,
@@ -381,12 +414,21 @@ public:
         }
 
         ++stats.frames_rolled_back;
+        if (rollback_streak < std::numeric_limits<std::uint32_t>::max()) {
+            ++rollback_streak;
+        }
+        const bool defer_ckpt =
+            active_depth >= 2 && rollback_streak >= Thresholds::DEFER_SECOND_CKPT_STREAK;
+        if (defer_ckpt) {
+            ++stats.deferred_intermediate_checkpoints;
+        }
         last_decision_was_rollback = true;
         return Decision{
             .action = Action::RollbackAndResim,
             .input_changed = true,
             .auto_disengaged = false,
             .target_depth = active_depth,
+            .defer_intermediate_checkpoint = defer_ckpt,
         };
     }
 
@@ -429,6 +471,7 @@ public:
     void ForceDisengage() {
         speculating = false;
         active_depth = 0;
+        rollback_streak = 0;
         prewarm_frames = 0;
         prewarm_depth = 0;
         last_decision_was_rollback = false;
@@ -447,6 +490,7 @@ public:
         speculating = false;
         active_depth = 0;
         overload_streak = 0;
+        rollback_streak = 0;
         cooldown_remaining = 0;
         step_down_cooldown_remaining = 0;
         prewarm_frames = 0;
@@ -461,6 +505,7 @@ private:
     bool speculating{};
     std::uint32_t active_depth{};
     std::uint32_t overload_streak{};
+    std::uint32_t rollback_streak{};
     std::uint32_t cooldown_remaining{};
     std::uint32_t step_down_cooldown_remaining{};
     std::uint32_t prewarm_frames{};
