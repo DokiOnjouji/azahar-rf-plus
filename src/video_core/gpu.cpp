@@ -484,12 +484,16 @@ void GPU::DecoderLoop() {
             impl->memory.SetGpuReader(true);
             impl->renderer->ComposeFrame(next.present_vblank);
         } else if (next.is_suppressed_present) {
-            // Keep FrameLiveness aware of display reads on suppressed Run-Ahead frames so
-            // back-to-back canonical + speculative frames never look like overwritten unseen work.
-            frame_liveness->NoteDisplay();
+            // Keep FrameLiveness aware of display slots and VBlank cadence on suppressed Run-Ahead
+            // frames without verifying replay_stale against an unpresented frame.
+            frame_liveness->NoteSuppressedVBlank();
         } else if (next.is_swap) {
+            frame_liveness->SetRunAheadSuppressed(next.run_ahead_suppressed);
             SetBufferSwap(next.swap_screen, next.swap_info);
+            frame_liveness->SetRunAheadSuppressed(false);
         } else {
+            frame_liveness->SetRunAheadSuppressed(next.run_ahead_suppressed);
+            impl->pica.SetRunAheadSuppressed(next.run_ahead_suppressed);
             if (!next.list_copy.empty()) {
                 impl->pica.UseCommandListCopy(next.list_copy.data());
                 impl->pica.UseCalledLists(next.has_called_lists ? &next.called_lists : nullptr,
@@ -519,7 +523,9 @@ void GPU::DecoderLoop() {
             impl->pica.UseCommandListCopy(nullptr);
             impl->pica.UseCalledLists(nullptr, nullptr);
             impl->memory.DropGpuSnapshot();
-            if (impl->early_completion &&
+            frame_liveness->SetRunAheadSuppressed(false);
+            impl->pica.SetRunAheadSuppressed(false);
+            if (impl->early_completion && !next.run_ahead_suppressed &&
                 next.command.id == Service::GSP::CommandId::SubmitCmdList) {
                 // The host GPU can start on this list's drawing now, while the rest of the
                 // frame is decoded: kept until the image is composed, the whole frame's
@@ -656,6 +662,7 @@ Result GPU::Submit(const Service::GSP::Command& command) {
     item.command = command;
     item.submit_ticks = static_cast<u64>(impl->timing.GetGlobalTicks());
     item.seq = impl->queued_seq + 1;
+    item.run_ahead_suppressed = impl->run_ahead_suppress_present;
     bool may_tell_early = impl->early_completion;
     PAddr pace_target = 0;
     if (impl->early_completion) {
@@ -1075,6 +1082,7 @@ void GPU::ResetHeuristics(ResetReason reason, IdleToken) {
     }
     if (reason == ResetReason::StateLoad || reason == ResetReason::TitleSwitch) {
         work_rules->OtherWork();
+        frame_liveness->ResetRunAheadSkip();
     }
 }
 
@@ -1583,6 +1591,7 @@ void GPU::SetBufferSwap(u32 screen_id, const Service::GSP::FrameBufferInfo& info
         item.swap_screen = screen_id;
         item.swap_info = info;
         item.submit_ticks = static_cast<u64>(impl->timing.GetGlobalTicks());
+        item.run_ahead_suppressed = impl->run_ahead_suppress_present;
         impl->Queue(std::move(item));
         return;
     }
@@ -2170,7 +2179,7 @@ void GPU::VBlankCallback(std::uintptr_t user_data, s64 cycles_late) {
         CITRA_HITCH_SCOPE(Compose);
         impl->renderer->SwapBuffers();
     } else if (impl->run_ahead_suppress_present) {
-        frame_liveness->NoteDisplay();
+        frame_liveness->NoteSuppressedVBlank();
     }
 
     // Reschedule recurrent event
@@ -2295,6 +2304,10 @@ void GPU::SyncNextVBlankTicks() {
 
 void GPU::SetRunAheadSuppressPresent(bool suppress) {
     impl->run_ahead_suppress_present = suppress;
+    if (!UsesDecoder()) {
+        frame_liveness->SetRunAheadSuppressed(suppress);
+        impl->pica.SetRunAheadSuppressed(suppress);
+    }
 }
 
 bool GPU::IsRunAheadSuppressPresent() const {

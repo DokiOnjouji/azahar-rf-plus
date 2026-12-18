@@ -141,6 +141,7 @@ add_library(video_core STATIC EXCLUDE_FROM_ALL
     heuristics/low_latency_pacing_policy.h
     heuristics/pacing_policy.h
     heuristics/resolution_policy.h
+    heuristics/run_ahead_gpu_skip_policy.h
     heuristics/scale_policy.h
     heuristics/subpixel_cull_policy.h
     liveness/column_use.h

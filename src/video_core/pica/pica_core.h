@@ -581,6 +581,10 @@ public:
         work_rules = rules;
     }
 
+    void SetRunAheadSuppressed(bool suppressed) noexcept {
+        run_ahead_suppressed = suppressed;
+    }
+
     /// Command lists sent again unchanged (see list_repeat_policy.h).
     using ListRepeatEnd = Pica::ListRepeatEnd;
     using enum Pica::ListRepeatEnd;
@@ -610,6 +614,7 @@ private:
     CommandList cmd_list;
     ListHandover list_handover;
     VideoCore::WorkRules* work_rules{};
+    bool run_ahead_suppressed{false};
     std::unique_ptr<ShaderEngine> shader_engine;
     /// Shades a few vertices while `shader_engine` does not have their shader ready
     std::unique_ptr<ShaderEngine> few_vertices_engine;

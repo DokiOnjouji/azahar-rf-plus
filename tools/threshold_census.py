@@ -24,6 +24,7 @@ DEFAULT_PATHS = [
     "src/video_core/heuristics/low_latency_pacing_policy.h",
     "src/video_core/heuristics/pacing_policy.h",
     "src/video_core/heuristics/resolution_policy.h",
+    "src/video_core/heuristics/run_ahead_gpu_skip_policy.h",
     "src/video_core/heuristics/scale_policy.h",
     "src/video_core/heuristics/subpixel_cull_policy.h",
     "src/video_core/liveness/column_use.h",

@@ -2,12 +2,15 @@
 // Licensed under GPLv2 or any later version
 // Refer to the misc/licenses/gplv2.txt file included.
 
+#include <array>
 #include <cmath>
+#include <span>
 #include <vector>
 #include <catch2/catch_test_macros.hpp>
 #include "core/heuristics/auto_frame_delay_policy.h"
 #include "video_core/heuristics/front_buffer_pacing_policy.h"
 #include "video_core/heuristics/low_latency_pacing_policy.h"
+#include "video_core/heuristics/run_ahead_gpu_skip_policy.h"
 
 namespace {
 
@@ -587,6 +590,224 @@ TEST_CASE("FrontBufferPacingPolicy: secondary CRTC release-fence clock lock, sch
 
     policy.Reset();
     CHECK_FALSE(policy.HasLockedSecondaryClock());
+}
+
+TEST_CASE("RunAheadGpuSkipPolicy: 60fps gating, 30fps opt-out, cross-frame liveness, and guards",
+          "[video_core][low_latency][run_ahead]") {
+    using Policy = VideoCore::RunAheadGpuSkipPolicy;
+    using Step = VideoCore::LivenessStep;
+    using Kind = VideoCore::LivenessKind;
+    using Range = VideoCore::MemoryRange;
+
+    constexpr Range COLOR_BUF{0x1F000000, 0x1F060000};
+    constexpr Range DEPTH_BUF{0x1F060000, 0x1F0C0000};
+    constexpr Range TOP_FB0{0x1F100000, 0x1F146500};
+    constexpr Range TOP_FB1{0x1F150000, 0x1F196500};
+    constexpr Range BOT_FB{0x1F200000, 0x1F238400};
+    constexpr Range HISTORY_TEX{0x1F300000, 0x1F320000};
+    constexpr Range INTERMEDIATE_BUF{0x1F340000, 0x1F360000};
+
+    constexpr u64 KEY_FILL_COLOR = 101;
+    constexpr u64 KEY_FILL_DEPTH = 102;
+    constexpr u64 KEY_DRAW_SCENE = 103;
+    constexpr u64 KEY_XFER_TOP0 = 104;
+    constexpr u64 KEY_XFER_TOP1 = 105;
+    constexpr u64 KEY_DRAW_BOT = 201;
+    constexpr u64 KEY_PREP_HISTORY = 301;
+    constexpr u64 KEY_WRITE_HISTORY = 302;
+
+    const auto make_fill = [](u64 key, Range dst) {
+        Step s{};
+        s.kind = Kind::Fill;
+        s.key = key;
+        s.writes[0] = dst;
+        s.replaces = true;
+        s.renews = true;
+        return s;
+    };
+    const auto make_draw = [](u64 key, Range color, Range depth, std::vector<Range> reads,
+                              bool replaces = false, bool always = false) {
+        Step s{};
+        s.kind = Kind::Draw;
+        s.key = key;
+        s.writes[0] = color;
+        s.writes[1] = depth;
+        s.replaces = replaces;
+        s.always_carried_out = always;
+        for (const Range& r : reads) {
+            s.reads.push_back(r);
+        }
+        return s;
+    };
+    const auto make_xfer = [](u64 key, Range src, Range dst) {
+        Step s{};
+        s.kind = Kind::Transfer;
+        s.key = key;
+        s.writes[0] = dst;
+        s.reads.push_back(src);
+        s.replaces = true;
+        s.renews = true;
+        s.shown = true;
+        return s;
+    };
+
+    Policy policy;
+
+    // 1. 30 fps cadence (alternating top swaps) must never enable full-rate skipping.
+    for (u32 v = 0; v < 120; ++v) {
+        policy.NoteVBlank((v % 2) == 0);
+    }
+    CHECK_FALSE(policy.IsFullRate());
+
+    // 2. 60 fps cadence requires REQUIRED_FULL_RATE_VBLANKS consecutive swaps.
+    for (u32 v = 0; v < Policy::Thresholds::REQUIRED_FULL_RATE_VBLANKS - 1; ++v) {
+        policy.NoteVBlank(true);
+        CHECK_FALSE(policy.IsFullRate());
+    }
+    policy.NoteVBlank(true);
+    CHECK(policy.IsFullRate());
+
+    // 3. Double-buffered 60 fps game: every frame clears COLOR/DEPTH, draws scene, transfers to
+    //    alternating TOP_FB0 / TOP_FB1. BOT_FB is static (drawn once in frame 0, never overwritten).
+    const std::vector<Step> frame_even = {
+        make_fill(KEY_FILL_COLOR, COLOR_BUF),
+        make_fill(KEY_FILL_DEPTH, DEPTH_BUF),
+        make_draw(KEY_DRAW_SCENE, COLOR_BUF, DEPTH_BUF, {COLOR_BUF, DEPTH_BUF}),
+        make_xfer(KEY_XFER_TOP0, COLOR_BUF, TOP_FB0),
+    };
+    const std::vector<Step> frame_odd = {
+        make_fill(KEY_FILL_COLOR, COLOR_BUF),
+        make_fill(KEY_FILL_DEPTH, DEPTH_BUF),
+        make_draw(KEY_DRAW_SCENE, COLOR_BUF, DEPTH_BUF, {COLOR_BUF, DEPTH_BUF}),
+        make_xfer(KEY_XFER_TOP1, COLOR_BUF, TOP_FB1),
+    };
+    std::vector<Step> frame_with_static_bot = frame_even;
+    frame_with_static_bot.push_back(make_draw(KEY_DRAW_BOT, BOT_FB, {}, {}, true));
+
+    // Analyze REQUIRED_SAFE_FRAMES consecutive frames for even/odd double buffering.
+    // Note: KEY_XFER_TOP0 appears in `previous` on odd frames (every 2 frames), while
+    // KEY_FILL_COLOR, KEY_FILL_DEPTH, KEY_DRAW_SCENE appear every frame.
+    u32 frame_num = 1;
+    for (u32 i = 0; i < Policy::Thresholds::REQUIRED_SAFE_FRAMES * 2; ++i) {
+        const bool odd = (i % 2) != 0;
+        const auto& prev = odd ? frame_odd : frame_with_static_bot;
+        const auto& curr = odd ? frame_even : frame_odd;
+        const std::array<Range, 2> active_disp{odd ? TOP_FB0 : TOP_FB1, BOT_FB};
+        policy.AnalyzeFrame(frame_num++, prev, curr, active_disp);
+    }
+
+    CHECK(policy.ShouldSkipOnSuppressedFrame(KEY_FILL_COLOR, false));
+    CHECK(policy.ShouldSkipOnSuppressedFrame(KEY_FILL_DEPTH, false));
+    CHECK(policy.ShouldSkipOnSuppressedFrame(KEY_DRAW_SCENE, false));
+    CHECK(policy.ShouldSkipOnSuppressedFrame(KEY_XFER_TOP0, false));
+    CHECK(policy.ShouldSkipOnSuppressedFrame(KEY_XFER_TOP1, false));
+    // Static bottom screen writer feeds active_displayed BOT_FB across frames -> NEVER skipped!
+    CHECK_FALSE(policy.ShouldSkipOnSuppressedFrame(KEY_DRAW_BOT, false));
+    // Explicit always_carried_out opt-out is always respected.
+    CHECK_FALSE(policy.ShouldSkipOnSuppressedFrame(KEY_DRAW_SCENE, true));
+
+    // 4. Transitive cross-frame feedback: `previous` computes INTERMEDIATE_BUF -> HISTORY_TEX,
+    //    and `current` samples HISTORY_TEX before overwriting it -> BOTH keys must stay protected!
+    const std::vector<Step> prev_feedback = {
+        make_draw(KEY_PREP_HISTORY, INTERMEDIATE_BUF, {}, {}, true),
+        make_draw(KEY_WRITE_HISTORY, HISTORY_TEX, {}, {INTERMEDIATE_BUF}, true),
+        make_fill(KEY_FILL_COLOR, COLOR_BUF),
+        make_draw(KEY_DRAW_SCENE, COLOR_BUF, {}, {COLOR_BUF}),
+        make_xfer(KEY_XFER_TOP0, COLOR_BUF, TOP_FB0),
+    };
+    const std::vector<Step> curr_feedback = {
+        make_fill(KEY_FILL_COLOR, COLOR_BUF),
+        make_draw(KEY_DRAW_SCENE, COLOR_BUF, {}, {COLOR_BUF, HISTORY_TEX}),
+        make_xfer(KEY_XFER_TOP1, COLOR_BUF, TOP_FB1),
+    };
+    const std::array<Range, 2> disp_fb1{TOP_FB1, BOT_FB};
+    for (u32 i = 0; i < Policy::Thresholds::REQUIRED_SAFE_FRAMES + 2; ++i) {
+        policy.AnalyzeFrame(frame_num++, prev_feedback, curr_feedback, disp_fb1);
+    }
+    CHECK_FALSE(policy.ShouldSkipOnSuppressedFrame(KEY_WRITE_HISTORY, false));
+    CHECK_FALSE(policy.ShouldSkipOnSuppressedFrame(KEY_PREP_HISTORY, false));
+    CHECK(policy.ShouldSkipOnSuppressedFrame(KEY_DRAW_SCENE, false));
+
+    // 5. Guest CPU readback (`LivenessKind::GuestRead`) in `current` protects `previous`'s writer.
+    Step guest_read{};
+    guest_read.kind = Kind::GuestRead;
+    guest_read.key = 999;
+    guest_read.reads.push_back(TOP_FB0);
+    std::vector<Step> curr_with_cpu_read = frame_odd;
+    curr_with_cpu_read.insert(curr_with_cpu_read.begin(), guest_read);
+    policy.AnalyzeFrame(frame_num++, frame_even, curr_with_cpu_read, disp_fb1);
+    CHECK_FALSE(policy.ShouldSkipOnSuppressedFrame(KEY_XFER_TOP0, false));
+    CHECK_FALSE(policy.ShouldSkipOnSuppressedFrame(KEY_DRAW_SCENE, false));
+}
+
+TEST_CASE("RunAheadGpuSkipPolicy: distrust exponential backoff, calm reset, eviction, and Reset",
+          "[video_core][low_latency][run_ahead]") {
+    using Policy = VideoCore::RunAheadGpuSkipPolicy;
+    using Step = VideoCore::LivenessStep;
+    using Kind = VideoCore::LivenessKind;
+    using Range = VideoCore::MemoryRange;
+
+    Policy policy;
+    for (u32 v = 0; v < Policy::Thresholds::REQUIRED_FULL_RATE_VBLANKS; ++v) {
+        policy.NoteVBlank(true);
+    }
+    REQUIRE(policy.IsFullRate());
+
+    // Exponential backoff on repeated mispredictions capped at MAX_DISTRUST_DOUBLINGS.
+    CHECK(policy.NoteMispredicted() == Policy::Thresholds::DISTRUST_FRAMES);
+    CHECK(policy.NoteMispredicted() == Policy::Thresholds::DISTRUST_FRAMES * 2);
+    CHECK(policy.NoteMispredicted() == Policy::Thresholds::DISTRUST_FRAMES * 4);
+    for (int i = 0; i < 10; ++i) {
+        (void)policy.NoteMispredicted();
+    }
+    const u32 max_distrust =
+        Policy::Thresholds::DISTRUST_FRAMES << Policy::Thresholds::MAX_DISTRUST_DOUBLINGS;
+    CHECK(policy.Distrust() == max_distrust);
+
+    // Ticking CALM_MULTIPLIER * max_distrust frames clears distrust and resets doubling exponent.
+    for (u64 f = 0; f < u64{max_distrust} * Policy::Thresholds::CALM_MULTIPLIER; ++f) {
+        policy.TickFrame();
+    }
+    CHECK(policy.Distrust() == 0);
+    CHECK(policy.NoteMispredicted() == Policy::Thresholds::DISTRUST_FRAMES);
+
+    // Bounded capacity (MAX_VERDICT_ENTRIES) and FORGET_AFTER eviction.
+    policy.Reset();
+    for (u32 v = 0; v < Policy::Thresholds::REQUIRED_FULL_RATE_VBLANKS; ++v) {
+        policy.NoteVBlank(true);
+    }
+    Step s{};
+    s.kind = Kind::Fill;
+    s.writes[0] = Range{0x1F000000, 0x1F001000};
+    s.replaces = true;
+    Step curr = s;
+    curr.key = 999999;
+    for (u32 i = 0; i < Policy::Thresholds::MAX_VERDICT_ENTRIES + 50; ++i) {
+        s.key = i + 1;
+        policy.AnalyzeFrame(i + 1, std::span<const Step>{&s, 1}, std::span<const Step>{&curr, 1},
+                            {});
+    }
+    CHECK(policy.KnownCount() <= Policy::Thresholds::MAX_VERDICT_ENTRIES);
+
+    // EvictStale removes entries older than FORGET_AFTER.
+    policy.EvictStale(static_cast<u32>(Policy::Thresholds::MAX_VERDICT_ENTRIES + 50) +
+                      Policy::Thresholds::FORGET_AFTER + 10);
+    CHECK(policy.KnownCount() == 0);
+
+    // NoteSkipped stats + Reset().
+    policy.NoteSkipped(Kind::Draw);
+    policy.NoteSkipped(Kind::Fill);
+    policy.NoteSkipped(Kind::Transfer);
+    const auto st = policy.GetStats();
+    CHECK(st.skipped_draws == 1);
+    CHECK(st.skipped_fills == 1);
+    CHECK(st.skipped_transfers == 1);
+
+    policy.Reset();
+    CHECK_FALSE(policy.IsFullRate());
+    CHECK(policy.Distrust() == 0);
+    CHECK(policy.KnownCount() == 0);
+    CHECK(policy.GetStats().skipped_draws == 0);
 }
 
 } // namespace

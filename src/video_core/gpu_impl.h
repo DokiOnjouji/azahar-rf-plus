@@ -83,6 +83,9 @@ struct GPU::Impl {
         /// Run-Ahead suppressed VBlank marker: notifies FrameLiveness of display reads without
         /// composing/presenting so unseen-work pruning never drops draws on rollback frames.
         bool is_suppressed_present{};
+        /// True when enqueued while Run-Ahead is suppressing presentation (canonical replay or
+        /// intermediate priming frame), allowing proven display-only GPU work to be omitted.
+        bool run_ahead_suppressed{};
         u64 present_vblank{};
         /// When it was put into the queue, on the host's clock
         std::chrono::steady_clock::time_point queued_at{};

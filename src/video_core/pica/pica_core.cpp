@@ -390,7 +390,8 @@ void PicaCore::ProcessCmdList(PAddr list, u32 size, bool ignore_list) [[hot]] {
     // A list sent again unchanged need not be drawn again: see ListRepeat
     ListRepeat& repeat = *list_repeat;
     repeat.record = nullptr;
-    const bool followed = head != nullptr && !debug_context && rasterizer->KeepsListResults()
+    const bool followed = head != nullptr && !debug_context && !run_ahead_suppressed &&
+                          rasterizer->KeepsListResults()
 #ifdef CITRA_ENABLE_TRACE_MARKERS
                           && !VideoCore::FrameStateDump::IsActive()
 #endif

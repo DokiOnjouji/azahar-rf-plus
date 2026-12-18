@@ -71,15 +71,33 @@ FrameLiveness::~FrameLiveness() = default;
 void FrameLiveness::UpdateActive() {
     // Only with one eye on display is there an image nobody sees for certain. The setting is
     // the one that used to leave out the right eye by the order things are rendered in.
+    // When Run-Ahead is enabled, keep FrameLiveness active to feed RunAheadGpuSkipPolicy even if
+    // right-eye omission is disabled or stereoscopic 3D is active.
     const bool stereo_shown =
         Settings::values.render_3d.GetValue() != Settings::StereoRenderOption::Off &&
         Settings::values.render_3d_which_display.GetValue() != Settings::StereoWhichDisplay::None;
-    const bool wanted = allowed && Settings::values.disable_right_eye_render.GetValue() &&
-                        !stereo_shown;
+    right_eye_active =
+        allowed && Settings::values.disable_right_eye_render.GetValue() && !stereo_shown;
+    const bool wanted = right_eye_active || Settings::values.run_ahead_frames.GetValue() > 0;
     if (wanted != active) {
         active = wanted;
         Forget();
     }
+}
+
+void FrameLiveness::SetRunAheadSuppressed(bool suppressed) noexcept {
+    if (run_ahead_suppressed != suppressed) {
+        run_ahead_suppressed = suppressed;
+        events++;
+    }
+}
+
+void FrameLiveness::ResetRunAheadSkip() {
+    replay_stale.Clear();
+    replay_stale_before.Clear();
+    just_left_out_replay = false;
+    swapped_top_this_vblank = false;
+    run_ahead_skip_policy.Reset();
 }
 
 void FrameLiveness::Forget() {
@@ -98,6 +116,7 @@ void FrameLiveness::Forget() {
     written.Clear();
     written_coarse.fill(0);
     stale.Clear();
+    ResetRunAheadSkip();
     shown_places.clear();
     unseen_places.clear();
     column_use_tracker.Clear();
@@ -351,17 +370,24 @@ FrameLiveness::DrawSignature FrameLiveness::SignatureOf(const Pica::RegsInternal
 }
 
 void FrameLiveness::OnDone() {
-    if (!active || !just_left_out || too_many_steps || current.empty()) {
+    if (!active || (!just_left_out && !just_left_out_replay) || too_many_steps || current.empty()) {
         return;
     }
-    just_left_out = false;
-    stale = stale_before;
+    if (just_left_out) {
+        just_left_out = false;
+        stale = stale_before;
+    }
+    if (just_left_out_replay) {
+        just_left_out_replay = false;
+        replay_stale = replay_stale_before;
+    }
     last_carried_out = true;
     CarryOut(current.back());
 }
 
 Vote FrameLiveness::OnDraw(DrawFacts& facts) {
     just_left_out = false;
+    just_left_out_replay = false;
     if (!active) {
         return Vote::Carry;
     }
@@ -541,6 +567,7 @@ bool FrameLiveness::ShouldAllowDraw(const Pica::RegsInternal& regs, bool replace
     draws_asked++;
     bool compare = false;
     if (plain && draw_memo.valid && draw_memo.events == events &&
+        draw_memo.run_ahead_suppressed == run_ahead_suppressed &&
         draw_memo.signature == signature) {
         // One in 64 of them goes the long way all the same and is compared with the memo
         compare = (++memo_checks & 63) == 0;
@@ -548,7 +575,11 @@ bool FrameLiveness::ShouldAllowDraw(const Pica::RegsInternal& regs, bool replace
             draws_repeated++;
             seen[static_cast<std::size_t>(Kind::Draw)]++;
             if (!draw_memo.carried_out) {
-                left_out[static_cast<std::size_t>(Kind::Draw)]++;
+                if (draw_memo.skipped_for_replay) {
+                    run_ahead_skip_policy.NoteSkipped(Kind::Draw);
+                } else {
+                    left_out[static_cast<std::size_t>(Kind::Draw)]++;
+                }
             } else if (draw_memo.kept_for_later) {
                 kept_for_later[static_cast<std::size_t>(Kind::Draw)]++;
             }
@@ -842,11 +873,14 @@ bool FrameLiveness::ShouldAllowDraw(const Pica::RegsInternal& regs, bool replace
     draw_memo.key = key;
     draw_memo.carried_out = carried_out;
     draw_memo.kept_for_later = kept_for_later[static_cast<std::size_t>(Kind::Draw)] != kept_before;
+    draw_memo.run_ahead_suppressed = run_ahead_suppressed;
+    draw_memo.skipped_for_replay = just_left_out_replay;
     return carried_out;
 }
 
 bool FrameLiveness::ShouldAllowTransfer(const Pica::DisplayTransferConfig& config) {
     just_left_out = false;
+    just_left_out_replay = false;
     if (!active) {
         return true;
     }
@@ -960,6 +994,7 @@ bool FrameLiveness::ShouldAllowTransfer(const Pica::DisplayTransferConfig& confi
 
 bool FrameLiveness::ShouldAllowFill(const Pica::MemoryFillConfig& config) {
     just_left_out = false;
+    just_left_out_replay = false;
     if (!active) {
         return true;
     }
@@ -987,17 +1022,23 @@ bool FrameLiveness::Submit(Step& step) {
     step.shown = step.shown || IsShown(step.writes[0]);
     step.is_image = step.shown || IsImage(step.kind, step.writes[0]);
 
-    bool leave_out = false;
-    if (!step.shown && !step.always_carried_out) {
+    bool leave_out_right_eye = false;
+    bool leave_out_replay = false;
+    if (right_eye_active && !step.shown && !step.always_carried_out) {
         bool kept = false;
-        leave_out = trust_policy.ShouldLeaveOut(step.key, kept);
+        leave_out_right_eye = trust_policy.ShouldLeaveOut(step.key, kept);
         if (kept) {
             kept_for_later[kind]++;
         }
     }
+    if (!leave_out_right_eye && run_ahead_suppressed &&
+        run_ahead_skip_policy.ShouldSkipOnSuppressedFrame(step.key, step.always_carried_out)) {
+        leave_out_replay = true;
+    }
+    const bool leave_out = leave_out_right_eye || leave_out_replay;
 
     seen[kind]++;
-    if (leave_out) {
+    if (leave_out_right_eye) {
         left_out[kind]++;
         stale_before = stale;
         just_left_out = true;
@@ -1013,6 +1054,13 @@ bool FrameLiveness::Submit(Step& step) {
                                                  static_cast<u32>(current.size()), {}});
         }
 #endif
+    } else if (leave_out_replay) {
+        run_ahead_skip_policy.NoteSkipped(step.kind);
+        replay_stale_before = replay_stale;
+        just_left_out_replay = true;
+        for (const MemoryRange& write : step.writes) {
+            replay_stale.Add(write);
+        }
     } else {
         CarryOut(step);
     }
@@ -1034,6 +1082,7 @@ bool FrameLiveness::Submit(Step& step) {
 }
 
 void FrameLiveness::CarryOut(const Step& step) {
+    UpdateReplayStaleOnCarryOut(step);
     if (stale.Empty()) {
         return;
     }
@@ -1126,6 +1175,9 @@ void FrameLiveness::GuestRead(const MemoryRange& range) {
     if (!stale.Empty() && stale.Intersects(range)) {
         Mispredicted("the game", range);
     }
+    if (!replay_stale.Empty() && replay_stale.Intersects(range)) {
+        NoteReplayMispredicted("the game", range);
+    }
     if (!WrittenIntersects(range)) {
         return;
     }
@@ -1184,6 +1236,9 @@ void FrameLiveness::NoteDisplay() {
         if (!stale.Empty() && stale.Intersects(place)) {
             Mispredicted("the display", place);
         }
+        if (!replay_stale.Empty() && replay_stale.Intersects(place)) {
+            NoteReplayMispredicted("the display", place);
+        }
         // Games swap between a few framebuffers: what goes into any of them is for display
         NotePlace(shown_places, place);
         if (screen == 0) {
@@ -1198,6 +1253,47 @@ void FrameLiveness::NoteDisplay() {
             }
         }
     }
+    run_ahead_skip_policy.NoteVBlank(swapped_top_this_vblank);
+    swapped_top_this_vblank = false;
+}
+
+void FrameLiveness::NoteSuppressedVBlank() {
+    if (!active) {
+        return;
+    }
+    events++;
+    const auto& screens = gpu.impl->pica.regs.framebuffer_config;
+    const bool right_eye =
+        Settings::values.mono_render_option.GetValue() == Settings::MonoRenderOption::RightEye;
+    for (u32 screen = 0; screen < 2; screen++) {
+        const auto& framebuffer = screens[screen];
+        const bool right = screen == 0 && right_eye && framebuffer.address_right1 != 0 &&
+                           framebuffer.address_right2 != 0;
+        const PAddr address =
+            framebuffer.active_fb == 0
+                ? (right ? framebuffer.address_right1 : framebuffer.address_left1)
+                : (right ? framebuffer.address_right2 : framebuffer.address_left2);
+        if (address == 0) {
+            continue;
+        }
+        const MemoryRange place{address, address + framebuffer.stride * framebuffer.height};
+        if (place.Empty()) {
+            continue;
+        }
+        NotePlace(shown_places, place);
+        if (screen == 0) {
+            const PAddr other =
+                framebuffer.active_fb == 0
+                    ? (right ? framebuffer.address_left1 : framebuffer.address_right1)
+                    : (right ? framebuffer.address_left2 : framebuffer.address_right2);
+            if (other != 0 && other != address) {
+                NotePlace(unseen_places,
+                          MemoryRange{other, other + framebuffer.stride * framebuffer.height});
+            }
+        }
+    }
+    run_ahead_skip_policy.NoteVBlank(swapped_top_this_vblank);
+    swapped_top_this_vblank = false;
 }
 
 void FrameLiveness::NotePlace(Places& places, const MemoryRange& place) const {
@@ -1295,13 +1391,109 @@ void FrameLiveness::Mispredicted(const char* reader, const MemoryRange& range) {
     events++;
 }
 
+void FrameLiveness::NoteReplayMispredicted(const char* reader, const MemoryRange& range) {
+    const u32 distrust_frames = run_ahead_skip_policy.NoteMispredicted();
+    LOG_WARNING(HW_GPU,
+                "[RUNAHEAD-GPU] Replay-skipped work was needed: {} reads {:08X}-{:08X}. "
+                "Rendering suppressed frames in full for {} frames",
+                reader, range.start, range.end, distrust_frames);
+    replay_stale.Clear();
+    events++;
+}
+
+void FrameLiveness::UpdateReplayStaleOnCarryOut(const Step& step) {
+    if (replay_stale.Empty()) {
+        return;
+    }
+    static constexpr std::array<const char*, static_cast<std::size_t>(Kind::Count)> names{
+        "a draw for display", "a texture copy for display", "a display transfer to a screen",
+        "a memory fill", "the game"};
+    const auto kind = static_cast<std::size_t>(step.kind);
+    const auto renew = [this, &step] {
+        if (step.renews) {
+            replay_stale.Remove(step.writes[0]);
+        }
+        if (step.last_row != 0) {
+            if (step.replaces_depth && step.replaces_stencil) {
+                replay_stale.Remove(step.writes[1]);
+            } else {
+                if (step.replaces_depth) {
+                    replay_stale.RemoveLayout(step.writes[1]);
+                }
+                if (step.replaces_stencil) {
+                    replay_stale.RemoveLayout(step.writes[2]);
+                }
+            }
+        }
+    };
+    if (step.last_row != 0) {
+        u32 first_stale = 0;
+        u32 last_stale = 0;
+        const MemoryRange* stale_for_rows = nullptr;
+        if (!LivenessGraphSolver::StaleRows(step, replay_stale, first_stale, last_stale,
+                                            stale_for_rows)) {
+            renew();
+        } else if (step.shown && !run_ahead_suppressed &&
+                   (step.kind != Kind::Transfer ||
+                    IsShown(LivenessGraphSolver::RowsOf(step, 0, first_stale, last_stale)))) {
+            NoteReplayMispredicted(names[kind], *stale_for_rows);
+        } else {
+            renew();
+            for (u32 buffer = 0; buffer < step.writes.size(); buffer++) {
+                if (!step.writes[buffer].Empty()) {
+                    replay_stale.Add(
+                        LivenessGraphSolver::RowsOf(step, buffer, first_stale, last_stale));
+                }
+            }
+        }
+        return;
+    }
+    const auto stale_read = std::ranges::find_if(
+        step.reads, [this](const MemoryRange& read) { return replay_stale.Intersects(read); });
+    if (stale_read == step.reads.end()) {
+        renew();
+    } else if (step.shown && !run_ahead_suppressed) {
+        NoteReplayMispredicted(names[kind], *stale_read);
+    } else {
+        for (const MemoryRange& write : step.writes) {
+            replay_stale.Add(write);
+        }
+    }
+}
+
 void FrameLiveness::LookAtLastFrames() {
     if (too_many_steps || previous_too_many_steps) {
         trust_policy.ResetStreaks();
+        run_ahead_skip_policy.ResetStreaks();
         return;
     }
     const std::size_t total = previous.size() + current.size();
     if (total == 0) {
+        return;
+    }
+    if (Settings::values.run_ahead_frames.GetValue() > 0 && !previous.empty() && !current.empty()) {
+        const auto& screens = gpu.impl->pica.regs.framebuffer_config;
+        const bool right_eye =
+            Settings::values.mono_render_option.GetValue() == Settings::MonoRenderOption::RightEye;
+        boost::container::static_vector<MemoryRange, 2> active_displayed;
+        for (u32 screen = 0; screen < 2; screen++) {
+            const auto& framebuffer = screens[screen];
+            const bool right = screen == 0 && right_eye && framebuffer.address_right1 != 0 &&
+                               framebuffer.address_right2 != 0;
+            const PAddr address =
+                framebuffer.active_fb == 0
+                    ? (right ? framebuffer.address_right1 : framebuffer.address_left1)
+                    : (right ? framebuffer.address_right2 : framebuffer.address_left2);
+            if (address != 0) {
+                const MemoryRange place{address, address + framebuffer.stride * framebuffer.height};
+                if (!place.Empty()) {
+                    active_displayed.push_back(place);
+                }
+            }
+        }
+        run_ahead_skip_policy.AnalyzeFrame(frame, previous, current, active_displayed);
+    }
+    if (!right_eye_active) {
         return;
     }
     if ((Common::TraceMarkers::Experiments6() & Common::TraceMarkers::ExplainUnseenWork) == 0) {
@@ -1329,6 +1521,7 @@ void FrameLiveness::EndFrame() {
     if (!active) {
         return;
     }
+    swapped_top_this_vblank = true;
     frame++;
     events++;
     LookAtLastFrames();
@@ -1396,8 +1589,24 @@ void FrameLiveness::EndFrame() {
 #endif
 
     trust_policy.TickFrame();
+    run_ahead_skip_policy.TickFrame();
+    if (frame % 300 == 0 && Settings::values.run_ahead_frames.GetValue() > 0) {
+        const auto rstats = run_ahead_skip_policy.GetStats();
+        if (rstats.skipped_draws + rstats.skipped_fills + rstats.skipped_transfers +
+                rstats.mispredictions >
+            0) {
+            LOG_INFO(HW_GPU,
+                     "[RUNAHEAD-GPU] replay skipped: {} draws, {} fills, {} transfers | "
+                     "mispred={} full_rate={} distrust={} known={}",
+                     rstats.skipped_draws, rstats.skipped_fills, rstats.skipped_transfers,
+                     rstats.mispredictions, run_ahead_skip_policy.IsFullRate(),
+                     run_ahead_skip_policy.Distrust(), run_ahead_skip_policy.KnownCount());
+            run_ahead_skip_policy.ResetStats();
+        }
+    }
     if (frame % 256 == 0) {
         trust_policy.EvictStale(frame);
+        run_ahead_skip_policy.EvictStale(frame);
         for (Places* places : {&shown_places, &unseen_places}) {
             places->erase(std::remove_if(places->begin(), places->end(),
                                          [this](const ShownPlace& place) {
