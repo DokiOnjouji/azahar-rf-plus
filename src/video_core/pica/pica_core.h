@@ -583,6 +583,7 @@ public:
 
     void SetRunAheadSuppressed(bool suppressed) noexcept {
         run_ahead_suppressed = suppressed;
+        list_handover.SetRunAheadSuppressed(suppressed);
     }
 
     /// Command lists sent again unchanged (see list_repeat_policy.h).

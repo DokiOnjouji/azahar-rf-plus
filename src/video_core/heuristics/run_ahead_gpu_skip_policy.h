@@ -74,6 +74,12 @@ public:
         /// Maximum steps per frame eligible for cross-frame analysis; frames exceeding this cap
         /// reset streaks and fall back to rendering everything.
         static constexpr std::size_t MAX_STEPS_PER_FRAME = 1024;
+
+        /// Minimum proven display-only draws skipped on suppressed frames before allowing the
+        /// emulation thread to use the lightweight handover path on suppressed frames (omitting
+        /// vertex/index draw tracking, render-target extraction, volatile draw-page snapshotting,
+        /// and decoder rewrite-check memcmp).
+        static constexpr u64 MIN_SKIPPED_DRAWS_FOR_HANDOVER_OPT = 16;
     };
 
     struct Stats {
@@ -193,10 +199,19 @@ public:
         return it != verdicts.end() && it->second.safe_streak >= Thresholds::REQUIRED_SAFE_FRAMES;
     }
 
+    /// True when suppressed-frame replay skipping is actively omitting display-only draws with
+    /// zero distrust, so the emulation thread may skip expensive `TakeCalledLists` handover
+    /// scanning/copying on `run_ahead_suppressed` command lists.
+    [[nodiscard]] bool ShouldSkipSuppressedHandover() const noexcept {
+        return IsFullRate() && distrust == 0 &&
+               total_skipped_draws >= Thresholds::MIN_SKIPPED_DRAWS_FOR_HANDOVER_OPT;
+    }
+
     void NoteSkipped(LivenessKind kind) noexcept {
         switch (kind) {
         case LivenessKind::Draw:
             ++stats.skipped_draws;
+            ++total_skipped_draws;
             break;
         case LivenessKind::Fill:
             ++stats.skipped_fills;
@@ -221,6 +236,7 @@ public:
         ++distrust_doublings;
         last_distrust = distrust;
         frames_since_wrong_guess = 0;
+        total_skipped_draws = 0;
         ++stats.mispredictions;
         ResetStreaks();
         return distrust;
@@ -255,6 +271,7 @@ public:
         distrust_doublings = 0;
         last_distrust = 0;
         frames_since_wrong_guess = 0;
+        total_skipped_draws = 0;
         stats = {};
     }
 
@@ -350,6 +367,7 @@ private:
     u32 distrust_doublings{};
     u32 last_distrust{};
     u64 frames_since_wrong_guess{};
+    u64 total_skipped_draws{};
     Stats stats{};
 };
 

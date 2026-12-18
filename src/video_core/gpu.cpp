@@ -734,6 +734,12 @@ Result GPU::Submit(const Service::GSP::Command& command) {
                 item.list_copy.assign(bytes, bytes + readable);
                 // (Nothing but zeroes where the memory ends before that)
                 item.list_copy.resize(list_size + Pica::PicaCore::LIST_SLACK);
+                // On suppressed Run-Ahead replay frames where FrameLiveness is actively omitting
+                // proven display-only draws, still copy called sub-lists (avoiding GpuGuard
+                // CalledList volatile-page pollution), but omit vertex/index draw tracking,
+                // render-target extraction, and volatile draw-page snapshotting.
+                const bool light_suppressed_handover =
+                    item.run_ahead_suppressed && frame_liveness->ShouldSkipSuppressedHandover();
                 if ((Common::TraceMarkers::Experiments3() &
                      Common::TraceMarkers::LiveCalledLists) == 0) [[likely]] {
                     // And the lists it jumps to. Where they are is in registers that the
@@ -748,17 +754,23 @@ Result GPU::Submit(const Service::GSP::Command& command) {
                     // while the game keeps writing pages of such data: those are copied for
                     // the list, the others of that kind are not. The registers that takes are
                     // known from the last look at them on, as long as every list is followed.
-                    impl->list_scan_draws_known = impl->memory.BeginWantedCopies() &&
-                                                  (nothing_pending || impl->list_scan_draws_known);
-                    draws_followed = impl->list_scan_draws_known;
+                    if (light_suppressed_handover) {
+                        impl->list_scan_draws_known = false;
+                        draws_followed = false;
+                    } else {
+                        impl->list_scan_draws_known =
+                            impl->memory.BeginWantedCopies() &&
+                            (nothing_pending || impl->list_scan_draws_known);
+                        draws_followed = impl->list_scan_draws_known;
+                    }
                     item.has_called_lists = true;
                     const auto take_start = std::chrono::steady_clock::now();
                     item.called_lists.reserve(impl->called_lists_room);
                     item.called_bytes.reserve(impl->called_bytes_room);
-                    if (!Pica::PicaCore::TakeCalledLists(impl->memory, item.list_copy.data(),
-                                                         list_size, readable, impl->list_scan,
-                                                         draws_followed, item.called_lists,
-                                                         item.called_bytes, &impl->list_targets)) {
+                    if (!Pica::PicaCore::TakeCalledLists(
+                            impl->memory, item.list_copy.data(), list_size, readable,
+                            impl->list_scan, draws_followed, item.called_lists, item.called_bytes,
+                            light_suppressed_handover ? nullptr : &impl->list_targets)) {
                         // Too many to take along: the game goes on when they are decoded
                         may_tell_early = false;
                         impl->called_not_all++;
@@ -791,14 +803,17 @@ Result GPU::Submit(const Service::GSP::Command& command) {
         } else if (command.id != CommandId::MemoryFill) {
             pace_target = PaceTargetOf(command);
         }
+        const bool skip_list_snapshots =
+            command.id == CommandId::SubmitCmdList && item.run_ahead_suppressed &&
+            frame_liveness->ShouldSkipSuppressedHandover();
         const std::span<const std::pair<PAddr, u32>> named_writes =
             command.id == CommandId::SubmitCmdList
                 ? std::span<const std::pair<PAddr, u32>>{impl->list_targets}
                 : std::span<const std::pair<PAddr, u32>>{written};
-        impl->memory.ArmGpuReferences(command.id == CommandId::SubmitCmdList, is_transfer,
-                                      impl->queued_seq, impl->done_seq.load(), source_addr,
-                                      source_size, named_writes, draws_followed,
-                                      item.snapshot_pages, item.snapshot_bytes);
+        impl->memory.ArmGpuReferences(
+            command.id == CommandId::SubmitCmdList && !skip_list_snapshots, is_transfer,
+            impl->queued_seq, impl->done_seq.load(), source_addr, source_size, named_writes,
+            draws_followed, item.snapshot_pages, item.snapshot_bytes);
     }
     std::vector<Impl::RaisedInterrupt> tell;
     {

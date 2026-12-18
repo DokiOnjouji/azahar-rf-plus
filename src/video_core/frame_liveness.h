@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -135,6 +136,13 @@ public:
 
     /// Resets learned Run-Ahead replay skip state (title switch or non-Run-Ahead state load).
     void ResetRunAheadSkip();
+
+    /// Lock-free query for the emulation thread: true when suppressed-frame GPU skipping is
+    /// actively omitting display-only draws with zero distrust, allowing `GPU::Submit` to skip
+    /// expensive `TakeCalledLists` scanning/copying on `run_ahead_suppressed` command lists.
+    [[nodiscard]] bool ShouldSkipSuppressedHandover() const noexcept {
+        return skip_suppressed_handover.load(std::memory_order_acquire);
+    }
 
     /// Called when the game swaps the buffers of the top screen
     void EndFrame();
@@ -328,6 +336,9 @@ private:
     MemoryRanges replay_stale;
     MemoryRanges replay_stale_before;
     bool just_left_out_replay = false;
+    /// Published from the decoder thread whenever RunAheadGpuSkipPolicy's handover eligibility
+    /// changes so `GPU::Submit` on the emulation thread can read it lock-free.
+    std::atomic<bool> skip_suppressed_handover{false};
 #ifdef CITRA_ENABLE_TRACE_MARKERS
     /// For the log of builds that say more: the steps left out since the last wrong guess, one
     /// of each kind, so that a wrong guess can say which of them wrote what was then read

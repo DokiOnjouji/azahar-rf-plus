@@ -794,7 +794,26 @@ TEST_CASE("RunAheadGpuSkipPolicy: distrust exponential backoff, calm reset, evic
                       Policy::Thresholds::FORGET_AFTER + 10);
     CHECK(policy.KnownCount() == 0);
 
-    // NoteSkipped stats + Reset().
+    // NoteSkipped stats + ShouldSkipSuppressedHandover gating + Reset().
+    CHECK_FALSE(policy.ShouldSkipSuppressedHandover());
+    for (u64 i = 0; i < Policy::Thresholds::MIN_SKIPPED_DRAWS_FOR_HANDOVER_OPT - 1; ++i) {
+        policy.NoteSkipped(Kind::Draw);
+    }
+    CHECK_FALSE(policy.ShouldSkipSuppressedHandover());
+    policy.NoteSkipped(Kind::Draw);
+    CHECK(policy.ShouldSkipSuppressedHandover());
+
+    // Any misprediction or 30 fps drop immediately disables suppressed-handover skipping.
+    policy.NoteVBlank(false);
+    CHECK_FALSE(policy.ShouldSkipSuppressedHandover());
+    for (u32 v = 0; v < Policy::Thresholds::REQUIRED_FULL_RATE_VBLANKS; ++v) {
+        policy.NoteVBlank(true);
+    }
+    CHECK(policy.ShouldSkipSuppressedHandover());
+    (void)policy.NoteMispredicted();
+    CHECK_FALSE(policy.ShouldSkipSuppressedHandover());
+
+    policy.ResetStats();
     policy.NoteSkipped(Kind::Draw);
     policy.NoteSkipped(Kind::Fill);
     policy.NoteSkipped(Kind::Transfer);
@@ -805,6 +824,7 @@ TEST_CASE("RunAheadGpuSkipPolicy: distrust exponential backoff, calm reset, evic
 
     policy.Reset();
     CHECK_FALSE(policy.IsFullRate());
+    CHECK_FALSE(policy.ShouldSkipSuppressedHandover());
     CHECK(policy.Distrust() == 0);
     CHECK(policy.KnownCount() == 0);
     CHECK(policy.GetStats().skipped_draws == 0);

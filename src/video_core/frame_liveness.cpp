@@ -98,6 +98,7 @@ void FrameLiveness::ResetRunAheadSkip() {
     just_left_out_replay = false;
     swapped_top_this_vblank = false;
     run_ahead_skip_policy.Reset();
+    skip_suppressed_handover.store(false, std::memory_order_release);
 }
 
 void FrameLiveness::Forget() {
@@ -1056,6 +1057,8 @@ bool FrameLiveness::Submit(Step& step) {
 #endif
     } else if (leave_out_replay) {
         run_ahead_skip_policy.NoteSkipped(step.kind);
+        skip_suppressed_handover.store(run_ahead_skip_policy.ShouldSkipSuppressedHandover(),
+                                       std::memory_order_release);
         replay_stale_before = replay_stale;
         just_left_out_replay = true;
         for (const MemoryRange& write : step.writes) {
@@ -1254,6 +1257,8 @@ void FrameLiveness::NoteDisplay() {
         }
     }
     run_ahead_skip_policy.NoteVBlank(swapped_top_this_vblank);
+    skip_suppressed_handover.store(run_ahead_skip_policy.ShouldSkipSuppressedHandover(),
+                                   std::memory_order_release);
     swapped_top_this_vblank = false;
 }
 
@@ -1293,6 +1298,8 @@ void FrameLiveness::NoteSuppressedVBlank() {
         }
     }
     run_ahead_skip_policy.NoteVBlank(swapped_top_this_vblank);
+    skip_suppressed_handover.store(run_ahead_skip_policy.ShouldSkipSuppressedHandover(),
+                                   std::memory_order_release);
     swapped_top_this_vblank = false;
 }
 
@@ -1393,6 +1400,7 @@ void FrameLiveness::Mispredicted(const char* reader, const MemoryRange& range) {
 
 void FrameLiveness::NoteReplayMispredicted(const char* reader, const MemoryRange& range) {
     const u32 distrust_frames = run_ahead_skip_policy.NoteMispredicted();
+    skip_suppressed_handover.store(false, std::memory_order_release);
     LOG_WARNING(HW_GPU,
                 "[RUNAHEAD-GPU] Replay-skipped work was needed: {} reads {:08X}-{:08X}. "
                 "Rendering suppressed frames in full for {} frames",
@@ -1590,6 +1598,8 @@ void FrameLiveness::EndFrame() {
 
     trust_policy.TickFrame();
     run_ahead_skip_policy.TickFrame();
+    skip_suppressed_handover.store(run_ahead_skip_policy.ShouldSkipSuppressedHandover(),
+                                   std::memory_order_release);
     if (frame % 300 == 0 && Settings::values.run_ahead_frames.GetValue() > 0) {
         const auto rstats = run_ahead_skip_policy.GetStats();
         if (rstats.skipped_draws + rstats.skipped_fills + rstats.skipped_transfers +
