@@ -586,6 +586,20 @@ public:
             return am;
         }
 
+        bool NeedsRunAheadHostTransfer() const override {
+            return true;
+        }
+        const void* GetRunAheadModuleKey() const override {
+            return am.get();
+        }
+        void TransferHostStateFrom(Kernel::SessionRequestHandler& prev) override {
+            if (am) {
+                if (auto prev_mod = static_cast<Interface&>(prev).am; prev_mod && prev_mod != am) {
+                    am->CopyTitleCachesFrom(*prev_mod);
+                }
+            }
+        }
+
         void UseArticClient(std::shared_ptr<Network::ArticBase::Client>& client) {
             artic_client = client;
         }

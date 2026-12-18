@@ -20,6 +20,7 @@
 #include "common/logging/log.h"
 #include "common/string_util.h"
 #include "core/core.h"
+#include "core/run_ahead_checkpoint_context.h"
 #include "core/file_sys/archive_systemsavedata.h"
 #include "core/file_sys/directory_backend.h"
 #include "core/file_sys/errors.h"
@@ -1510,7 +1511,7 @@ Module::Interface::Interface(std::shared_ptr<Module> cecd, const char* name, u32
     : ServiceFramework(name, max_session), cecd(std::move(cecd)) {}
 
 Module::Module(Core::System& system) : system(system) {
-    if (Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+    if (Core::RunAheadCheckpointContext::IsActive()) {
         return;
     }
     using namespace Kernel;

@@ -30,6 +30,7 @@
 #include "core/hle/kernel/thread.h"
 #include "core/hle/result.h"
 #include "core/memory.h"
+#include "core/run_ahead_checkpoint_context.h"
 
 SERIALIZE_EXPORT_IMPL(Kernel::Thread)
 SERIALIZE_EXPORT_IMPL(Kernel::WakeupCallback)
@@ -81,7 +82,7 @@ void Thread::serialize(Archive& ar, const unsigned int file_version) {
             ar & wakeup_callback;
         }
     }
-    if (!Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+    if (!Core::RunAheadCheckpointContext::IsActive()) {
         ar & wakeup_callback;
     }
     ar & unschedule_mode;

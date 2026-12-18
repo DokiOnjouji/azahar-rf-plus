@@ -10,7 +10,7 @@
 #include <boost/container/static_vector.hpp>
 #include <boost/serialization/binary_object.hpp>
 #include "common/vector_math.h"
-#include "core/memory.h"
+#include "core/run_ahead_checkpoint_context.h"
 #include "video_core/pica/packed_attribute.h"
 #include "video_core/pica_types.h"
 
@@ -43,7 +43,7 @@ private:
     friend class boost::serialization::access;
     template <class Archive>
     void serialize(Archive& ar, const u32 file_version) {
-        if (Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+        if (Core::RunAheadCheckpointContext::IsActive()) {
             ar& boost::serialization::make_binary_object(f.data(), sizeof(f));
             ar& boost::serialization::make_binary_object(b.data(), sizeof(b));
             ar& boost::serialization::make_binary_object(i.data(), sizeof(i));
@@ -250,7 +250,7 @@ private:
     void serialize(Archive& ar, const u32 file_version) {
         ar & uniforms;
         ar & uniform_queue;
-        if (Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+        if (Core::RunAheadCheckpointContext::IsActive()) {
             const u32 prev_code_len = std::min(biggest_program_size, MAX_PROGRAM_CODE_LENGTH);
             const u32 prev_swiz_len = std::min(biggest_swizzle_size, MAX_SWIZZLE_DATA_LENGTH);
             u32 code_len = prev_code_len;

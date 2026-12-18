@@ -204,6 +204,10 @@ public:
     explicit Y2R_U(Core::System& system);
     ~Y2R_U() override;
 
+    std::string_view GetRunAheadFamily(std::string_view) const override {
+        return "cam";
+    }
+
 private:
     void SetInputFormat(Kernel::HLERequestContext& ctx);
     void GetInputFormat(Kernel::HLERequestContext& ctx);

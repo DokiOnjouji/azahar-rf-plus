@@ -68,6 +68,10 @@ public:
 
     void HandleSyncRequest(Kernel::HLERequestContext& context) override;
 
+    std::string_view GetRunAheadFamily(std::string_view) const override {
+        return std::string_view{service_name}.substr(0, run_ahead_family_len);
+    }
+
     /// Retrieves name of a function based on the header code. For IPC Recorder.
     std::string GetFunctionName(IPC::Header header) const;
 
@@ -98,6 +102,8 @@ private:
 
     /// Identifier string used to connect to the service.
     std::string service_name;
+    /// Cached prefix length before the first ':' for O(1) Run-Ahead family grouping.
+    std::size_t run_ahead_family_len;
     /// Maximum number of concurrent sessions that this service can handle.
     u32 max_sessions;
 

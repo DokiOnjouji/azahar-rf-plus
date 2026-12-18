@@ -17,7 +17,7 @@
 #include "core/file_sys/file_backend.h"
 #include "core/file_sys/romfs_reader.h"
 #include "core/hle/result.h"
-#include "core/memory.h"
+#include "core/run_ahead_checkpoint_context.h"
 
 namespace FileSys {
 
@@ -139,14 +139,14 @@ private:
     template <class Archive>
     void serialize(Archive& ar, const unsigned int) {
         ar& boost::serialization::base_object<FileBackend>(*this);
-        if (Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+        if (auto* ra_ctx = Core::RunAheadCheckpointContext::Current()) {
             if constexpr (Archive::is_saving::value) {
-                const u32 id = RomFSReader::PreserveForRunAhead(romfs_file);
+                const u32 id = ra_ctx->PreserveRomFSReader(romfs_file);
                 ar << id;
             } else {
                 u32 id = 0;
                 ar >> id;
-                romfs_file = RomFSReader::LookupPreservedForRunAhead(id);
+                romfs_file = ra_ctx->LookupRomFSReader(id);
             }
             return;
         }

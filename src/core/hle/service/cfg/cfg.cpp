@@ -18,6 +18,7 @@
 #include "common/string_util.h"
 #include "common/swap.h"
 #include "core/core.h"
+#include "core/run_ahead_checkpoint_context.h"
 #include "core/file_sys/archive_systemsavedata.h"
 #include "core/file_sys/errors.h"
 #include "core/file_sys/file_backend.h"
@@ -49,7 +50,7 @@ void Module::MoveConfigStateFrom(Module& other) {
 template <class Archive>
 void Module::serialize(Archive& ar, const unsigned int) {
     DEBUG_SERIALIZATION_POINT;
-    if (!Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+    if (!Core::RunAheadCheckpointContext::IsActive()) {
         ar & cfg_config_file_buffer;
         ar & cfg_system_save_data_archive;
     }
@@ -1054,7 +1055,7 @@ void Module::SaveMCUConfig() {
 }
 
 Module::Module(Core::System& system_) : system(system_) {
-    if (Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+    if (Core::RunAheadCheckpointContext::IsActive()) {
         return;
     }
     load_savegame_res = LoadConfigNANDSaveFile();

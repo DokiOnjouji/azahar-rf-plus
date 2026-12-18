@@ -15,6 +15,7 @@
 #include "core/hle/kernel/process.h"
 #include "core/hle/kernel/thread.h"
 #include "core/memory.h"
+#include "core/run_ahead_checkpoint_context.h"
 
 SERIALIZE_EXPORT_IMPL(Kernel::HandleTable)
 
@@ -111,7 +112,7 @@ void HandleTable::Clear() {
 
 template <class Archive>
 void HandleTable::serialize(Archive& ar, const unsigned int) {
-    if (Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+    if (Core::RunAheadCheckpointContext::IsActive()) {
         if constexpr (Archive::is_saving::value) {
             u16 count = 0;
             for (u16 i = 0; i < MAX_COUNT; ++i) {

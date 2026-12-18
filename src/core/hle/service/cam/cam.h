@@ -162,6 +162,21 @@ public:
 
         std::shared_ptr<Module> GetModule() const;
 
+        bool NeedsRunAheadHostTransfer() const override {
+            return true;
+        }
+        const void* GetRunAheadModuleKey() const override {
+            return cam.get();
+        }
+        void TransferHostStateFrom(Kernel::SessionRequestHandler& prev) override {
+            if (cam) {
+                if (auto prev_mod = static_cast<Interface&>(prev).cam;
+                    prev_mod && prev_mod != cam) {
+                    cam->MoveCamerasFrom(*prev_mod);
+                }
+            }
+        }
+
     protected:
         /**
          * Starts capturing at the selected port.

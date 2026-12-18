@@ -16,7 +16,7 @@
 #include "core/file_sys/archive_backend.h"
 #include "core/hle/result.h"
 #include "core/loader/loader.h"
-#include "core/memory.h"
+#include "core/run_ahead_checkpoint_context.h"
 
 namespace FileSys {
 
@@ -30,17 +30,17 @@ struct NCCHData {
 private:
     template <class Archive>
     void serialize(Archive& ar, const unsigned int) {
-        if (Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+        if (auto* ra_ctx = Core::RunAheadCheckpointContext::Current()) {
             if constexpr (Archive::is_saving::value) {
-                const u32 r_id = RomFSReader::PreserveForRunAhead(romfs_file);
-                const u32 u_id = RomFSReader::PreserveForRunAhead(update_romfs_file);
+                const u32 r_id = ra_ctx->PreserveRomFSReader(romfs_file);
+                const u32 u_id = ra_ctx->PreserveRomFSReader(update_romfs_file);
                 ar << r_id << u_id;
             } else {
                 u32 r_id = 0;
                 u32 u_id = 0;
                 ar >> r_id >> u_id;
-                romfs_file = RomFSReader::LookupPreservedForRunAhead(r_id);
-                update_romfs_file = RomFSReader::LookupPreservedForRunAhead(u_id);
+                romfs_file = ra_ctx->LookupRomFSReader(r_id);
+                update_romfs_file = ra_ctx->LookupRomFSReader(u_id);
             }
             return;
         }

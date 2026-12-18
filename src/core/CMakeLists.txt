@@ -41,6 +41,10 @@ add_library(citra_core STATIC EXCLUDE_FROM_ALL
     heuristics/auto_frame_delay_policy.h
     heuristics/clock_governor_policy.h
     heuristics/run_ahead_policy.h
+    run_ahead_checkpoint_context.cpp
+    run_ahead_checkpoint_context.h
+    run_ahead_controller.cpp
+    run_ahead_controller.h
     run_ahead_ram.cpp
     run_ahead_ram.h
     file_sys/archive_artic.cpp

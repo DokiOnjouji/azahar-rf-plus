@@ -16,12 +16,11 @@
 #include "common/vector_math.h"
 #include "core/arm/arm_interface.h"
 #include "core/cheats/cheats.h"
-#include "core/heuristics/run_ahead_policy.h"
 #include "core/hle/service/apt/applet_manager.h"
 #include "core/hle/service/plgldr/plgldr.h"
 #include "core/movie.h"
 #include "core/perf_stats.h"
-#include "core/run_ahead_ram.h"
+#include "core/run_ahead_controller.h"
 
 namespace Frontend {
 class EmuWindow;
@@ -508,24 +507,32 @@ public:
     }
 
     /// Called by GPU::VBlankCallback at the end of each emulated VBlank period.
-    void NoteRunAheadFrameBoundary();
+    void NoteRunAheadFrameBoundary() {
+        run_ahead.NoteFrameBoundary();
+    }
 
     /// True while executing a speculative Run-Ahead frame (side effects like disk writes or
     /// VMA remaps must defer/abort speculation rather than committing irreversible state).
-    bool IsRunAheadSpeculating() const;
+    bool IsRunAheadSpeculating() const {
+        return run_ahead.IsSpeculating();
+    }
 
     /// True whenever Run-Ahead is actively engaged (speculating or replaying canonical).
     bool IsRunAheadActive() const {
-        return run_ahead_phase != RunAheadPhase::Idle;
+        return run_ahead.IsActive();
     }
 
     /// Marks the active speculative Run-Ahead frame as aborted so the frame boundary forces a
     /// clean rollback and canonical re-execution.
-    void NoteRunAheadSpeculationAbort();
+    void NoteRunAheadSpeculationAbort() {
+        run_ahead.NoteSpeculationAbort();
+    }
 
     /// Signals that a process VMA / page table was mutated during a Run-Ahead speculative frame,
     /// requesting both speculation abort and full VMA + page-table restoration on rollback.
-    void NoteRunAheadVmaMutation();
+    void NoteRunAheadVmaMutation() {
+        run_ahead.NoteVmaMutation();
+    }
 
 private:
     /**
@@ -671,54 +678,8 @@ private:
 
     std::thread::id core_loop_thread_id{};
 
-    // --- Lazy-Rollback Delta Run-Ahead state ---
-    enum class RunAheadPhase : u8 {
-        Idle,
-        RunningCanonicalThenSpec,
-        PrimingSpeculative,
-        RunningSpeculative,
-    };
-
-    bool IsRunAheadEligible() const;
-    void StepRunAheadAtBoundary();
-    bool BeginRunAheadSpeculativeStep(bool suppress_present);
-    bool CaptureRunAheadCheckpoint();
-    bool RestoreRunAheadCheckpoint(bool keep_ram_armed = true);
-    void DisengageRunAhead(bool keep_audio_margin = false);
-    void RollbackAndDisengageRunAhead(bool keep_audio_margin = false);
-    void LogRunAheadTelemetryIfDue();
-
-    RunAheadPolicy run_ahead_policy;
-    RunAheadRamDelta run_ahead_ram;
-    RunAheadPhase run_ahead_phase{RunAheadPhase::Idle};
-    u32 run_ahead_target_depth{0};
-    u32 run_ahead_remaining_prime{0};
-    bool run_ahead_defer_intermediate_ckpt{false};
-    bool run_ahead_ring_coalesced{false};
-    RunAheadPolicy::InputSnapshot run_ahead_frozen_input{};
-    struct RunAheadVmaSnapshots;
-    std::array<std::vector<u8>, RunAheadRamDelta::MAX_SLOTS> run_ahead_checkpoint_ring;
-    std::unique_ptr<RunAheadVmaSnapshots> run_ahead_vma_snapshots;
-    u32 run_ahead_ckpt_ring_head{0};
-    u32 run_ahead_ckpt_ring_count{0};
-    std::size_t run_ahead_last_ckpt_bytes{0};
-    std::vector<RunAheadRamDelta::RestoredPage> run_ahead_restored_pages;
-    bool run_ahead_boundary_pending{false};
-    std::atomic<bool> run_ahead_speculation_aborted{false};
-    std::atomic<bool> run_ahead_vma_mutated{false};
-    bool run_ahead_ram_configured{false};
-    u64 run_ahead_last_ckpt_us{0};
-    u64 run_ahead_last_rb_us{0};
-    u64 run_ahead_ckpt_us_sum{0};
-    u64 run_ahead_ckpt_count{0};
-    u64 run_ahead_rb_us_sum{0};
-    u64 run_ahead_rb_count{0};
-    u64 run_ahead_dirty_pages_sum{0};
-    u64 run_ahead_faults_sum{0};
-    u64 run_ahead_telemetry_active_steps{0};
-    u64 run_ahead_telemetry_frames{0};
-    u64 run_ahead_async_disengages{0};
-    std::atomic<u32> run_ahead_active_depth{0};
+    friend class RunAheadController;
+    RunAheadController run_ahead;
 
     friend class boost::serialization::access;
     template <typename Archive>

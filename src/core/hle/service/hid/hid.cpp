@@ -12,6 +12,7 @@
 #include "common/logging/log.h"
 #include "core/3ds.h"
 #include "core/core.h"
+#include "core/run_ahead_checkpoint_context.h"
 #include "core/hle/ipc_helpers.h"
 #include "core/hle/kernel/event.h"
 #include "core/hle/kernel/handle_table.h"
@@ -45,7 +46,7 @@ void Module::serialize(Archive& ar, const unsigned int file_version) {
     ar & next_gyroscope_index;
     ar & enable_accelerometer_count;
     ar & enable_gyroscope_count;
-    if (Archive::is_loading::value && !Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+    if (Archive::is_loading::value && !Core::RunAheadCheckpointContext::IsActive()) {
         LoadInputDevices();
     }
     ar & state.hex;

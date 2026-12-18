@@ -28,6 +28,7 @@
 #include "core/core.h"
 #include "core/core_timing.h"
 #include "core/memory.h"
+#include "core/run_ahead_checkpoint_context.h"
 
 using InterruptType = Service::DSP::InterruptType;
 
@@ -165,7 +166,7 @@ private:
 
     template <class Archive>
     void serialize(Archive& ar, const unsigned int) {
-        if (!Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+        if (!Core::RunAheadCheckpointContext::IsActive()) {
             ar& boost::serialization::make_binary_object(backup_dsp_memory.raw_memory.data(),
                                                          backup_dsp_memory.raw_memory.size());
         }

@@ -13,6 +13,7 @@
 #include "common/common_types.h"
 #include "common/trace_markers.h"
 #include "core/hle/service/gsp/gsp_interrupt.h"
+#include "core/run_ahead_checkpoint_context.h"
 #include "video_core/heuristics/blur_target_policy.h"
 #include "video_core/heuristics/subpixel_cull_policy.h"
 #include "video_core/pica/cover_cache.h"
@@ -538,7 +539,7 @@ private:
     friend class boost::serialization::access;
     template <class Archive>
     void serialize(Archive& ar, const u32 file_version) {
-        if (Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+        if (Core::RunAheadCheckpointContext::IsActive()) {
             ar& boost::serialization::make_binary_object(&regs_lcd, sizeof(regs_lcd));
             ar& boost::serialization::make_binary_object(regs.reg_array.data(),
                                                          sizeof(regs.reg_array));

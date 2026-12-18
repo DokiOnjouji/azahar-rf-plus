@@ -29,6 +29,7 @@
 #include "core/hle/service/http/http_c.h"
 #include "core/hw/aes/key.h"
 #include "core/memory.h"
+#include "core/run_ahead_checkpoint_context.h"
 
 SERIALIZE_EXPORT_IMPL(Service::HTTP::HTTP_C)
 SERIALIZE_EXPORT_IMPL(Service::HTTP::SessionData)
@@ -2379,7 +2380,7 @@ void HTTP_C::DecryptClCertA() {
 }
 
 URLReplacer::URLReplacer() {
-    if (Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+    if (Core::RunAheadCheckpointContext::IsActive()) {
         return;
     }
     const std::string path{fmt::format("{}/http_hle_replace_rules.txt",

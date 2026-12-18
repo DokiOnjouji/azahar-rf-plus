@@ -25,6 +25,13 @@ public:
     /// Run-Ahead rollbacks do not tear down and reopen the OS microphone stream (~200 ms stall).
     void MoveMicFrom(MIC_U& other);
 
+    bool NeedsRunAheadHostTransfer() const override {
+        return true;
+    }
+    void TransferHostStateFrom(Kernel::SessionRequestHandler& prev) override {
+        MoveMicFrom(static_cast<MIC_U&>(prev));
+    }
+
 private:
     /**
      * MIC::MapSharedMem service function

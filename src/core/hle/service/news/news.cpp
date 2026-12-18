@@ -11,6 +11,7 @@
 #include "common/scope_exit.h"
 #include "common/string_util.h"
 #include "core/core.h"
+#include "core/run_ahead_checkpoint_context.h"
 #include "core/file_sys/archive_systemsavedata.h"
 #include "core/file_sys/errors.h"
 #include "core/file_sys/file_backend.h"
@@ -754,7 +755,7 @@ Module::Module(Core::System& system_) : system(system_) {
         notification_ids[i] = i;
     }
 
-    if (!Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+    if (!Core::RunAheadCheckpointContext::IsActive()) {
         LoadNewsDBSavedata();
     }
 }

@@ -20,6 +20,7 @@
 #include "core/hle/service/gsp/gsp_interrupt.h"
 #include "core/hle/service/service.h"
 #include "core/memory.h"
+#include "core/run_ahead_checkpoint_context.h"
 
 namespace Core {
 class System;
@@ -131,7 +132,7 @@ private:
 class VramBackupHandler {
 public:
     VramBackupHandler() : system(Core::Global<Core::System>()) {
-        if (!Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+        if (!Core::RunAheadCheckpointContext::IsActive()) {
             for (auto& v : vram_backup) {
                 v.resize(VRAM_BACKUP_BANK_SIZE);
             }
@@ -183,7 +184,7 @@ private:
 
     template <class Archive>
     void serialize(Archive& ar, const unsigned int) {
-        if (!Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+        if (!Core::RunAheadCheckpointContext::IsActive()) {
             for (size_t i = 0; i < BANK_COUNT; i++) {
                 ar& vram_backup[i];
             }
@@ -200,6 +201,13 @@ public:
     ~GSP_GPU() = default;
 
     void ClientDisconnected(std::shared_ptr<Kernel::ServerSession> server_session) override;
+
+    std::string_view GetRunAheadFamily(std::string_view) const override {
+        return "gsp::Gpu";
+    }
+    bool IsAlwaysActiveForRunAhead() const override {
+        return true;
+    }
 
     /**
      * Signals that the specified interrupt type has occurred to userland code
@@ -638,7 +646,7 @@ private:
 
         template <class Archive>
         void serialize(Archive& ar, const unsigned int) {
-            if (Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+            if (Core::RunAheadCheckpointContext::IsActive()) {
                 if constexpr (Archive::is_saving::value) {
                     u16 count = 0;
                     for (std::size_t i = 0; i < array_size; ++i) {

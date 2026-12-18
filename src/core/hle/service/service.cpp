@@ -132,7 +132,11 @@ const std::array<ServiceModuleInfo, 41> service_module_map{
 
 ServiceFrameworkBase::ServiceFrameworkBase(const char* service_name, u32 max_sessions,
                                            InvokerFn* handler_invoker)
-    : service_name(service_name), max_sessions(max_sessions), handler_invoker(handler_invoker) {}
+    : service_name(service_name), max_sessions(max_sessions), handler_invoker(handler_invoker) {
+    const auto colon_pos = this->service_name.find(':');
+    run_ahead_family_len =
+        colon_pos == std::string::npos ? this->service_name.size() : colon_pos;
+}
 
 ServiceFrameworkBase::~ServiceFrameworkBase() = default;
 

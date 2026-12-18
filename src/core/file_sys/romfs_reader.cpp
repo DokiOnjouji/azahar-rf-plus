@@ -18,42 +18,6 @@ SERIALIZE_EXPORT_IMPL(FileSys::DirectRomFSReader)
 
 namespace FileSys {
 
-namespace {
-std::mutex g_preserved_romfs_mutex;
-std::vector<std::shared_ptr<RomFSReader>> g_preserved_romfs_readers;
-} // namespace
-
-u32 RomFSReader::PreserveForRunAhead(const std::shared_ptr<RomFSReader>& reader) {
-    if (!reader) {
-        return 0;
-    }
-    std::scoped_lock lock{g_preserved_romfs_mutex};
-    for (std::size_t i = 0; i < g_preserved_romfs_readers.size(); ++i) {
-        if (g_preserved_romfs_readers[i].get() == reader.get()) {
-            return static_cast<u32>(i + 1);
-        }
-    }
-    g_preserved_romfs_readers.push_back(reader);
-    return static_cast<u32>(g_preserved_romfs_readers.size());
-}
-
-std::shared_ptr<RomFSReader> RomFSReader::LookupPreservedForRunAhead(u32 id) {
-    if (id == 0) {
-        return nullptr;
-    }
-    std::scoped_lock lock{g_preserved_romfs_mutex};
-    const std::size_t idx = static_cast<std::size_t>(id - 1);
-    if (idx < g_preserved_romfs_readers.size()) {
-        return g_preserved_romfs_readers[idx];
-    }
-    return nullptr;
-}
-
-void RomFSReader::ClearPreservedForRunAhead() {
-    std::scoped_lock lock{g_preserved_romfs_mutex};
-    g_preserved_romfs_readers.clear();
-}
-
 std::size_t DirectRomFSReader::ReadFile(std::size_t offset, std::size_t length, u8* buffer) {
     const std::size_t file_size = GetSize();
     if (offset >= file_size) {

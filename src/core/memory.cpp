@@ -48,6 +48,7 @@
 #include "core/heuristics/run_ahead_policy.h"
 #include "core/memory/page_address.h"
 #include "core/memory/write_counts.h"
+#include "core/run_ahead_checkpoint_context.h"
 #include "core/run_ahead_ram.h"
 #include "video_core/gpu.h"
 #include "video_core/renderer_base.h"
@@ -72,9 +73,6 @@ namespace {
 /// The emulated system's memory when host MMU access is in use: one shared piece that page
 /// tables show in their views. Set for as long as the MemorySystem that owns it lives.
 Common::SharedBacking* host_backing = nullptr;
-
-/// Thread-local pointer to the MemorySystem currently running a lightweight Run-Ahead checkpoint.
-thread_local MemorySystem* tls_run_ahead_checkpoint_memory = nullptr;
 
 /// Where the four memories of the emulated system are in it
 constexpr std::size_t BACKING_FCRAM = 0;
@@ -1253,7 +1251,6 @@ public:
     }
 
     Core::RunAheadRamDelta* run_ahead_ram = nullptr;
-    bool run_ahead_checkpoint_mode = false;
 
     void RecordRunAheadPtr(const void* ptr, std::size_t size) const {
         if (run_ahead_ram != nullptr) [[unlikely]] {
@@ -1290,7 +1287,7 @@ private:
     friend class boost::serialization::access;
     template <class Archive>
     void serialize(Archive& ar, const unsigned int file_version) {
-        if (run_ahead_checkpoint_mode) {
+        if (Core::RunAheadCheckpointContext::IsActive()) {
             // Fast Run-Ahead checkpoint: guest RAM bytes are tracked by RunAheadRamDelta and
             // page tables + cache_marker stay live in place (VMA remaps abort speculation).
             u32 current_pt_idx = 0;
@@ -1595,9 +1592,8 @@ void MemorySystem::MapPages(PageTable& page_table, u32 base, u32 size, MemoryRef
         // marks pages in them
         impl->system.GPU().WaitIdle(VideoCore::GPU::WaitReason::MapPages);
         RasterizerFlushVirtualRegion(base << CITRA_PAGE_BITS, size * CITRA_PAGE_SIZE,
-                                     impl->run_ahead_checkpoint_mode
-                                         ? FlushMode::Invalidate
-                                         : FlushMode::FlushAndInvalidate);
+                                     IsRunAheadCheckpointMode() ? FlushMode::Invalidate
+                                                                : FlushMode::FlushAndInvalidate);
     }
 
     // The host's view of the address space follows in runs of pages, not page by page
@@ -2877,13 +2873,8 @@ void MemorySystem::RecordRunAheadWritePAddrSlow(PAddr addr, u32 size) const {
     impl->RecordRunAheadPAddr(addr, size);
 }
 
-void MemorySystem::SetRunAheadCheckpointMode(bool active) {
-    impl->run_ahead_checkpoint_mode = active;
-    tls_run_ahead_checkpoint_memory = active ? this : nullptr;
-}
-
 bool MemorySystem::IsRunAheadCheckpointMode() const {
-    return impl->run_ahead_checkpoint_mode;
+    return Core::RunAheadCheckpointContext::ActiveMemory() == this;
 }
 
 u32 MemorySystem::GetPreservedPageTableIndex(const std::shared_ptr<PageTable>& pt) const {
@@ -2894,20 +2885,14 @@ std::shared_ptr<PageTable> MemorySystem::GetPreservedPageTable(u32 index) const 
     return impl->GetPreservedPageTable(index);
 }
 
-bool MemorySystem::ActiveRunAheadCheckpointMode() {
-    return tls_run_ahead_checkpoint_memory != nullptr;
-}
-
 u32 MemorySystem::ActivePreservedPageTableIndex(const std::shared_ptr<PageTable>& pt) {
-    return tls_run_ahead_checkpoint_memory
-               ? tls_run_ahead_checkpoint_memory->GetPreservedPageTableIndex(pt)
-               : std::numeric_limits<u32>::max();
+    auto* const mem = Core::RunAheadCheckpointContext::ActiveMemory();
+    return mem ? mem->GetPreservedPageTableIndex(pt) : std::numeric_limits<u32>::max();
 }
 
 std::shared_ptr<PageTable> MemorySystem::ActivePreservedPageTable(u32 index) {
-    return tls_run_ahead_checkpoint_memory
-               ? tls_run_ahead_checkpoint_memory->GetPreservedPageTable(index)
-               : nullptr;
+    auto* const mem = Core::RunAheadCheckpointContext::ActiveMemory();
+    return mem ? mem->GetPreservedPageTable(index) : nullptr;
 }
 
 } // namespace Memory

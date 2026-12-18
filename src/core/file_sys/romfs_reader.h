@@ -36,12 +36,6 @@ public:
     virtual bool AllowsCachedReads() const = 0;
     virtual bool CacheReady(std::size_t file_offset, std::size_t length) = 0;
 
-    /// Preserves read-only RomFSReader instances (and their open OS/SAF file descriptors and
-    /// warm LRU caches) across in-place Run-Ahead rollbacks.
-    static u32 PreserveForRunAhead(const std::shared_ptr<RomFSReader>& reader);
-    static std::shared_ptr<RomFSReader> LookupPreservedForRunAhead(u32 id);
-    static void ClearPreservedForRunAhead();
-
 private:
     template <class Archive>
     void serialize(Archive& ar, const unsigned int file_version) {}

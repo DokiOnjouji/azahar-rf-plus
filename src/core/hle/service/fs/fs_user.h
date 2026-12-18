@@ -115,6 +115,13 @@ public:
         }
     }
 
+    bool NeedsRunAheadHostTransfer() const override {
+        return true;
+    }
+    void TransferHostStateFrom(Kernel::SessionRequestHandler& prev) override {
+        MoveAsyncWorkerFrom(static_cast<FS_USER&>(prev));
+    }
+
 private:
     void Initialize(Kernel::HLERequestContext& ctx);
 

@@ -62,6 +62,19 @@ public:
         is_device_reload_pending.store(false, std::memory_order_relaxed);
     }
 
+    std::string_view GetRunAheadFamily(std::string_view) const override {
+        return "ir:rst";
+    }
+    bool IsAlwaysActiveForRunAhead() const override {
+        return true;
+    }
+    bool NeedsRunAheadHostTransfer() const override {
+        return true;
+    }
+    void TransferHostStateFrom(Kernel::SessionRequestHandler& prev) override {
+        MoveInputDevicesFrom(static_cast<IR_RST&>(prev));
+    }
+
 private:
     /**
      * GetHandles service function

@@ -19,6 +19,7 @@
 #include "core/hle/service/cam/cam_s.h"
 #include "core/hle/service/cam/cam_u.h"
 #include "core/memory.h"
+#include "core/run_ahead_checkpoint_context.h"
 
 SERVICE_CONSTRUCT_IMPL(Service::CAM::Module)
 
@@ -32,7 +33,7 @@ void Module::serialize(Archive& ar, const unsigned int file_version) {
     ar & is_camera_reload_pending;
     ar & initialized;
     if (Archive::is_loading::value && initialized &&
-        !Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+        !Core::RunAheadCheckpointContext::IsActive()) {
         for (int i = 0; i < NumCameras; i++) {
             LoadCameraImplementation(cameras[i], i);
         }

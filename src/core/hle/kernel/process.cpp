@@ -28,6 +28,7 @@
 #include "core/hle/service/plgldr/plgldr.h"
 #include "core/loader/loader.h"
 #include "core/memory.h"
+#include "core/run_ahead_checkpoint_context.h"
 
 SERIALIZE_EXPORT_IMPL(Kernel::AddressMapping)
 SERIALIZE_EXPORT_IMPL(Kernel::Process)
@@ -86,7 +87,7 @@ CodeSet::~CodeSet() {}
 template <class Archive>
 void CodeSet::serialize(Archive& ar, const unsigned int) {
     ar& boost::serialization::base_object<Object>(*this);
-    if (!Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+    if (!Core::RunAheadCheckpointContext::IsActive()) {
         ar & memory;
     }
     ar & segments;

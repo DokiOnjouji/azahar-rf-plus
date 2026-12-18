@@ -13,7 +13,7 @@
 #include "audio_core/audio_types.h"
 #include "audio_core/hle/shared_memory.h"
 #include "common/common_types.h"
-#include "core/memory.h"
+#include "core/run_ahead_checkpoint_context.h"
 
 namespace AudioCore::HLE {
 
@@ -51,7 +51,7 @@ private:
 
     template <class Archive>
     void serialize(Archive& ar, const unsigned int) {
-        if (Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+        if (Core::RunAheadCheckpointContext::IsActive()) {
             const bool was_enabled = enabled;
             ar & enabled;
             if (!enabled) {

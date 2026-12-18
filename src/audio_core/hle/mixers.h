@@ -10,7 +10,7 @@
 #include "audio_core/audio_types.h"
 #include "audio_core/hle/effects.h"
 #include "audio_core/hle/shared_memory.h"
-#include "core/memory.h"
+#include "core/run_ahead_checkpoint_context.h"
 
 namespace AudioCore::HLE {
 
@@ -63,7 +63,7 @@ private:
 
         template <class Archive>
         void serialize(Archive& ar, const unsigned int) {
-            if (Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+            if (Core::RunAheadCheckpointContext::IsActive()) {
                 ar& boost::serialization::make_binary_object(intermediate_mixer_volume.data(),
                                                              sizeof(intermediate_mixer_volume));
                 ar& boost::serialization::make_binary_object(aux_bus_enable.data(),
@@ -108,7 +108,7 @@ private:
 
     template <class Archive>
     void serialize(Archive& ar, const unsigned int) {
-        if (Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+        if (Core::RunAheadCheckpointContext::IsActive()) {
             ar& boost::serialization::make_binary_object(current_frame.data(),
                                                          sizeof(current_frame));
             ar & state;

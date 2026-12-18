@@ -17,7 +17,7 @@
 #include "core/file_sys/directory_backend.h"
 #include "core/file_sys/file_backend.h"
 #include "core/hle/result.h"
-#include "core/memory.h"
+#include "core/run_ahead_checkpoint_context.h"
 
 namespace FileSys {
 
@@ -30,11 +30,6 @@ public:
         mode.hex = mode_.hex;
     }
     ~DiskFile() override;
-
-    static u32 AllocateRunAheadPreserveId();
-    static void StashForRunAhead(u32 id, std::unique_ptr<FileUtil::IOFile> io_file);
-    static std::unique_ptr<FileUtil::IOFile> TakePreservedForRunAhead(u32 id);
-    static void ClearPreservedForRunAhead();
 
     ResultVal<std::size_t> Read(u64 offset, std::size_t length, u8* buffer) const override;
     ResultVal<std::size_t> Write(u64 offset, std::size_t length, bool flush, bool update_timestamp,
@@ -59,13 +54,13 @@ private:
     void serialize(Archive& ar, const unsigned int) {
         ar& boost::serialization::base_object<FileBackend>(*this);
         ar & mode.hex;
-        if (Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+        if (auto* ra_ctx = Core::RunAheadCheckpointContext::Current()) {
             if constexpr (Archive::is_saving::value) {
                 const bool has_file = file != nullptr;
                 ar << has_file;
                 if (has_file) {
                     if (run_ahead_preserve_id == 0) {
-                        run_ahead_preserve_id = AllocateRunAheadPreserveId();
+                        run_ahead_preserve_id = ra_ctx->AllocateDiskFileId();
                     }
                     const u64 pos = file->IsOpen() ? file->Tell() : 0;
                     const std::string& fname = file->Filename();
@@ -80,7 +75,7 @@ private:
                     std::string fname;
                     ar >> id >> pos >> fname;
                     run_ahead_preserve_id = id;
-                    file = TakePreservedForRunAhead(id);
+                    file = ra_ctx->TakeDiskFile(id);
                     if (!file && !fname.empty()) {
                         const char* open_mode = mode.write_flag ? "r+b" : "rb";
                         file = std::make_unique<FileUtil::IOFile>(fname, open_mode);

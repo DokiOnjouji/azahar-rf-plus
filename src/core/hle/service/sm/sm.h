@@ -11,16 +11,20 @@
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
+#include <vector>
+#include <boost/container/small_vector.hpp>
 #include <boost/serialization/shared_ptr.hpp>
 #include <boost/serialization/split_member.hpp>
 #include <boost/serialization/string.hpp>
 #include <boost/serialization/unordered_map.hpp>
 #include "core/hle/kernel/client_port.h"
+#include "core/hle/kernel/hle_ipc.h"
 #include "core/hle/kernel/object.h"
 #include "core/hle/kernel/server_port.h"
 #include "core/hle/result.h"
 #include "core/hle/service/service.h"
-#include "core/memory.h"
+#include "core/run_ahead_checkpoint_context.h"
 
 namespace Core {
 class System;
@@ -77,20 +81,70 @@ public:
     }
 
     /// Prepares ServiceManager for an in-place Run-Ahead rollback to `slot_idx`: preserves all
-    /// idle services that were omitted from that slot's checkpoint and drops only the active
-    /// services that will be deserialized from that slot immediately afterwards.
+    /// idle services that were omitted from that slot's checkpoint, stashes active handlers that
+    /// declare `NeedsRunAheadHostTransfer()`, and drops all other active services immediately.
     void PrepareForRunAheadRestore(u32 slot_idx) {
         const auto& serialized_services =
             run_ahead_serialized_slots[slot_idx % MAX_RUN_AHEAD_SLOTS];
         preserved_idle_services.clear();
         preserved_idle_services.reserve(registered_services.size());
+        previous_transfer_handlers.clear();
         for (auto& [name, port] : registered_services) {
             if (serialized_services.find(name) == serialized_services.end()) {
                 preserved_idle_services.emplace(name, std::move(port));
+                continue;
+            }
+            if (port) {
+                if (const auto server = port->GetServerPort();
+                    server && server->hle_handler &&
+                    server->hle_handler->NeedsRunAheadHostTransfer()) {
+                    previous_transfer_handlers.emplace_back(name, server->hle_handler);
+                }
             }
         }
         registered_services.clear();
         registered_services_inverse.clear();
+    }
+
+    /// Transfers preserved host resources (input devices, cameras, mic, FS async worker, AM
+    /// caches, CFG buffer) from replaced active handlers into the newly deserialized handlers,
+    /// deduplicating shared `Module` instances via `GetRunAheadModuleKey()`, and then drops the
+    /// old handler references while `RunAheadCheckpointContext` is still active.
+    void FinishRunAheadRestore() {
+        boost::container::small_vector<const void*, 16> transferred_modules;
+        for (const auto& [name, prev_handler] : previous_transfer_handlers) {
+            if (!prev_handler) {
+                continue;
+            }
+            const auto it = registered_services.find(name);
+            if (it == registered_services.end() || !it->second) {
+                continue;
+            }
+            const auto server = it->second->GetServerPort();
+            const auto& new_handler = server ? server->hle_handler : nullptr;
+            if (!new_handler || new_handler == prev_handler) {
+                continue;
+            }
+            const void* const key = new_handler->GetRunAheadModuleKey();
+            bool already_done = false;
+            for (const void* seen : transferred_modules) {
+                if (seen == key) {
+                    already_done = true;
+                    break;
+                }
+            }
+            if (!already_done) {
+                transferred_modules.push_back(key);
+                new_handler->TransferHostStateFrom(*prev_handler);
+            }
+        }
+        previous_transfer_handlers.clear();
+    }
+
+    /// Clears any stashed Run-Ahead restore state (e.g. if deserialization threw an exception).
+    void DiscardRunAheadRestoreState() {
+        previous_transfer_handlers.clear();
+        preserved_idle_services.clear();
     }
 
     template <typename T>
@@ -126,46 +180,40 @@ private:
     mutable u32 run_ahead_checkpoint_slot = 0;
     /// Idle services preserved in place across an in-place Run-Ahead rollback.
     std::unordered_map<std::string, std::shared_ptr<Kernel::ClientPort>> preserved_idle_services;
+    /// Replaced active handlers that own transferable host state across an in-place rollback.
+    std::vector<std::pair<std::string, std::shared_ptr<Kernel::SessionRequestHandler>>>
+        previous_transfer_handlers;
 
-    static std::string_view ServiceFamily(std::string_view name) {
-        if (name == "ir:rst" || name == "gsp::Gpu" || name == "gsp::Lcd") {
-            return name;
+    static std::string_view ResolveRunAheadFamily(std::string_view name,
+                                                  const Kernel::SessionRequestHandler* handler) {
+        if (handler != nullptr) {
+            return handler->GetRunAheadFamily(name);
         }
         const auto pos = name.find(':');
-        const std::string_view prefix =
-            (pos == std::string_view::npos) ? name : name.substr(0, pos);
-        if (prefix == "ns") {
-            return "APT";
-        }
-        if (prefix == "y2r") {
-            return "cam";
-        }
-        return prefix;
-    }
-
-    static bool IsAlwaysActiveFamily(std::string_view family) {
-        return family == "APT" || family == "hid" || family == "ir:rst" || family == "gsp::Gpu" ||
-               family == "dsp";
+        return pos == std::string_view::npos ? name : name.substr(0, pos);
     }
 
     template <class Archive>
     void save(Archive& ar, const unsigned int file_version) const {
         DEBUG_SERIALIZATION_POINT;
-        if (Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+        if (Core::RunAheadCheckpointContext::IsActive()) {
             std::unordered_set<std::string_view> active_families;
             for (const auto& [name, port] : registered_services) {
                 if (!port) {
                     continue;
                 }
-                const std::string_view fam = ServiceFamily(name);
+                const auto server = port->GetServerPort();
+                const auto* const handler = server ? server->hle_handler.get() : nullptr;
+                const std::string_view fam = ResolveRunAheadFamily(name, handler);
                 if (active_families.find(fam) != active_families.end()) {
                     continue;
                 }
-                const auto server = port->GetServerPort();
+                const bool always_active =
+                    handler != nullptr && handler->IsAlwaysActiveForRunAhead();
                 const bool has_waiters = server && (!server->pending_sessions.empty() ||
                                                     !server->GetWaitingThreads().empty());
-                if (IsAlwaysActiveFamily(fam) || port->GetActiveSessions() > 0 ||
-                    port.use_count() > 1 || has_waiters) {
+                if (always_active || port->GetActiveSessions() > 0 || port.use_count() > 1 ||
+                    has_waiters) {
                     active_families.insert(fam);
                 }
             }
@@ -173,7 +221,10 @@ private:
             serialized_services.clear();
             u32 active_count = 0;
             for (const auto& [name, port] : registered_services) {
-                if (active_families.find(ServiceFamily(name)) != active_families.end()) {
+                const auto server = port ? port->GetServerPort() : nullptr;
+                const auto* const handler = server ? server->hle_handler.get() : nullptr;
+                if (active_families.find(ResolveRunAheadFamily(name, handler)) !=
+                    active_families.end()) {
                     serialized_services.insert(name);
                     ++active_count;
                 }
@@ -193,7 +244,7 @@ private:
     template <class Archive>
     void load(Archive& ar, const unsigned int file_version) {
         DEBUG_SERIALIZATION_POINT;
-        if (Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+        if (Core::RunAheadCheckpointContext::IsActive()) {
             u32 active_count = 0;
             ar >> active_count;
             registered_services.clear();

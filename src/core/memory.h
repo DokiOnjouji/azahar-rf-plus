@@ -1037,16 +1037,14 @@ public:
         }
     }
 
-    /// Enables lightweight Run-Ahead checkpoint mode for Boost.Serialization: skips the 134-266 MiB
-    /// guest RAM blobs (handled by RunAheadRamDelta) and serializes PageTable shared_ptrs as
-    /// 4-byte indices into the live page_table_list (avoiding 33 MiB PageTable allocations).
-    void SetRunAheadCheckpointMode(bool active);
+    /// Returns true while this MemorySystem is inside a lightweight Run-Ahead checkpoint
+    /// (controlled by `Core::RunAheadCheckpointContext::Scope`).
     [[nodiscard]] bool IsRunAheadCheckpointMode() const;
     [[nodiscard]] u32 GetPreservedPageTableIndex(const std::shared_ptr<PageTable>& pt) const;
     [[nodiscard]] std::shared_ptr<PageTable> GetPreservedPageTable(u32 index) const;
 
-    /// Thread-local active checkpoint helpers for serializers without a MemorySystem& reference.
-    [[nodiscard]] static bool ActiveRunAheadCheckpointMode();
+    /// Thread-local active PageTable preservation helpers for serializers without a
+    /// MemorySystem& reference (backed by `Core::RunAheadCheckpointContext`).
     [[nodiscard]] static u32 ActivePreservedPageTableIndex(const std::shared_ptr<PageTable>& pt);
     [[nodiscard]] static std::shared_ptr<PageTable> ActivePreservedPageTable(u32 index);
 

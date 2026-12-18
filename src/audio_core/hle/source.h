@@ -20,6 +20,7 @@
 #include "audio_core/interpolate.h"
 #include "common/common_types.h"
 #include "core/memory.h"
+#include "core/run_ahead_checkpoint_context.h"
 
 namespace Memory {
 class MemorySystem;
@@ -228,7 +229,7 @@ private:
     private:
         template <class Archive>
         void serialize(Archive& ar, const unsigned int) {
-            if (Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+            if (Core::RunAheadCheckpointContext::IsActive()) {
                 const bool was_idle = !enabled && input_queue.empty() && current_buffer.empty();
                 bool idle = was_idle;
                 ar & idle;
@@ -336,7 +337,7 @@ private:
     template <class Archive>
     void serialize(Archive& ar, const unsigned int) {
         ar & state;
-        if (Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+        if (Core::RunAheadCheckpointContext::IsActive()) {
             if (state.enabled) {
                 ar& boost::serialization::make_binary_object(current_frame.data(),
                                                              sizeof(current_frame));

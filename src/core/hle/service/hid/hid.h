@@ -248,6 +248,24 @@ public:
 
         std::shared_ptr<Module> GetModule() const;
 
+        bool IsAlwaysActiveForRunAhead() const override {
+            return true;
+        }
+        bool NeedsRunAheadHostTransfer() const override {
+            return true;
+        }
+        const void* GetRunAheadModuleKey() const override {
+            return hid.get();
+        }
+        void TransferHostStateFrom(Kernel::SessionRequestHandler& prev) override {
+            if (hid) {
+                if (auto prev_mod = static_cast<Interface&>(prev).hid;
+                    prev_mod && prev_mod != hid) {
+                    hid->MoveInputDevicesFrom(*prev_mod);
+                }
+            }
+        }
+
     protected:
         /**
          * HID::GetIPCHandles service function

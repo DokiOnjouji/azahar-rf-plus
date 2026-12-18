@@ -16,6 +16,7 @@
 #include "core/arm/skyeye_common/vfp/asm_vfp.h"
 #include "core/core_timing.h"
 #include "core/memory.h"
+#include "core/run_ahead_checkpoint_context.h"
 
 namespace Memory {
 struct PageTable;
@@ -63,7 +64,7 @@ public:
 
         template <class Archive>
         void serialize(Archive& ar, const unsigned int file_version) {
-            if (Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+            if (Core::RunAheadCheckpointContext::IsActive()) {
                 ar& boost::serialization::make_binary_object(cpu_registers.data(),
                                                              sizeof(cpu_registers));
                 ar& boost::serialization::make_binary_object(fpu_registers.data(),
@@ -278,7 +279,7 @@ private:
         ar << id;
         ar << break_flag;
         const auto page_table = GetPageTable();
-        if (Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+        if (Core::RunAheadCheckpointContext::IsActive()) {
             const u32 pt_idx = Memory::MemorySystem::ActivePreservedPageTableIndex(page_table);
             ar << pt_idx;
         } else {
@@ -324,7 +325,7 @@ private:
 
     template <class Archive>
     void load(Archive& ar, const unsigned int file_version) {
-        const bool fast_checkpoint = Memory::MemorySystem::ActiveRunAheadCheckpointMode();
+        const bool fast_checkpoint = Core::RunAheadCheckpointContext::IsActive();
         if (!fast_checkpoint) {
             ClearInstructionCache();
         }

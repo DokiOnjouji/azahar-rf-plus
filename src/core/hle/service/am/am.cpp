@@ -47,6 +47,7 @@
 #include "core/loader/loader.h"
 #include "core/loader/smdh.h"
 #include "core/memory.h"
+#include "core/run_ahead_checkpoint_context.h"
 #include "core/nus_download.h"
 
 SERIALIZE_EXPORT_IMPL(Service::AM::Module)
@@ -5338,7 +5339,7 @@ void Module::serialize(Archive& ar, const unsigned int) {
     // checkpoints, avoid acquiring am_lists_mutex so background title scans after LoadState do not
     // stall the emulation thread for ~200+ ms.
     std::unique_lock lock(am_lists_mutex, std::defer_lock);
-    if (!Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+    if (!Core::RunAheadCheckpointContext::IsActive()) {
         lock.lock();
     }
     DEBUG_SERIALIZATION_POINT;
@@ -5892,7 +5893,7 @@ bool Module::IsTitleImportPending(u64 title_id) const {
 }
 
 Module::Module(Core::System& _system) : system(_system) {
-    if (!Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+    if (!Core::RunAheadCheckpointContext::IsActive()) {
         FileUtil::CreateFullPath(GetTicketDirectory());
         EnsureDefaultCertificates();
         bundle_cia_handler = std::make_unique<BundleCIAHandler>();

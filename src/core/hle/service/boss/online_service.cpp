@@ -8,6 +8,7 @@
 #include "common/serialization/boost_std_variant.hpp"
 #include "common/string_util.h"
 #include "core/core.h"
+#include "core/run_ahead_checkpoint_context.h"
 #include "core/file_sys/archive_backend.h"
 #include "core/file_sys/archive_extsavedata.h"
 #include "core/file_sys/archive_systemsavedata.h"
@@ -41,7 +42,7 @@ SERIALIZE_IMPL(OnlineService)
 
 template <class Archive>
 void BossTaskProperties::serialize(Archive& ar, const unsigned int) {
-    if (Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+    if (Core::RunAheadCheckpointContext::IsActive()) {
         ar & modified;
         if (!modified) {
             return;

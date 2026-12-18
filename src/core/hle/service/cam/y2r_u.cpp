@@ -9,6 +9,7 @@
 #include "common/logging/log.h"
 #include "common/scope_exit.h"
 #include "core/core.h"
+#include "core/run_ahead_checkpoint_context.h"
 #include "core/hle/ipc_helpers.h"
 #include "core/hle/kernel/event.h"
 #include "core/hle/kernel/process.h"
@@ -29,7 +30,7 @@ void Y2R_U::serialize(Archive& ar, const unsigned int) {
     ar & temporal_dithering_enabled;
     ar & transfer_end_interrupt_enabled;
     ar & spacial_dithering_enabled;
-    if (Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+    if (Core::RunAheadCheckpointContext::IsActive()) {
         ar & is_busy_conversion;
     }
 }

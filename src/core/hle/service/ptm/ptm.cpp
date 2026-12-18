@@ -8,6 +8,7 @@
 #include "common/logging/log.h"
 #include "common/settings.h"
 #include "core/core.h"
+#include "core/run_ahead_checkpoint_context.h"
 #include "core/file_sys/archive_extsavedata.h"
 #include "core/file_sys/errors.h"
 #include "core/file_sys/file_backend.h"
@@ -268,7 +269,7 @@ static GameCoin ReadGameCoinData() {
 }
 
 Module::Module(Core::System& system_) : system(system_) {
-    if (!Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+    if (!Core::RunAheadCheckpointContext::IsActive()) {
         // Open the SharedExtSaveData archive 0xF000000B and create the gamecoin.dat file if it
         // doesn't exist
         const std::string& nand_directory = FileUtil::GetUserPath(FileUtil::UserPath::NANDDir);

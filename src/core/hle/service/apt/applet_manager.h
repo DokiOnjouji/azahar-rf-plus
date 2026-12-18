@@ -18,7 +18,7 @@
 #include "core/hle/kernel/event.h"
 #include "core/hle/result.h"
 #include "core/hle/service/fs/archive.h"
-#include "core/memory.h"
+#include "core/run_ahead_checkpoint_context.h"
 
 namespace Core {
 class System;
@@ -601,7 +601,7 @@ private:
         ar & home_menu_tid_to_start;
         ar & capture_info_suspended_app;
         ar & capture_info;
-        if (!Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+        if (!Core::RunAheadCheckpointContext::IsActive()) {
             ar & framebuffer_backup;
         }
         ar & active_slot;
@@ -619,7 +619,7 @@ private:
         ar & library_applet_closing_command;
         ar & next_app_mediatype;
 
-        if (Archive::is_loading::value && !Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+        if (Archive::is_loading::value && !Core::RunAheadCheckpointContext::IsActive()) {
             LoadInputDevices();
         }
     }

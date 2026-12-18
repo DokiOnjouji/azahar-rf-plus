@@ -18,6 +18,7 @@
 #include "core/hle/kernel/shared_memory.h"
 #include "core/hle/service/mic/mic_u.h"
 #include "core/memory.h"
+#include "core/run_ahead_checkpoint_context.h"
 #include "core/run_ahead_ram.h"
 
 SERVICE_CONSTRUCT_IMPL(Service::MIC::MIC_U)
@@ -422,7 +423,7 @@ private:
         bool is_sampling = mic && mic->IsSampling();
         ar & is_sampling;
         if constexpr (Archive::is_loading::value) {
-            if (Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+            if (Core::RunAheadCheckpointContext::IsActive()) {
                 // Defer stream reconciliation to MoveMicFrom() so Run-Ahead rollbacks reuse the
                 // open OS microphone stream instead of blocking ~200 ms on teardown + reopen.
                 run_ahead_desired_sampling = is_sampling;

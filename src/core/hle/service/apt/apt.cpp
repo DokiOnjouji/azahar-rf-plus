@@ -10,6 +10,7 @@
 #include "common/logging/log.h"
 #include "common/settings.h"
 #include "core/core.h"
+#include "core/run_ahead_checkpoint_context.h"
 #include "core/file_sys/archive_ncch.h"
 #include "core/file_sys/file_backend.h"
 #include "core/hle/applets/applet.h"
@@ -1571,7 +1572,7 @@ std::shared_ptr<Module> Module::APTInterface::GetModule() const {
 }
 
 Module::Module(Core::System& system) : system(system) {
-    if (Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+    if (Core::RunAheadCheckpointContext::IsActive()) {
         return;
     }
     applet_manager = std::make_shared<AppletManager>(system);
@@ -1588,6 +1589,12 @@ Module::~Module() {}
 
 std::shared_ptr<AppletManager> Module::GetAppletManager() const {
     return applet_manager;
+}
+
+void Module::MoveInputDevicesFrom(Module& other) {
+    if (applet_manager && other.applet_manager) {
+        applet_manager->MoveInputDevicesFrom(*other.applet_manager);
+    }
 }
 
 std::vector<u8> Module::GetWirelessRebootInfoBuffer() const {

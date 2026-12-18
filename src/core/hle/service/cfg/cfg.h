@@ -202,6 +202,21 @@ public:
 
         std::shared_ptr<Module> GetModule() const;
 
+        bool NeedsRunAheadHostTransfer() const override {
+            return true;
+        }
+        const void* GetRunAheadModuleKey() const override {
+            return cfg.get();
+        }
+        void TransferHostStateFrom(Kernel::SessionRequestHandler& prev) override {
+            if (cfg) {
+                if (auto prev_mod = static_cast<Interface&>(prev).cfg;
+                    prev_mod && prev_mod != cfg) {
+                    cfg->MoveConfigStateFrom(*prev_mod);
+                }
+            }
+        }
+
         void UseArticClient(std::shared_ptr<Network::ArticBase::Client>& client) {
             GetModule()->artic_client = client;
         }
