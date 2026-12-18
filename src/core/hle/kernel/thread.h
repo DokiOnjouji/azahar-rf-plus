@@ -449,6 +449,7 @@ std::shared_ptr<Thread> SetupMainThread(KernelSystem& kernel, u32 entry_point, u
 } // namespace Kernel
 
 BOOST_CLASS_EXPORT_KEY(Kernel::Thread)
+BOOST_CLASS_VERSION(Kernel::Thread, 1)
 BOOST_CLASS_EXPORT_KEY(Kernel::WakeupCallback)
 
 namespace boost::serialization {

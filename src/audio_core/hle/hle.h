@@ -15,6 +15,8 @@
 #include "core/memory.h"
 
 namespace Core {
+class RunAheadReader;
+class RunAheadWriter;
 class Timing;
 }
 
@@ -50,6 +52,11 @@ public:
     void RebindTiming();
     /// Re-enables audio mixing after both DspHle and MemorySystem state have been restored.
     void FinishStateLoad();
+
+    /// Flat binary Run-Ahead checkpoint save/restore (bypasses Boost.Serialization and
+    /// skips the 256 KiB backup_dsp_memory blob handled by RunAheadRamDelta).
+    void SaveRunAheadState(Core::RunAheadWriter& w);
+    bool LoadRunAheadState(Core::RunAheadReader& r);
 
 protected:
     bool ProduceFrameAhead() override;

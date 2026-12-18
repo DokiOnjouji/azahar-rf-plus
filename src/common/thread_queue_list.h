@@ -15,6 +15,7 @@
 #include <tuple>
 #include <boost/serialization/deque.hpp>
 #include <boost/serialization/split_member.hpp>
+#include <boost/serialization/version.hpp>
 #include "common/common_types.h"
 
 namespace Common {
@@ -250,6 +251,18 @@ private:
     friend class boost::serialization::access;
     template <class Archive>
     void save(Archive& ar, const unsigned int file_version) const {
+        if constexpr (USE_BITMASK) {
+            if (file_version >= 1) {
+                ar << nonempty_mask;
+                u64 mask = nonempty_mask;
+                while (mask != 0) {
+                    const Priority idx = static_cast<Priority>(std::countr_zero(mask));
+                    mask &= (mask - 1);
+                    ar << queues[idx].data;
+                }
+                return;
+            }
+        }
         const s64 idx = ToIndex(first);
         ar << idx;
         for (std::size_t i = 0; i < NUM_QUEUES; i++) {
@@ -261,6 +274,24 @@ private:
 
     template <class Archive>
     void load(Archive& ar, const unsigned int file_version) {
+        if constexpr (USE_BITMASK) {
+            if (file_version >= 1) {
+                for (std::size_t i = 0; i < NUM_QUEUES; ++i) {
+                    queues[i].next_nonempty = UnlinkedTag();
+                    queues[i].data.clear();
+                }
+                first = nullptr;
+                ar >> nonempty_mask;
+                u64 mask = nonempty_mask;
+                while (mask != 0) {
+                    const Priority idx = static_cast<Priority>(std::countr_zero(mask));
+                    mask &= (mask - 1);
+                    link(idx);
+                    ar >> queues[idx].data;
+                }
+                return;
+            }
+        }
         s64 idx;
         ar >> idx;
         first = ToPointer(idx);
@@ -281,3 +312,12 @@ private:
 };
 
 } // namespace Common
+
+namespace boost::serialization {
+template <class T, unsigned int N>
+struct version<Common::ThreadQueueList<T, N>> {
+    typedef mpl::int_<1> type;
+    typedef mpl::integral_c_tag tag;
+    BOOST_STATIC_CONSTANT(int, value = version::type::value);
+};
+} // namespace boost::serialization

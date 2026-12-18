@@ -19,7 +19,6 @@
 #include "core/hle/service/cam/cam_s.h"
 #include "core/hle/service/cam/cam_u.h"
 #include "core/memory.h"
-#include "core/run_ahead_checkpoint_context.h"
 
 SERVICE_CONSTRUCT_IMPL(Service::CAM::Module)
 
@@ -32,18 +31,21 @@ void Module::serialize(Archive& ar, const unsigned int file_version) {
     ar & ports;
     ar & is_camera_reload_pending;
     ar & initialized;
-    if (Archive::is_loading::value && initialized &&
-        !Core::RunAheadCheckpointContext::IsActive()) {
-        for (int i = 0; i < NumCameras; i++) {
-            LoadCameraImplementation(cameras[i], i);
+}
+
+void Module::ReconcileHostResourcesAfterStateLoad() {
+    if (!initialized) {
+        return;
+    }
+    for (int i = 0; i < NumCameras; i++) {
+        LoadCameraImplementation(cameras[i], i);
+    }
+    for (std::size_t i = 0; i < ports.size(); i++) {
+        if (ports[i].is_busy) {
+            cameras[ports[i].camera_id].impl->StartCapture();
         }
-        for (std::size_t i = 0; i < ports.size(); i++) {
-            if (ports[i].is_busy) {
-                cameras[ports[i].camera_id].impl->StartCapture();
-            }
-            if (ports[i].is_receiving) {
-                StartReceiving(static_cast<int>(i));
-            }
+        if (ports[i].is_receiving) {
+            StartReceiving(static_cast<int>(i));
         }
     }
 }

@@ -10,7 +10,7 @@
 #include <boost/serialization/base_object.hpp>
 #include <boost/serialization/binary_object.hpp>
 
-#include "core/run_ahead_checkpoint_context.h"
+#include "core/run_ahead_archive.h"
 #include "video_core/pica/output_vertex.h"
 
 namespace Pica {
@@ -76,20 +76,25 @@ public:
 
     GeometryEmitter* emitter_ptr;
 
+    void SaveRunAhead(Core::RunAheadWriter& w) const {
+        w.WritePod(input);
+        w.WritePod(temporary);
+        w.WritePod(output);
+        w.WritePod(output_bank);
+        w.WriteBytes(conditional_code, sizeof(conditional_code));
+        w.WriteBytes(address_registers, sizeof(address_registers));
+    }
+
+    bool LoadRunAhead(Core::RunAheadReader& r) {
+        return r.ReadPod(input) && r.ReadPod(temporary) && r.ReadPod(output) &&
+               r.ReadPod(output_bank) && r.ReadBytes(conditional_code, sizeof(conditional_code)) &&
+               r.ReadBytes(address_registers, sizeof(address_registers));
+    }
+
 private:
     friend class boost::serialization::access;
     template <class Archive>
     void serialize(Archive& ar, const u32 file_version) {
-        if (Core::RunAheadCheckpointContext::IsActive()) {
-            ar& boost::serialization::make_binary_object(input.data(), sizeof(input));
-            ar& boost::serialization::make_binary_object(temporary.data(), sizeof(temporary));
-            ar& boost::serialization::make_binary_object(output.data(), sizeof(output));
-            ar & output_bank;
-            ar& boost::serialization::make_binary_object(conditional_code, sizeof(conditional_code));
-            ar& boost::serialization::make_binary_object(address_registers,
-                                                         sizeof(address_registers));
-            return;
-        }
         ar & input;
         ar & temporary;
         ar & output;
@@ -123,16 +128,20 @@ public:
     std::array<AttributeBuffer, 3> buffer;
     Handlers* handlers;
 
+    void SaveRunAhead(Core::RunAheadWriter& w) const {
+        w.WritePod(buffer);
+        w.WritePod(emit_state.raw);
+        w.WritePod(output_mask);
+    }
+
+    bool LoadRunAhead(Core::RunAheadReader& r) {
+        return r.ReadPod(buffer) && r.ReadPod(emit_state.raw) && r.ReadPod(output_mask);
+    }
+
 private:
     friend class boost::serialization::access;
     template <class Archive>
     void serialize(Archive& ar, const u32 file_version) {
-        if (Core::RunAheadCheckpointContext::IsActive()) {
-            ar& boost::serialization::make_binary_object(buffer.data(), sizeof(buffer));
-            ar & emit_state.raw;
-            ar & output_mask;
-            return;
-        }
         ar & buffer;
         ar & emit_state.raw;
         ar & output_mask;
@@ -152,6 +161,15 @@ struct GeometryShaderUnit : public ShaderUnit {
     void ConfigOutput(const ShaderRegs& config);
 
     GeometryEmitter emitter;
+
+    void SaveRunAhead(Core::RunAheadWriter& w) const {
+        ShaderUnit::SaveRunAhead(w);
+        emitter.SaveRunAhead(w);
+    }
+
+    bool LoadRunAhead(Core::RunAheadReader& r) {
+        return ShaderUnit::LoadRunAhead(r) && emitter.LoadRunAhead(r);
+    }
 
 private:
     friend class boost::serialization::access;

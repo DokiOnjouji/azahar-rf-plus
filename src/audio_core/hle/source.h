@@ -19,8 +19,7 @@
 #include "audio_core/hle/filter.h"
 #include "audio_core/interpolate.h"
 #include "common/common_types.h"
-#include "core/memory.h"
-#include "core/run_ahead_checkpoint_context.h"
+#include "core/run_ahead_archive.h"
 
 namespace Memory {
 class MemorySystem;
@@ -122,6 +121,115 @@ public:
      * @param intermediate_mix_id The id of the intermediate mix whose gains we are using.
      */
     void MixInto(QuadFrame32& dest, std::size_t intermediate_mix_id);
+
+    void SaveRunAhead(Core::RunAheadWriter& w) const {
+        const bool idle = !state.enabled && state.input_queue.empty() &&
+                          state.current_buffer.empty();
+        w.WritePod(idle);
+        if (idle) {
+            return;
+        }
+        w.WritePod(state.enabled);
+        w.WritePod(state.sync_count);
+        w.WritePod(state.gain);
+        w.WritePod(state.gain_ramp_start);
+        w.WritePod(state.gain_ramp_active);
+        struct ExposedQueue : std::priority_queue<Buffer, std::vector<Buffer>, BufferOrder> {
+            static const std::vector<Buffer>& Container(
+                const std::priority_queue<Buffer, std::vector<Buffer>, BufferOrder>& q) {
+                return static_cast<const ExposedQueue&>(q).c;
+            }
+        };
+        w.WriteVectorPod(ExposedQueue::Container(state.input_queue));
+        w.WritePod(state.mono_or_stereo);
+        w.WritePod(state.format);
+        w.WritePod(state.current_sample_number);
+        w.WritePod(state.current_buffer_physical_address);
+        w.WritePod(state.current_buffer_length);
+        w.WritePod(state.current_buffer_mono_or_stereo);
+        w.WritePod(state.current_buffer_format);
+        w.WritePod(state.current_buffer_is_looping);
+        const u32 count = static_cast<u32>(state.current_buffer.size());
+        w.WritePod(count);
+        if (count > 0) {
+            using Sample = AudioInterp::StereoBuffer16::value_type;
+            static_assert(std::is_trivially_copyable_v<Sample>);
+            auto* dst =
+                reinterpret_cast<Sample*>(w.ReserveBytes(static_cast<std::size_t>(count) *
+                                                         sizeof(Sample)));
+            std::copy(state.current_buffer.begin(), state.current_buffer.end(), dst);
+        }
+        w.WritePod(state.buffer_update);
+        w.WritePod(state.current_buffer_id);
+        w.WritePod(state.adpcm_coeffs);
+        w.WritePod(state.rate_multiplier);
+        w.WritePod(state.interpolation_mode);
+        if (state.enabled) {
+            w.WritePod(current_frame);
+        }
+    }
+
+    bool LoadRunAhead(Core::RunAheadReader& r) {
+        const bool was_idle = !state.enabled && state.input_queue.empty() &&
+                              state.current_buffer.empty();
+        bool idle = false;
+        if (!r.ReadPod(idle)) {
+            return false;
+        }
+        if (idle) {
+            if (!was_idle) {
+                state = SourceState{};
+            }
+            current_frame = {};
+            return true;
+        }
+        if (!r.ReadPod(state.enabled) || !r.ReadPod(state.sync_count) ||
+            !r.ReadPod(state.gain) || !r.ReadPod(state.gain_ramp_start) ||
+            !r.ReadPod(state.gain_ramp_active)) {
+            return false;
+        }
+        struct ExposedQueue : std::priority_queue<Buffer, std::vector<Buffer>, BufferOrder> {
+            static std::vector<Buffer>& Container(
+                std::priority_queue<Buffer, std::vector<Buffer>, BufferOrder>& q) {
+                return static_cast<ExposedQueue&>(q).c;
+            }
+        };
+        if (!r.ReadVectorPod(ExposedQueue::Container(state.input_queue)) ||
+            !r.ReadPod(state.mono_or_stereo) || !r.ReadPod(state.format) ||
+            !r.ReadPod(state.current_sample_number) ||
+            !r.ReadPod(state.current_buffer_physical_address) ||
+            !r.ReadPod(state.current_buffer_length) ||
+            !r.ReadPod(state.current_buffer_mono_or_stereo) ||
+            !r.ReadPod(state.current_buffer_format) ||
+            !r.ReadPod(state.current_buffer_is_looping)) {
+            return false;
+        }
+        u32 count = 0;
+        if (!r.ReadPod(count)) {
+            return false;
+        }
+        if (count > 0) {
+            using Sample = AudioInterp::StereoBuffer16::value_type;
+            const auto* src = reinterpret_cast<const Sample*>(
+                r.ConsumeBytes(static_cast<std::size_t>(count) * sizeof(Sample)));
+            if (!src) {
+                return false;
+            }
+            state.current_buffer.assign(src, src + count);
+        } else {
+            state.current_buffer.clear();
+        }
+        if (!r.ReadPod(state.buffer_update) || !r.ReadPod(state.current_buffer_id) ||
+            !r.ReadPod(state.adpcm_coeffs) || !r.ReadPod(state.rate_multiplier) ||
+            !r.ReadPod(state.interpolation_mode)) {
+            return false;
+        }
+        if (state.enabled) {
+            return r.ReadPod(current_frame);
+        }
+        current_frame = {};
+        return true;
+    }
 
 private:
     const std::size_t source_id;
@@ -229,58 +337,6 @@ private:
     private:
         template <class Archive>
         void serialize(Archive& ar, const unsigned int) {
-            if (Core::RunAheadCheckpointContext::IsActive()) {
-                const bool was_idle = !enabled && input_queue.empty() && current_buffer.empty();
-                bool idle = was_idle;
-                ar & idle;
-                if (idle) {
-                    if constexpr (Archive::is_loading::value) {
-                        if (!was_idle) {
-                            *this = SourceState{};
-                        }
-                    }
-                    return;
-                }
-                ar & enabled;
-                ar & sync_count;
-                ar& boost::serialization::make_binary_object(gain.data(), sizeof(gain));
-                ar& boost::serialization::make_binary_object(gain_ramp_start.data(),
-                                                             sizeof(gain_ramp_start));
-                ar& boost::serialization::make_binary_object(gain_ramp_active.data(),
-                                                             sizeof(gain_ramp_active));
-                ar & input_queue;
-                ar & mono_or_stereo;
-                ar & format;
-                ar & current_sample_number;
-                ar & current_buffer_physical_address;
-                ar & current_buffer_length;
-                ar & current_buffer_mono_or_stereo;
-                ar & current_buffer_format;
-                ar & current_buffer_is_looping;
-                thread_local std::vector<std::array<s16, 2>> flat_buf;
-                u32 count = static_cast<u32>(current_buffer.size());
-                ar & count;
-                if (count > 0) {
-                    flat_buf.resize(count);
-                    if constexpr (Archive::is_saving::value) {
-                        std::copy(current_buffer.begin(), current_buffer.end(), flat_buf.begin());
-                    }
-                    ar& boost::serialization::make_binary_object(
-                        flat_buf.data(), static_cast<std::size_t>(count) * sizeof(flat_buf[0]));
-                    if constexpr (Archive::is_loading::value) {
-                        current_buffer.assign(flat_buf.begin(), flat_buf.end());
-                    }
-                } else if constexpr (Archive::is_loading::value) {
-                    current_buffer.clear();
-                }
-                ar & buffer_update;
-                ar & current_buffer_id;
-                ar& boost::serialization::make_binary_object(adpcm_coeffs.data(),
-                                                             sizeof(adpcm_coeffs));
-                ar & rate_multiplier;
-                ar & interpolation_mode;
-                return;
-            }
             ar & enabled;
             ar & sync_count;
             ar & gain;
@@ -337,18 +393,9 @@ private:
     template <class Archive>
     void serialize(Archive& ar, const unsigned int) {
         ar & state;
-        if (Core::RunAheadCheckpointContext::IsActive()) {
-            if (state.enabled) {
-                ar& boost::serialization::make_binary_object(current_frame.data(),
-                                                             sizeof(current_frame));
-            } else if constexpr (Archive::is_loading::value) {
-                current_frame = {};
-            }
-        } else {
-            ar & backup_state;
-            ar & current_frame;
-            ar & backup_frame;
-        }
+        ar & backup_state;
+        ar & current_frame;
+        ar & backup_frame;
     }
     friend class boost::serialization::access;
 };

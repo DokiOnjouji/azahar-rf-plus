@@ -7,7 +7,6 @@
 #include "common/archives.h"
 #include "common/settings.h"
 #include "core/core.h"
-#include "core/run_ahead_checkpoint_context.h"
 #include "core/core_timing.h"
 #include "core/hle/ipc_helpers.h"
 #include "core/hle/kernel/event.h"
@@ -30,12 +29,8 @@ void IR_RST::serialize(Archive& ar, const unsigned int) {
     ar & next_pad_index;
     ar & raw_c_stick;
     ar & update_period;
-    // update_callback_id and input devices are set separately
-    if constexpr (Archive::is_loading::value) {
-        if (!Core::RunAheadCheckpointContext::IsActive()) {
-            ReloadInputDevices();
-        }
-    }
+    // update_callback_id is set in the constructor; input devices load lazily via
+    // `is_device_reload_pending{true}` unless transferred in place by `MoveInputDevicesFrom()`.
 }
 
 struct PadDataEntry {

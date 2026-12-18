@@ -59,7 +59,8 @@ public:
         zl_button = std::move(other.zl_button);
         zr_button = std::move(other.zr_button);
         c_stick = std::move(other.c_stick);
-        is_device_reload_pending.store(false, std::memory_order_relaxed);
+        is_device_reload_pending.store(other.is_device_reload_pending.load(),
+                                       std::memory_order_relaxed);
     }
 
     std::string_view GetRunAheadFamily(std::string_view) const override {
@@ -117,7 +118,7 @@ private:
     std::unique_ptr<Input::ButtonDevice> zl_button;
     std::unique_ptr<Input::ButtonDevice> zr_button;
     std::unique_ptr<Input::AnalogDevice> c_stick;
-    std::atomic<bool> is_device_reload_pending{false};
+    std::atomic<bool> is_device_reload_pending{true};
     bool raw_c_stick{false};
     int update_period{0};
 

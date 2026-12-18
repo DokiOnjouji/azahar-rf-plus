@@ -34,6 +34,7 @@
 #include "core/hle/service/sm/sm.h"
 #include "core/memory.h"
 #include "core/movie.h"
+#include "core/run_ahead_archive.h"
 #include "core/run_ahead_controller.h"
 #include "network/network.h"
 #include "video_core/gpu.h"
@@ -55,12 +56,12 @@ struct RunAheadController::VmaSnapshots {
 namespace {
 
 /// Fast buffered std::streambuf writing directly into a pre-sized std::vector<u8> via setp().
-/// Avoids per-field virtual xsputn calls during Boost.Serialization binary_oarchive writes.
+/// Avoids per-field virtual xsputn calls AND never zero-fills existing buffer capacity on reuse.
 class VectorOutBuf final : public std::streambuf {
 public:
     explicit VectorOutBuf(std::vector<u8>& buf_) : buf(buf_) {
-        if (buf.size() < 1024 * 1024) {
-            buf.resize(1024 * 1024);
+        if (buf.size() < 256 * 1024) {
+            buf.resize(256 * 1024);
         }
         char* const base = reinterpret_cast<char*>(buf.data());
         setp(base, base + buf.size());
@@ -68,10 +69,6 @@ public:
 
     std::size_t WrittenSize() const {
         return static_cast<std::size_t>(pptr() - pbase());
-    }
-
-    void Finalize() {
-        buf.resize(WrittenSize());
     }
 
 protected:
@@ -111,12 +108,12 @@ private:
     std::vector<u8>& buf;
 };
 
-/// Zero-copy std::streambuf reading directly from an existing std::vector<u8>.
+/// Zero-copy std::streambuf reading directly from an existing byte span.
 class VectorInBuf final : public std::streambuf {
 public:
-    explicit VectorInBuf(const std::vector<u8>& buf) {
-        char* const begin = reinterpret_cast<char*>(const_cast<u8*>(buf.data()));
-        setg(begin, begin, begin + buf.size());
+    VectorInBuf(const u8* data, std::size_t size) {
+        char* const begin = reinterpret_cast<char*>(const_cast<u8*>(data));
+        setg(begin, begin, begin + size);
     }
 };
 
@@ -177,8 +174,10 @@ void RunAheadController::ReleaseDynamicBuffers() {
         ram_configured = false;
     }
     vma_snapshots.reset();
-    for (auto& buf : checkpoint_ring) {
-        std::vector<u8>{}.swap(buf);
+    for (auto& slot : checkpoint_ring) {
+        std::vector<u8>{}.swap(slot.flat_buf);
+        std::vector<u8>{}.swap(slot.boost_buf);
+        slot.boost_size = 0;
     }
     std::vector<RunAheadRamDelta::RestoredPage>{}.swap(restored_pages);
     checkpoint_context.Reset();
@@ -354,45 +353,77 @@ bool RunAheadController::CaptureCheckpoint() {
     if (ckpt_ring_count == 0) {
         vma_mutated.store(false, std::memory_order_relaxed);
     }
-    auto& ckpt_buf = checkpoint_ring[slot_idx];
-    if (ckpt_buf.capacity() < 512 * 1024) {
-        ckpt_buf.reserve(512 * 1024);
+    auto& slot = checkpoint_ring[slot_idx];
+    if (slot.flat_buf.capacity() < 512 * 1024) {
+        slot.flat_buf.reserve(512 * 1024);
+    }
+    if (slot.boost_buf.capacity() < 256 * 1024) {
+        slot.boost_buf.reserve(256 * 1024);
     }
 
+    u64 flat_us = 0;
+    u64 sm_us = 0;
+    u64 arch_us = 0;
+    u64 kern_us = 0;
+    std::size_t sm_bytes = 0;
+    std::size_t arch_bytes = 0;
+    std::size_t kern_bytes = 0;
     try {
         RunAheadCheckpointContext::Scope ckpt_scope(checkpoint_context, system.memory.get());
         system.save_state_status = System::SaveStateStatus::SAVING;
         SCOPE_EXIT({ system.save_state_status = System::SaveStateStatus::NONE; });
 
-        // Overlap CPU-side serialization (timing, cpu_cores, service_manager, archive_manager,
-        // dsp_hle, memory, kernel) with the GPU decoder thread finishing the just-ended frame.
-        // Wait for GPU idle right before serializing GPU registers & capturing RAM; if WaitIdle
-        // delivers a rare late GPU interrupt or held transfer (mutating GSP/Timing), retry once.
+        // Overlap CPU-side serialization (flat Timing/CPU/DSP/Memory + Boost SM/Archive/Kernel)
+        // with the GPU decoder thread finishing the just-ended frame. Wait for GPU idle right
+        // before serializing flat GPU registers & capturing RAM; if WaitIdle delivers a rare late
+        // GPU interrupt or held transfer (mutating GSP/Timing), retry once.
         for (int attempt = 0; attempt < 2; ++attempt) {
-            ckpt_buf.clear();
-            VectorOutBuf out_buf(ckpt_buf);
+            slot.flat_buf.clear();
+            RunAheadWriter flat_writer(slot.flat_buf);
+
+            const auto tf0 = std::chrono::steady_clock::now();
+            const u32 num_cores = system.GetNumCores();
+            system.timing->SaveRunAheadState(flat_writer);
+            for (u32 i = 0; i < num_cores; ++i) {
+                system.cpu_cores[i]->SaveRunAheadState(flat_writer);
+            }
+            dsp_hle->SaveRunAheadState(flat_writer);
+            system.memory->SaveRunAheadState(flat_writer);
+            const auto tf1 = std::chrono::steady_clock::now();
+
+            VectorOutBuf out_buf(slot.boost_buf);
             std::ostream os(&out_buf);
             oarchive ar(os, boost::archive::no_header | boost::archive::no_codecvt);
 
-            const u32 num_cores = system.GetNumCores();
-            ar&* system.timing.get();
-            for (u32 i = 0; i < num_cores; ++i) {
-                ar&* system.cpu_cores[i].get();
-            }
+            const auto tsm0 = std::chrono::steady_clock::now();
             system.service_manager->SetRunAheadCheckpointSlot(slot_idx);
             ar&* system.service_manager.get();
+            const std::size_t pos_sm = out_buf.WrittenSize();
+            const auto tsm1 = std::chrono::steady_clock::now();
+
             ar&* system.archive_manager.get();
-            ar&* dsp_hle;
-            ar&* system.memory.get();
+            const std::size_t pos_arch = out_buf.WrittenSize();
+            const auto ta1 = std::chrono::steady_clock::now();
+
             ar&* system.kernel.get();
+            const std::size_t pos_kern = out_buf.WrittenSize();
+            slot.boost_size = pos_kern;
+            const auto tk1 = std::chrono::steady_clock::now();
 
             if (system.gpu->WaitIdleAndNoteDeliveries() && attempt == 0) {
                 continue;
             }
 
-            ar&* system.gpu.get();
-            ar & system.movie;
-            out_buf.Finalize();
+            const auto tg0 = std::chrono::steady_clock::now();
+            system.gpu->SaveRunAheadState(flat_writer);
+            const auto tg1 = std::chrono::steady_clock::now();
+            flat_us = us_since(tf0, tf1) + us_since(tg0, tg1);
+            sm_us = us_since(tsm0, tsm1);
+            arch_us = us_since(tsm1, ta1);
+            kern_us = us_since(ta1, tk1);
+            sm_bytes = pos_sm;
+            arch_bytes = pos_arch - pos_sm;
+            kern_bytes = pos_kern - pos_arch;
             break;
         }
     } catch (const std::exception& e) {
@@ -401,7 +432,10 @@ bool RunAheadController::CaptureCheckpoint() {
     }
 
     ++ckpt_ring_count;
-    last_ckpt_bytes = ckpt_buf.size();
+    last_ckpt_flat_bytes = slot.flat_buf.size();
+    last_ckpt_sm_bytes = sm_bytes;
+    last_ckpt_arch_bytes = arch_bytes;
+    last_ckpt_kern_bytes = kern_bytes;
     system.memory->SetRunAheadRamDelta(&ram);
     ram.BeginSpeculation();
     speculation_aborted.store(false, std::memory_order_relaxed);
@@ -409,6 +443,10 @@ bool RunAheadController::CaptureCheckpoint() {
     const auto t1 = std::chrono::steady_clock::now();
     last_ckpt_us = us_since(t0, t1);
     ckpt_us_sum += last_ckpt_us;
+    ckpt_flat_us_sum += flat_us;
+    ckpt_sm_us_sum += sm_us;
+    ckpt_arch_us_sum += arch_us;
+    ckpt_kern_us_sum += kern_us;
     ++ckpt_count;
     return true;
 }
@@ -419,8 +457,8 @@ bool RunAheadController::RestoreCheckpoint(bool keep_ram_armed) {
         ckpt_ring_count == 0) {
         return false;
     }
-    const auto& oldest_ckpt_buf = checkpoint_ring[ckpt_ring_head];
-    if (oldest_ckpt_buf.empty()) {
+    const auto& oldest_slot = checkpoint_ring[ckpt_ring_head];
+    if (oldest_slot.flat_buf.empty() || oldest_slot.boost_size == 0) {
         return false;
     }
 
@@ -429,6 +467,10 @@ bool RunAheadController::RestoreCheckpoint(bool keep_ram_armed) {
         return static_cast<u64>(
             std::chrono::duration_cast<std::chrono::microseconds>(b - a).count());
     };
+    u64 flat_us = 0;
+    u64 sm_us = 0;
+    u64 arch_us = 0;
+    u64 kern_us = 0;
 
     system.dsp_core->DiscardSpeculativeAudio();
 
@@ -481,19 +523,36 @@ bool RunAheadController::RestoreCheckpoint(bool keep_ram_armed) {
         dsp_hle->RebindTiming();
 
         try {
-            VectorInBuf in_buf(oldest_ckpt_buf);
+            RunAheadReader flat_reader(oldest_slot.flat_buf);
+            const auto tf0 = std::chrono::steady_clock::now();
+            if (!system.timing->LoadRunAheadState(flat_reader)) {
+                LOG_ERROR(Core, "[RUNAHEAD] Flat Timing restore failed");
+                return false;
+            }
+            for (u32 i = 0; i < num_cores; ++i) {
+                if (!system.cpu_cores[i]->LoadRunAheadState(flat_reader)) {
+                    LOG_ERROR(Core, "[RUNAHEAD] Flat CPU core {} restore failed", i);
+                    return false;
+                }
+            }
+            if (!dsp_hle->LoadRunAheadState(flat_reader) ||
+                !system.memory->LoadRunAheadState(flat_reader)) {
+                LOG_ERROR(Core, "[RUNAHEAD] Flat DSP/Memory restore failed");
+                return false;
+            }
+            const auto tf1 = std::chrono::steady_clock::now();
+
+            VectorInBuf in_buf(oldest_slot.boost_buf.data(), oldest_slot.boost_size);
             std::istream is(&in_buf);
             iarchive ar(is, boost::archive::no_header | boost::archive::no_codecvt);
 
-            ar&* system.timing.get();
-            for (u32 i = 0; i < num_cores; ++i) {
-                ar&* system.cpu_cores[i].get();
-            }
+            const auto tsm0 = std::chrono::steady_clock::now();
             ar&* system.service_manager.get();
+            const auto tsm1 = std::chrono::steady_clock::now();
             ar&* system.archive_manager.get();
-            ar&* dsp_hle;
-            ar&* system.memory.get();
+            const auto ta1 = std::chrono::steady_clock::now();
             ar&* system.kernel.get();
+            const auto tk1 = std::chrono::steady_clock::now();
 
             // Decoder thread has usually finished composing during the CPU restore above.
             system.gpu->PrepareForRunAheadAfterTimingRestore();
@@ -506,9 +565,17 @@ bool RunAheadController::RestoreCheckpoint(bool keep_ram_armed) {
             system.gpu->InvalidateRunAheadPages(restored_pages);
             dsp_hle->FinishStateLoad();
 
-            ar&* system.gpu.get();
+            const auto tg0 = std::chrono::steady_clock::now();
+            if (!system.gpu->LoadRunAheadState(flat_reader)) {
+                LOG_ERROR(Core, "[RUNAHEAD] Flat GPU restore failed");
+                return false;
+            }
             system.gpu->SyncNextVBlankTicks();
-            ar & system.movie;
+            const auto tg1 = std::chrono::steady_clock::now();
+            flat_us = us_since(tf0, tf1) + us_since(tg0, tg1);
+            sm_us = us_since(tsm0, tsm1);
+            arch_us = us_since(tsm1, ta1);
+            kern_us = us_since(ta1, tk1);
         } catch (const std::exception& e) {
             LOG_ERROR(Core, "[RUNAHEAD] Checkpoint restore failed: {}", e.what());
             return false;
@@ -582,6 +649,10 @@ bool RunAheadController::RestoreCheckpoint(bool keep_ram_armed) {
     const auto t1 = std::chrono::steady_clock::now();
     last_rb_us = us_since(t0, t1);
     rb_us_sum += last_rb_us;
+    rb_flat_us_sum += flat_us;
+    rb_sm_us_sum += sm_us;
+    rb_arch_us_sum += arch_us;
+    rb_kern_us_sum += kern_us;
     ++rb_count;
     return true;
 }
@@ -820,7 +891,22 @@ void RunAheadController::LogTelemetryIfDue() {
                          : 0.0;
     const double avg_ckpt_us =
         ckpt_count > 0 ? static_cast<double>(ckpt_us_sum) / ckpt_count : 0.0;
+    const double avg_ckpt_flat_us =
+        ckpt_count > 0 ? static_cast<double>(ckpt_flat_us_sum) / ckpt_count : 0.0;
+    const double avg_ckpt_sm_us =
+        ckpt_count > 0 ? static_cast<double>(ckpt_sm_us_sum) / ckpt_count : 0.0;
+    const double avg_ckpt_arch_us =
+        ckpt_count > 0 ? static_cast<double>(ckpt_arch_us_sum) / ckpt_count : 0.0;
+    const double avg_ckpt_kern_us =
+        ckpt_count > 0 ? static_cast<double>(ckpt_kern_us_sum) / ckpt_count : 0.0;
     const double avg_rb_us = rb_count > 0 ? static_cast<double>(rb_us_sum) / rb_count : 0.0;
+    const double avg_rb_flat_us =
+        rb_count > 0 ? static_cast<double>(rb_flat_us_sum) / rb_count : 0.0;
+    const double avg_rb_sm_us = rb_count > 0 ? static_cast<double>(rb_sm_us_sum) / rb_count : 0.0;
+    const double avg_rb_arch_us =
+        rb_count > 0 ? static_cast<double>(rb_arch_us_sum) / rb_count : 0.0;
+    const double avg_rb_kern_us =
+        rb_count > 0 ? static_cast<double>(rb_kern_us_sum) / rb_count : 0.0;
     const double avg_dirty =
         telemetry_active_steps > 0
             ? static_cast<double>(dirty_pages_sum) / telemetry_active_steps
@@ -830,19 +916,33 @@ void RunAheadController::LogTelemetryIfDue() {
 
     LOG_INFO(Core,
              "[RUNAHEAD] active={} depth={} commits={} ({:.1f}%) rollbacks={} defer={} primes={} "
-             "async={} aborts={} overload={} stepdowns={} ckpt={:.0f}us ({:.0f}KiB) rb={:.0f}us "
+             "async={} aborts={} overload={} stepdowns={} ckpt={:.0f}us (flat={:.0f}us/{:.0f}KiB "
+             "sm={:.0f}us/{:.0f}KiB arch={:.0f}us/{:.0f}KiB kern={:.0f}us/{:.0f}KiB) "
+             "rb={:.0f}us (flat={:.0f}us sm={:.0f}us arch={:.0f}us kern={:.0f}us) "
              "dirty={:.0f}pg hot={}pg faults={:.1f}/f",
              policy.IsSpeculating(), policy.ActiveDepth(), stats.frames_committed, commit_pct,
              stats.frames_rolled_back, stats.deferred_intermediate_checkpoints, stats.frames_primed,
              async_disengages, stats.frames_aborted, stats.overload_disengages,
-             stats.depth_step_downs, avg_ckpt_us,
-             static_cast<double>(last_ckpt_bytes) / 1024.0, avg_rb_us, avg_dirty,
-             ram.HotPageCount(), avg_faults);
+             stats.depth_step_downs, avg_ckpt_us, avg_ckpt_flat_us,
+             static_cast<double>(last_ckpt_flat_bytes) / 1024.0, avg_ckpt_sm_us,
+             static_cast<double>(last_ckpt_sm_bytes) / 1024.0, avg_ckpt_arch_us,
+             static_cast<double>(last_ckpt_arch_bytes) / 1024.0, avg_ckpt_kern_us,
+             static_cast<double>(last_ckpt_kern_bytes) / 1024.0, avg_rb_us, avg_rb_flat_us,
+             avg_rb_sm_us, avg_rb_arch_us, avg_rb_kern_us, avg_dirty, ram.HotPageCount(),
+             avg_faults);
 
     telemetry_frames = 0;
     ckpt_us_sum = 0;
+    ckpt_flat_us_sum = 0;
+    ckpt_sm_us_sum = 0;
+    ckpt_arch_us_sum = 0;
+    ckpt_kern_us_sum = 0;
     ckpt_count = 0;
     rb_us_sum = 0;
+    rb_flat_us_sum = 0;
+    rb_sm_us_sum = 0;
+    rb_arch_us_sum = 0;
+    rb_kern_us_sum = 0;
     rb_count = 0;
     dirty_pages_sum = 0;
     faults_sum = 0;

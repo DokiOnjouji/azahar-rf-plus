@@ -6,6 +6,7 @@
 #include <vector>
 #include <catch2/catch_test_macros.hpp>
 #include "core/heuristics/run_ahead_policy.h"
+#include "core/run_ahead_archive.h"
 #include "core/run_ahead_ram.h"
 
 namespace Core {
@@ -664,6 +665,51 @@ TEST_CASE("RunAheadPolicy: ADPF work floor boosts only on heavy >=2f rollbacks a
     REQUIRE(policy.RecommendedAdpfWorkFloorUs(BUDGET_US) == max_floor);
     policy.Reset();
     REQUIRE(policy.RecommendedAdpfWorkFloorUs(BUDGET_US) == 0);
+}
+
+TEST_CASE("RunAheadWriter/Reader: round-trip PODs, vectors, zero-copy spans, and bounds checks",
+          "[core][run_ahead]") {
+    std::vector<u8> buf;
+    RunAheadWriter w(buf);
+
+    const u32 a = 0xDEADBEEFu;
+    const s64 b = -1234567890123LL;
+    const std::vector<u16> vec = {10, 20, 30, 40, 50};
+    const std::vector<u32> empty_vec;
+    w.WritePod(a);
+    w.WritePod(b);
+    w.WriteVectorPod(vec);
+    w.WriteVectorPod(empty_vec);
+    u8* raw = w.ReserveBytes(4);
+    raw[0] = 1;
+    raw[1] = 2;
+    raw[2] = 3;
+    raw[3] = 4;
+
+    RunAheadReader r(buf);
+    u32 ra = 0;
+    s64 rb = 0;
+    std::vector<u16> rvec;
+    std::vector<u32> rempty = {99};
+    REQUIRE(r.ReadPod(ra));
+    REQUIRE(r.ReadPod(rb));
+    REQUIRE(r.ReadVectorPod(rvec));
+    REQUIRE(r.ReadVectorPod(rempty));
+    const u8* rraw = r.ConsumeBytes(4);
+    REQUIRE(rraw != nullptr);
+    REQUIRE(ra == a);
+    REQUIRE(rb == b);
+    REQUIRE(rvec == vec);
+    REQUIRE(rempty.empty());
+    REQUIRE(rraw[0] == 1);
+    REQUIRE(rraw[3] == 4);
+    REQUIRE(r.Remaining() == 0);
+    REQUIRE_FALSE(r.Failed());
+
+    // Overrun triggers failure cleanly without throwing or UB.
+    u32 extra = 0;
+    REQUIRE_FALSE(r.ReadPod(extra));
+    REQUIRE(r.Failed());
 }
 
 } // namespace Core

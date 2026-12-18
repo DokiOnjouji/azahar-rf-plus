@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <boost/serialization/version.hpp>
+
 #include <string>
 #include <variant>
 #include <vector>
@@ -215,3 +217,5 @@ private:
 };
 
 } // namespace Service::BOSS
+
+BOOST_CLASS_VERSION(Service::BOSS::BossTaskProperties, 1)

@@ -18,7 +18,6 @@
 #include "core/hle/kernel/event.h"
 #include "core/hle/result.h"
 #include "core/hle/service/fs/archive.h"
-#include "core/run_ahead_checkpoint_context.h"
 
 namespace Core {
 class System;
@@ -286,7 +285,8 @@ public:
         power_button = std::move(other.power_button);
         last_home_button_state = other.last_home_button_state;
         last_power_button_state = other.last_power_button_state;
-        is_device_reload_pending.store(false, std::memory_order_relaxed);
+        is_device_reload_pending.store(other.is_device_reload_pending.load(),
+                                       std::memory_order_relaxed);
     }
 
     /**
@@ -601,9 +601,12 @@ private:
         ar & home_menu_tid_to_start;
         ar & capture_info_suspended_app;
         ar & capture_info;
-        if (!Core::RunAheadCheckpointContext::IsActive()) {
-            ar & framebuffer_backup;
+        if constexpr (Archive::is_saving::value) {
+            if (!HasActiveOrLoadedApplet() && !framebuffer_backup.empty()) {
+                std::vector<u8>{}.swap(framebuffer_backup);
+            }
         }
+        ar & framebuffer_backup;
         ar & active_slot;
         ar & last_library_launcher_slot;
         ar & last_prepared_library_applet;
@@ -618,9 +621,12 @@ private:
         ar & applet_slots;
         ar & library_applet_closing_command;
         ar & next_app_mediatype;
-
-        if (Archive::is_loading::value && !Core::RunAheadCheckpointContext::IsActive()) {
-            LoadInputDevices();
+        if constexpr (Archive::is_loading::value) {
+            if (!HasActiveOrLoadedApplet() && !framebuffer_backup.empty()) {
+                std::vector<u8>{}.swap(framebuffer_backup);
+            }
+            // Input devices load lazily via `is_device_reload_pending{true}` on the next home
+            // button callback unless transferred in place by `MoveInputDevicesFrom()`.
         }
     }
     friend class boost::serialization::access;

@@ -20,7 +20,6 @@
 #include "common/logging/log.h"
 #include "common/string_util.h"
 #include "core/core.h"
-#include "core/run_ahead_checkpoint_context.h"
 #include "core/file_sys/archive_systemsavedata.h"
 #include "core/file_sys/directory_backend.h"
 #include "core/file_sys/errors.h"
@@ -34,7 +33,7 @@
 #include "core/hle/service/cecd/cecd_u.h"
 #include "core/hle/service/cfg/cfg.h"
 
-SERVICE_CONSTRUCT_IMPL(Service::CECD::Module)
+SERVICE_CONSTRUCT_DESERIALIZE_IMPL(Service::CECD::Module)
 SERIALIZE_EXPORT_IMPL(Service::CECD::Module)
 SERIALIZE_EXPORT_IMPL(Service::CECD::Module::SessionData)
 
@@ -1511,9 +1510,6 @@ Module::Interface::Interface(std::shared_ptr<Module> cecd, const char* name, u32
     : ServiceFramework(name, max_session), cecd(std::move(cecd)) {}
 
 Module::Module(Core::System& system) : system(system) {
-    if (Core::RunAheadCheckpointContext::IsActive()) {
-        return;
-    }
     using namespace Kernel;
     cecinfo_event = system.Kernel().CreateEvent(Kernel::ResetType::OneShot, "CECD::cecinfo_event");
     cecinfosys_event =
@@ -1593,6 +1589,8 @@ Module::Module(Core::System& system) : system(system) {
         mboxlist->Close();
     }
 }
+
+Module::Module(Core::System& system, Service::DeserializeTag) : system(system) {}
 
 Module::~Module() = default;
 

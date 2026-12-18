@@ -155,6 +155,10 @@ public:
     /// rollbacks do not tear down and reopen OS camera devices.
     void MoveCamerasFrom(Module& other);
 
+    /// Reopens camera implementations and restarts active capture/receive pipelines after a full
+    /// savestate load (`.cst`).
+    void ReconcileHostResourcesAfterStateLoad();
+
     class Interface : public ServiceFramework<Interface> {
     public:
         Interface(std::shared_ptr<Module> cam, const char* name, u32 max_session);
@@ -174,6 +178,11 @@ public:
                     prev_mod && prev_mod != cam) {
                     cam->MoveCamerasFrom(*prev_mod);
                 }
+            }
+        }
+        void ReconcileHostResourcesAfterStateLoad() override {
+            if (cam) {
+                cam->ReconcileHostResourcesAfterStateLoad();
             }
         }
 

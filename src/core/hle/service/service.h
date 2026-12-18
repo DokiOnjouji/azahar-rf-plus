@@ -217,6 +217,11 @@ struct ServiceModuleInfo {
 
 extern const std::array<ServiceModuleInfo, 41> service_module_map;
 
+/// Tag used by Boost.Serialization `load_construct_data` to construct a lightweight service
+/// shell whose serialized members are about to be populated by `serialize()`, skipping boot-time
+/// filesystem I/O, kernel allocations, and host resource initialization.
+struct DeserializeTag {};
+
 } // namespace Service
 
 #define SERVICE_SERIALIZATION(T, MFIELD, TMODULE)                                                  \
@@ -258,6 +263,15 @@ extern const std::array<ServiceModuleInfo, 41> service_module_map;
     template <class Archive>                                                                       \
     void load_construct_data(Archive& ar, T* t, const unsigned int) {                              \
         ::new (t) T(Core::Global<Core::System>());                                                 \
+    }                                                                                              \
+    template void load_construct_data<iarchive>(iarchive & ar, T* t, const unsigned int);          \
+    }
+
+#define SERVICE_CONSTRUCT_DESERIALIZE_IMPL(T)                                                      \
+    namespace boost::serialization {                                                               \
+    template <class Archive>                                                                       \
+    void load_construct_data(Archive& ar, T* t, const unsigned int) {                              \
+        ::new (t) T(Core::Global<Core::System>(), Service::DeserializeTag{});                      \
     }                                                                                              \
     template void load_construct_data<iarchive>(iarchive & ar, T* t, const unsigned int);          \
     }

@@ -88,6 +88,12 @@ public:
     }
     virtual void TransferHostStateFrom(SessionRequestHandler& prev) {}
 
+    /// Called once after a full savestate load (`.cst`) to reopen/restart live host resources
+    /// (e.g. camera capture, microphone stream) that are deferred out of `serialize()`.
+    /// Not called on Run-Ahead rollbacks, which transfer already-open resources via
+    /// `TransferHostStateFrom()`.
+    virtual void ReconcileHostResourcesAfterStateLoad() {}
+
     /// Empty placeholder structure for services with no per-session data. The session data classes
     /// in each service must inherit from this.
     struct SessionDataBase {

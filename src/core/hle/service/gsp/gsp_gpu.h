@@ -19,8 +19,8 @@
 #include "core/hle/service/gsp/gsp_command.h"
 #include "core/hle/service/gsp/gsp_interrupt.h"
 #include "core/hle/service/service.h"
+#include <boost/serialization/version.hpp>
 #include "core/memory.h"
-#include "core/run_ahead_checkpoint_context.h"
 
 namespace Core {
 class System;
@@ -131,13 +131,7 @@ private:
 
 class VramBackupHandler {
 public:
-    VramBackupHandler() : system(Core::Global<Core::System>()) {
-        if (!Core::RunAheadCheckpointContext::IsActive()) {
-            for (auto& v : vram_backup) {
-                v.resize(VRAM_BACKUP_BANK_SIZE);
-            }
-        }
-    }
+    VramBackupHandler() : system(Core::Global<Core::System>()) {}
 
     // TODO(PabloMK7): Figure out what each state means
     enum class State : u32 { STATE_0, STATE_1, STATE_2 };
@@ -184,13 +178,29 @@ private:
 
     template <class Archive>
     void serialize(Archive& ar, const unsigned int) {
-        if (!Core::RunAheadCheckpointContext::IsActive()) {
-            for (size_t i = 0; i < BANK_COUNT; i++) {
-                ar& vram_backup[i];
+        if constexpr (Archive::is_saving::value) {
+            if (curr_state == State::STATE_0) {
+                for (auto& v : vram_backup) {
+                    if (!v.empty()) {
+                        std::vector<u8>{}.swap(v);
+                    }
+                }
             }
+        }
+        for (size_t i = 0; i < BANK_COUNT; i++) {
+            ar& vram_backup[i];
         }
 
         ar & curr_state;
+        if constexpr (Archive::is_loading::value) {
+            if (curr_state == State::STATE_0) {
+                for (auto& v : vram_backup) {
+                    if (!v.empty()) {
+                        std::vector<u8>{}.swap(v);
+                    }
+                }
+            }
+        }
     }
     friend class boost::serialization::access;
 };
@@ -638,6 +648,38 @@ private:
             return value;
         }
 
+        template <class Archive>
+        void SerializeSparse(Archive& ar) {
+            if constexpr (Archive::is_saving::value) {
+                u16 count = 0;
+                for (std::size_t i = 0; i < array_size; ++i) {
+                    if (elements[i].first != InterruptId::COUNT) {
+                        ++count;
+                    }
+                }
+                ar << count;
+                for (std::size_t i = 0; i < array_size; ++i) {
+                    if (elements[i].first != InterruptId::COUNT) {
+                        const u16 idx = static_cast<u16>(i);
+                        ar << idx << elements[i].first << elements[i].second;
+                    }
+                }
+            } else {
+                for (auto& elem : elements) {
+                    elem.first = InterruptId::COUNT;
+                    elem.second = 0;
+                }
+                u16 count = 0;
+                ar >> count;
+                for (u16 k = 0; k < count; ++k) {
+                    u16 idx = 0;
+                    ar >> idx;
+                    ar >> elements[idx].first >> elements[idx].second;
+                }
+            }
+            ar & head;
+        }
+
     private:
         static constexpr size_t array_size = 512;
         size_t head = 0;
@@ -646,37 +688,6 @@ private:
 
         template <class Archive>
         void serialize(Archive& ar, const unsigned int) {
-            if (Core::RunAheadCheckpointContext::IsActive()) {
-                if constexpr (Archive::is_saving::value) {
-                    u16 count = 0;
-                    for (std::size_t i = 0; i < array_size; ++i) {
-                        if (elements[i].first != InterruptId::COUNT) {
-                            ++count;
-                        }
-                    }
-                    ar << count;
-                    for (std::size_t i = 0; i < array_size; ++i) {
-                        if (elements[i].first != InterruptId::COUNT) {
-                            const u16 idx = static_cast<u16>(i);
-                            ar << idx << elements[i].first << elements[i].second;
-                        }
-                    }
-                } else {
-                    for (auto& elem : elements) {
-                        elem.first = InterruptId::COUNT;
-                        elem.second = 0;
-                    }
-                    u16 count = 0;
-                    ar >> count;
-                    for (u16 k = 0; k < count; ++k) {
-                        u16 idx = 0;
-                        ar >> idx;
-                        ar >> elements[idx].first >> elements[idx].second;
-                    }
-                }
-                ar & head;
-                return;
-            }
             ar & elements;
             ar & head;
         }
@@ -763,5 +774,6 @@ private:
 
 BOOST_CLASS_EXPORT_KEY(Service::GSP::SessionData)
 BOOST_CLASS_EXPORT_KEY(Service::GSP::GSP_GPU)
+BOOST_CLASS_VERSION(Service::GSP::GSP_GPU, 1)
 SERVICE_CONSTRUCT(Service::GSP::GSP_GPU)
 BOOST_CLASS_EXPORT_KEY(Service::GSP::GSP_GPU::ThreadCallback)

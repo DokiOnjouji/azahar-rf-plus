@@ -193,6 +193,7 @@ DECLARE_ENUM_FLAG_OPERATORS(AccessFlag);
 class Module final {
 public:
     Module(Core::System& system_);
+    Module(Core::System& system_, Service::DeserializeTag);
     ~Module();
 
     class Interface : public ServiceFramework<Interface> {

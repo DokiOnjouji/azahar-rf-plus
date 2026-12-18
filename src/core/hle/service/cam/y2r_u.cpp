@@ -9,7 +9,6 @@
 #include "common/logging/log.h"
 #include "common/scope_exit.h"
 #include "core/core.h"
-#include "core/run_ahead_checkpoint_context.h"
 #include "core/hle/ipc_helpers.h"
 #include "core/hle/kernel/event.h"
 #include "core/hle/kernel/process.h"
@@ -22,7 +21,7 @@ SERIALIZE_EXPORT_IMPL(Service::Y2R::Y2R_U)
 namespace Service::Y2R {
 
 template <class Archive>
-void Y2R_U::serialize(Archive& ar, const unsigned int) {
+void Y2R_U::serialize(Archive& ar, const unsigned int file_version) {
     ar& boost::serialization::base_object<Kernel::SessionRequestHandler>(*this);
     ar & completion_event;
     ar & conversion;
@@ -30,7 +29,7 @@ void Y2R_U::serialize(Archive& ar, const unsigned int) {
     ar & temporal_dithering_enabled;
     ar & transfer_end_interrupt_enabled;
     ar & spacial_dithering_enabled;
-    if (Core::RunAheadCheckpointContext::IsActive()) {
+    if (file_version >= 1) {
         ar & is_busy_conversion;
     }
 }

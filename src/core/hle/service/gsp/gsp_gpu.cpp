@@ -1406,7 +1406,7 @@ SessionData* GSP_GPU::FindRegisteredThreadData(u32 thread_id) {
 }
 
 template <class Archive>
-void GSP_GPU::serialize(Archive& ar, const unsigned int) {
+void GSP_GPU::serialize(Archive& ar, const unsigned int file_version) {
     DEBUG_SERIALIZATION_POINT;
     ar& boost::serialization::base_object<Kernel::SessionRequestHandler>(*this);
     ar & shared_memory;
@@ -1415,7 +1415,11 @@ void GSP_GPU::serialize(Archive& ar, const unsigned int) {
     ar & first_initialization;
     ar & used_thread_ids;
     ar & delay_texture_copy_completion;
-    ar & pending_interrupts;
+    if (file_version >= 1) {
+        pending_interrupts.SerializeSparse(ar);
+    } else {
+        ar & pending_interrupts;
+    }
     ar & perf_recorder;
     ar & cached_framebuffer_infos;
     ar & force_buffer_swap;

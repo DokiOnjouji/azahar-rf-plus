@@ -10,7 +10,7 @@
 #include "audio_core/audio_types.h"
 #include "audio_core/hle/effects.h"
 #include "audio_core/hle/shared_memory.h"
-#include "core/run_ahead_checkpoint_context.h"
+#include "core/run_ahead_archive.h"
 
 namespace AudioCore::HLE {
 
@@ -27,6 +27,30 @@ public:
 
     DspStatus Tick(DspConfiguration& config, const IntermediateMixSamples& read_samples,
                    IntermediateMixSamples& write_samples, const std::array<QuadFrame32, 3>& input);
+
+    void SaveRunAhead(Core::RunAheadWriter& w) const {
+        w.WritePod(current_frame);
+        w.WritePod(state.intermediate_mixer_volume);
+        w.WritePod(state.aux_bus_enable);
+        w.WritePod(state.intermediate_mix_buffer);
+        for (const auto& d : state.delay_effect) {
+            d.SaveRunAhead(w);
+        }
+        w.WritePod(state.output_format);
+    }
+
+    bool LoadRunAhead(Core::RunAheadReader& r) {
+        if (!r.ReadPod(current_frame) || !r.ReadPod(state.intermediate_mixer_volume) ||
+            !r.ReadPod(state.aux_bus_enable) || !r.ReadPod(state.intermediate_mix_buffer)) {
+            return false;
+        }
+        for (auto& d : state.delay_effect) {
+            if (!d.LoadRunAhead(r)) {
+                return false;
+            }
+        }
+        return r.ReadPod(state.output_format);
+    }
 
     /// Mixes a frame the application has not been asked for yet, see Source::TickAhead. An
     /// auxiliary bus that goes by way of the application is silent for it: the application has
@@ -63,17 +87,6 @@ private:
 
         template <class Archive>
         void serialize(Archive& ar, const unsigned int) {
-            if (Core::RunAheadCheckpointContext::IsActive()) {
-                ar& boost::serialization::make_binary_object(intermediate_mixer_volume.data(),
-                                                             sizeof(intermediate_mixer_volume));
-                ar& boost::serialization::make_binary_object(aux_bus_enable.data(),
-                                                             sizeof(aux_bus_enable));
-                ar& boost::serialization::make_binary_object(intermediate_mix_buffer.data(),
-                                                             sizeof(intermediate_mix_buffer));
-                ar & delay_effect;
-                ar & output_format;
-                return;
-            }
             ar & intermediate_mixer_volume;
             ar & aux_bus_enable;
             ar & intermediate_mix_buffer;
@@ -108,12 +121,6 @@ private:
 
     template <class Archive>
     void serialize(Archive& ar, const unsigned int) {
-        if (Core::RunAheadCheckpointContext::IsActive()) {
-            ar& boost::serialization::make_binary_object(current_frame.data(),
-                                                         sizeof(current_frame));
-            ar & state;
-            return;
-        }
         ar & current_frame;
         ar & backup_frame;
         ar & state;

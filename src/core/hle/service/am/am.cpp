@@ -47,11 +47,10 @@
 #include "core/loader/loader.h"
 #include "core/loader/smdh.h"
 #include "core/memory.h"
-#include "core/run_ahead_checkpoint_context.h"
 #include "core/nus_download.h"
 
 SERIALIZE_EXPORT_IMPL(Service::AM::Module)
-SERVICE_CONSTRUCT_IMPL(Service::AM::Module)
+SERVICE_CONSTRUCT_DESERIALIZE_IMPL(Service::AM::Module)
 
 namespace Service::AM {
 
@@ -5335,13 +5334,8 @@ void Module::Interface::Sign(Kernel::HLERequestContext& ctx) {
 
 template <class Archive>
 void Module::serialize(Archive& ar, const unsigned int) {
-    // None of the serialized fields below touch am_title_list or am_ticket_list. During Run-Ahead
-    // checkpoints, avoid acquiring am_lists_mutex so background title scans after LoadState do not
-    // stall the emulation thread for ~200+ ms.
-    std::unique_lock lock(am_lists_mutex, std::defer_lock);
-    if (!Core::RunAheadCheckpointContext::IsActive()) {
-        lock.lock();
-    }
+    // None of the serialized fields below touch am_title_list or am_ticket_list, so do not
+    // lock am_lists_mutex here (background title scans after LoadState would stall the emu thread).
     DEBUG_SERIALIZATION_POINT;
     ar & cia_installing;
     ar & force_old_device_id;
@@ -5893,13 +5887,13 @@ bool Module::IsTitleImportPending(u64 title_id) const {
 }
 
 Module::Module(Core::System& _system) : system(_system) {
-    if (!Core::RunAheadCheckpointContext::IsActive()) {
-        FileUtil::CreateFullPath(GetTicketDirectory());
-        EnsureDefaultCertificates();
-        bundle_cia_handler = std::make_unique<BundleCIAHandler>();
-        system_updater_mutex = system.Kernel().CreateMutex(false, "AM::SystemUpdaterMutex");
-    }
+    FileUtil::CreateFullPath(GetTicketDirectory());
+    EnsureDefaultCertificates();
+    bundle_cia_handler = std::make_unique<BundleCIAHandler>();
+    system_updater_mutex = system.Kernel().CreateMutex(false, "AM::SystemUpdaterMutex");
 }
+
+Module::Module(Core::System& _system, Service::DeserializeTag) : system(_system) {}
 
 Module::~Module() {
     stop_scan_flag = true;

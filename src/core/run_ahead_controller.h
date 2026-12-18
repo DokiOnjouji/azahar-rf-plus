@@ -103,11 +103,19 @@ private:
     bool defer_intermediate_ckpt{false};
     bool ring_coalesced{false};
     RunAheadPolicy::InputSnapshot frozen_input{};
-    std::array<std::vector<u8>, RunAheadRamDelta::MAX_SLOTS> checkpoint_ring;
+    struct CheckpointSlot {
+        std::vector<u8> flat_buf;
+        std::vector<u8> boost_buf;
+        std::size_t boost_size{0};
+    };
+    std::array<CheckpointSlot, RunAheadRamDelta::MAX_SLOTS> checkpoint_ring;
     std::unique_ptr<VmaSnapshots> vma_snapshots;
     u32 ckpt_ring_head{0};
     u32 ckpt_ring_count{0};
-    std::size_t last_ckpt_bytes{0};
+    std::size_t last_ckpt_flat_bytes{0};
+    std::size_t last_ckpt_sm_bytes{0};
+    std::size_t last_ckpt_arch_bytes{0};
+    std::size_t last_ckpt_kern_bytes{0};
     std::vector<RunAheadRamDelta::RestoredPage> restored_pages;
     bool boundary_pending{false};
     std::atomic<bool> speculation_aborted{false};
@@ -116,8 +124,16 @@ private:
     u64 last_ckpt_us{0};
     u64 last_rb_us{0};
     u64 ckpt_us_sum{0};
+    u64 ckpt_flat_us_sum{0};
+    u64 ckpt_sm_us_sum{0};
+    u64 ckpt_arch_us_sum{0};
+    u64 ckpt_kern_us_sum{0};
     u64 ckpt_count{0};
     u64 rb_us_sum{0};
+    u64 rb_flat_us_sum{0};
+    u64 rb_sm_us_sum{0};
+    u64 rb_arch_us_sum{0};
+    u64 rb_kern_us_sum{0};
     u64 rb_count{0};
     u64 dirty_pages_sum{0};
     u64 faults_sum{0};

@@ -37,7 +37,7 @@
 #include "citra_libretro/core_settings.h"
 #endif
 
-SERVICE_CONSTRUCT_IMPL(Service::CFG::Module)
+SERVICE_CONSTRUCT_DESERIALIZE_IMPL(Service::CFG::Module)
 SERIALIZE_EXPORT_IMPL(Service::CFG::Module)
 
 namespace Service::CFG {
@@ -1055,9 +1055,6 @@ void Module::SaveMCUConfig() {
 }
 
 Module::Module(Core::System& system_) : system(system_) {
-    if (Core::RunAheadCheckpointContext::IsActive()) {
-        return;
-    }
     load_savegame_res = LoadConfigNANDSaveFile();
     LoadMCUConfig();
     (void)GetMacAddress();
@@ -1072,6 +1069,8 @@ Module::Module(Core::System& system_) : system(system_) {
         UpdateConfigNANDSavegame();
     }
 }
+
+Module::Module(Core::System& system_, Service::DeserializeTag) : system(system_) {}
 
 Module::~Module() = default;
 

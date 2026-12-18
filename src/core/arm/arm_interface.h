@@ -16,7 +16,7 @@
 #include "core/arm/skyeye_common/vfp/asm_vfp.h"
 #include "core/core_timing.h"
 #include "core/memory.h"
-#include "core/run_ahead_checkpoint_context.h"
+#include "core/run_ahead_archive.h"
 
 namespace Memory {
 struct PageTable;
@@ -64,7 +64,7 @@ public:
 
         template <class Archive>
         void serialize(Archive& ar, const unsigned int file_version) {
-            if (Core::RunAheadCheckpointContext::IsActive()) {
+            if (file_version >= 2) {
                 ar& boost::serialization::make_binary_object(cpu_registers.data(),
                                                              sizeof(cpu_registers));
                 ar& boost::serialization::make_binary_object(fpu_registers.data(),
@@ -260,6 +260,74 @@ public:
         break_flag = false;
     }
 
+    /// Flat binary Run-Ahead checkpoint save/restore (preserves JIT code cache and Timer object).
+    void SaveRunAheadState(RunAheadWriter& w) const {
+        struct FlatState {
+            u32 id;
+            u32 pt_idx;
+            std::array<u32, 15> gpr;
+            u32 pc;
+            u32 cpsr;
+            std::array<u32, 64> vfp;
+            u32 fpscr;
+            u32 fpexc;
+            u32 cp15_uprw;
+            u32 cp15_uro;
+            u8 break_flag;
+        } state{};
+        state.id = id;
+        state.pt_idx = Memory::MemorySystem::ActivePreservedPageTableIndex(GetPageTable());
+        for (int i = 0; i < 15; ++i) {
+            state.gpr[i] = GetReg(i);
+        }
+        state.pc = GetPC();
+        state.cpsr = GetCPSR();
+        for (int i = 0; i < 64; ++i) {
+            state.vfp[i] = GetVFPReg(i);
+        }
+        state.fpscr = GetVFPSystemReg(VFP_FPSCR);
+        state.fpexc = GetVFPSystemReg(VFP_FPEXC);
+        state.cp15_uprw = GetCP15Register(CP15_THREAD_UPRW);
+        state.cp15_uro = GetCP15Register(CP15_THREAD_URO);
+        state.break_flag = break_flag ? 1u : 0u;
+        w.WritePod(state);
+    }
+
+    bool LoadRunAheadState(RunAheadReader& r) {
+        struct FlatState {
+            u32 id;
+            u32 pt_idx;
+            std::array<u32, 15> gpr;
+            u32 pc;
+            u32 cpsr;
+            std::array<u32, 64> vfp;
+            u32 fpscr;
+            u32 fpexc;
+            u32 cp15_uprw;
+            u32 cp15_uro;
+            u8 break_flag;
+        } state{};
+        if (!r.ReadPod(state)) {
+            return false;
+        }
+        id = state.id;
+        break_flag = state.break_flag != 0;
+        SetPageTable(Memory::MemorySystem::ActivePreservedPageTable(state.pt_idx));
+        for (int i = 0; i < 15; ++i) {
+            SetReg(i, state.gpr[i]);
+        }
+        SetPC(state.pc);
+        SetCPSR(state.cpsr);
+        for (int i = 0; i < 64; ++i) {
+            SetVFPReg(i, state.vfp[i]);
+        }
+        SetVFPSystemReg(VFP_FPSCR, state.fpscr);
+        SetVFPSystemReg(VFP_FPEXC, state.fpexc);
+        SetCP15Register(CP15_THREAD_UPRW, state.cp15_uprw);
+        SetCP15Register(CP15_THREAD_URO, state.cp15_uro);
+        return true;
+    }
+
 protected:
     // This us used for serialization. Returning nullptr is valid if page tables are not used.
     virtual std::shared_ptr<Memory::PageTable> GetPageTable() const = 0;
@@ -279,12 +347,7 @@ private:
         ar << id;
         ar << break_flag;
         const auto page_table = GetPageTable();
-        if (Core::RunAheadCheckpointContext::IsActive()) {
-            const u32 pt_idx = Memory::MemorySystem::ActivePreservedPageTableIndex(page_table);
-            ar << pt_idx;
-        } else {
-            ar << page_table;
-        }
+        ar << page_table;
         for (int i = 0; i < 15; i++) {
             const auto r = GetReg(i);
             ar << r;
@@ -325,21 +388,12 @@ private:
 
     template <class Archive>
     void load(Archive& ar, const unsigned int file_version) {
-        const bool fast_checkpoint = Core::RunAheadCheckpointContext::IsActive();
-        if (!fast_checkpoint) {
-            ClearInstructionCache();
-        }
+        ClearInstructionCache();
         ar >> timer;
         ar >> id;
         ar >> break_flag;
         std::shared_ptr<Memory::PageTable> page_table{};
-        if (fast_checkpoint) {
-            u32 pt_idx = 0;
-            ar >> pt_idx;
-            page_table = Memory::MemorySystem::ActivePreservedPageTable(pt_idx);
-        } else {
-            ar >> page_table;
-        }
+        ar >> page_table;
         SetPageTable(page_table);
         u32 r;
         for (int i = 0; i < 15; i++) {
@@ -384,4 +438,4 @@ private:
 } // namespace Core
 
 BOOST_CLASS_VERSION(Core::ARM_Interface, 1)
-BOOST_CLASS_VERSION(Core::ARM_Interface::ThreadContext, 1)
+BOOST_CLASS_VERSION(Core::ARM_Interface::ThreadContext, 2)

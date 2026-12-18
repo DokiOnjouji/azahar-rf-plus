@@ -18,7 +18,6 @@
 #include "core/hle/kernel/shared_memory.h"
 #include "core/hle/service/mic/mic_u.h"
 #include "core/memory.h"
-#include "core/run_ahead_checkpoint_context.h"
 #include "core/run_ahead_ram.h"
 
 SERVICE_CONSTRUCT_IMPL(Service::MIC::MIC_U)
@@ -423,16 +422,10 @@ private:
         bool is_sampling = mic && mic->IsSampling();
         ar & is_sampling;
         if constexpr (Archive::is_loading::value) {
-            if (Core::RunAheadCheckpointContext::IsActive()) {
-                // Defer stream reconciliation to MoveMicFrom() so Run-Ahead rollbacks reuse the
-                // open OS microphone stream instead of blocking ~200 ms on teardown + reopen.
-                run_ahead_desired_sampling = is_sampling;
-            } else if (is_sampling) {
-                CreateMic();
-                StartSampling();
-            } else if (mic) {
-                mic->StopSampling();
-            }
+            // Defer OS microphone stream open/start/stop until either
+            // `ReconcileHostResourcesAfterStateLoad()` (full `.cst` load) or `MoveMicFrom()`
+            // (in-place Run-Ahead rollback reusing the open OS microphone stream).
+            run_ahead_desired_sampling = is_sampling;
         }
     }
     friend class boost::serialization::access;
@@ -563,6 +556,15 @@ void MIC_U::MoveMicFrom(MIC_U& other) {
             }
         }
     } else if (was_sampling) {
+        impl->mic->StopSampling();
+    }
+}
+
+void MIC_U::ReconcileHostResourcesAfterStateLoad() {
+    if (impl->run_ahead_desired_sampling) {
+        impl->CreateMic();
+        impl->StartSampling();
+    } else if (impl->mic) {
         impl->mic->StopSampling();
     }
 }

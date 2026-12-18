@@ -11,7 +11,6 @@
 #include "common/scope_exit.h"
 #include "common/string_util.h"
 #include "core/core.h"
-#include "core/run_ahead_checkpoint_context.h"
 #include "core/file_sys/archive_systemsavedata.h"
 #include "core/file_sys/errors.h"
 #include "core/file_sys/file_backend.h"
@@ -24,7 +23,7 @@
 #include "core/hle/service/news/news_u.h"
 #include "core/hle/service/service.h"
 
-SERVICE_CONSTRUCT_IMPL(Service::NEWS::Module)
+SERVICE_CONSTRUCT_DESERIALIZE_IMPL(Service::NEWS::Module)
 
 namespace Service::NEWS {
 
@@ -755,10 +754,10 @@ Module::Module(Core::System& system_) : system(system_) {
         notification_ids[i] = i;
     }
 
-    if (!Core::RunAheadCheckpointContext::IsActive()) {
-        LoadNewsDBSavedata();
-    }
+    LoadNewsDBSavedata();
 }
+
+Module::Module(Core::System& system_, Service::DeserializeTag) : system(system_) {}
 
 void InstallInterfaces(Core::System& system) {
     auto& service_manager = system.ServiceManager();

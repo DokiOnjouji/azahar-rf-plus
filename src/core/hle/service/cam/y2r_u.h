@@ -372,3 +372,4 @@ void InstallInterfaces(Core::System& system);
 
 SERVICE_CONSTRUCT(Service::Y2R::Y2R_U)
 BOOST_CLASS_EXPORT_KEY(Service::Y2R::Y2R_U)
+BOOST_CLASS_VERSION(Service::Y2R::Y2R_U, 1)

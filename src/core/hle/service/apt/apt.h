@@ -47,6 +47,7 @@ enum class ScreencapPostPermission : u32 {
 class Module final {
 public:
     explicit Module(Core::System& system);
+    Module(Core::System& system, Service::DeserializeTag);
     ~Module();
 
     std::shared_ptr<AppletManager> GetAppletManager() const;

@@ -1535,6 +1535,10 @@ void System::serialize(Archive& ar, const unsigned int file_version) {
         // The title lists and bundles of AM are not saved, they come from the host files.
         LoadAMTitles();
 
+        // Reconcile deferred live host resources (camera capture, microphone sampling) after a
+        // full savestate load.
+        service_manager->ReconcileHostResourcesAfterStateLoad();
+
         // Re-register gpu callback, because gsp service changed after service_manager got
         // serialized
         auto gsp = service_manager->GetService<Service::GSP::GSP_GPU>("gsp::Gpu");

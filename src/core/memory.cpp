@@ -48,6 +48,7 @@
 #include "core/heuristics/run_ahead_policy.h"
 #include "core/memory/page_address.h"
 #include "core/memory/write_counts.h"
+#include "core/run_ahead_archive.h"
 #include "core/run_ahead_checkpoint_context.h"
 #include "core/run_ahead_ram.h"
 #include "video_core/gpu.h"
@@ -1287,24 +1288,6 @@ private:
     friend class boost::serialization::access;
     template <class Archive>
     void serialize(Archive& ar, const unsigned int file_version) {
-        if (Core::RunAheadCheckpointContext::IsActive()) {
-            // Fast Run-Ahead checkpoint: guest RAM bytes are tracked by RunAheadRamDelta and
-            // page tables + cache_marker stay live in place (VMA remaps abort speculation).
-            u32 current_pt_idx = 0;
-            if constexpr (Archive::is_saving::value) {
-                current_pt_idx = GetPreservedPageTableIndex(current_page_table);
-            }
-            ar & current_pt_idx;
-            if constexpr (Archive::is_loading::value) {
-                current_page_table = GetPreservedPageTable(current_pt_idx);
-            }
-            ar & fcram_mem;
-            ar & vram_mem;
-            ar & n3ds_extra_ram_mem;
-            ar & dsp_mem;
-            ar & plugin_fb_address;
-            return;
-        }
         bool save_n3ds_ram = Settings::values.is_new_3ds.GetValue();
         ar & save_n3ds_ram;
         ar& boost::serialization::make_binary_object(vram.get(), Memory::VRAM_SIZE);
@@ -2871,6 +2854,21 @@ void MemorySystem::RecordRunAheadWritePtrSlow(const void* ptr, std::size_t size)
 
 void MemorySystem::RecordRunAheadWritePAddrSlow(PAddr addr, u32 size) const {
     impl->RecordRunAheadPAddr(addr, size);
+}
+
+void MemorySystem::SaveRunAheadState(Core::RunAheadWriter& w) const {
+    const u32 current_pt_idx = impl->GetPreservedPageTableIndex(impl->current_page_table);
+    w.WritePod(current_pt_idx);
+    w.WritePod(impl->plugin_fb_address);
+}
+
+bool MemorySystem::LoadRunAheadState(Core::RunAheadReader& r) {
+    u32 current_pt_idx = 0;
+    if (!r.ReadPod(current_pt_idx) || !r.ReadPod(impl->plugin_fb_address)) {
+        return false;
+    }
+    impl->current_page_table = impl->GetPreservedPageTable(current_pt_idx);
+    return true;
 }
 
 bool MemorySystem::IsRunAheadCheckpointMode() const {

@@ -29,6 +29,8 @@ class Process;
 namespace Core {
 class System;
 class RunAheadRamDelta;
+class RunAheadReader;
+class RunAheadWriter;
 }
 
 namespace AudioCore {
@@ -1036,6 +1038,11 @@ public:
             RecordRunAheadWritePAddrSlow(addr, size);
         }
     }
+
+    /// Flat binary Run-Ahead checkpoint save/restore (guest RAM bytes are tracked by
+    /// RunAheadRamDelta and PageTables stay live in place).
+    void SaveRunAheadState(Core::RunAheadWriter& w) const;
+    bool LoadRunAheadState(Core::RunAheadReader& r);
 
     /// Returns true while this MemorySystem is inside a lightweight Run-Ahead checkpoint
     /// (controlled by `Core::RunAheadCheckpointContext::Scope`).

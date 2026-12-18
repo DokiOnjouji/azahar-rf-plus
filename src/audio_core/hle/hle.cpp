@@ -28,7 +28,7 @@
 #include "core/core.h"
 #include "core/core_timing.h"
 #include "core/memory.h"
-#include "core/run_ahead_checkpoint_context.h"
+#include "core/run_ahead_archive.h"
 
 using InterruptType = Service::DSP::InterruptType;
 
@@ -166,10 +166,8 @@ private:
 
     template <class Archive>
     void serialize(Archive& ar, const unsigned int) {
-        if (!Core::RunAheadCheckpointContext::IsActive()) {
-            ar& boost::serialization::make_binary_object(backup_dsp_memory.raw_memory.data(),
-                                                         backup_dsp_memory.raw_memory.size());
-        }
+        ar& boost::serialization::make_binary_object(backup_dsp_memory.raw_memory.data(),
+                                                     backup_dsp_memory.raw_memory.size());
         ar & dsp_state;
         ar & pipe_data;
         ar & sleep_pending;
@@ -179,6 +177,40 @@ private:
         // interrupt_handler is reregistered when loading state from DSP_DSP
     }
     friend class boost::serialization::access;
+
+public:
+    void SaveRunAheadState(Core::RunAheadWriter& w) const {
+        w.WritePod(dsp_state);
+        for (const auto& pipe : pipe_data) {
+            w.WriteVectorPod(pipe);
+        }
+        w.WritePod(sleep_pending);
+        w.WritePod(sleep_reply_frames);
+        for (const auto& source : sources) {
+            source.SaveRunAhead(w);
+        }
+        mixers.SaveRunAhead(w);
+    }
+
+    bool LoadRunAheadState(Core::RunAheadReader& r) {
+        if (!r.ReadPod(dsp_state)) {
+            return false;
+        }
+        for (auto& pipe : pipe_data) {
+            if (!r.ReadVectorPod(pipe)) {
+                return false;
+            }
+        }
+        if (!r.ReadPod(sleep_pending) || !r.ReadPod(sleep_reply_frames)) {
+            return false;
+        }
+        for (auto& source : sources) {
+            if (!source.LoadRunAhead(r)) {
+                return false;
+            }
+        }
+        return mixers.LoadRunAhead(r);
+    }
 };
 
 DspHle::Impl::Impl(DspHle& parent_, Memory::MemorySystem& memory, Core::Timing& timing)
@@ -798,6 +830,16 @@ void DspHle::LoadComponent(std::span<const u8> component_data) {
 
 void DspHle::UnloadComponent() {
     // Do nothing
+}
+
+void DspHle::SaveRunAheadState(Core::RunAheadWriter& w) {
+    std::scoped_lock lock{production_mutex};
+    impl->SaveRunAheadState(w);
+}
+
+bool DspHle::LoadRunAheadState(Core::RunAheadReader& r) {
+    std::scoped_lock lock{production_mutex};
+    return impl->LoadRunAheadState(r);
 }
 
 } // namespace AudioCore

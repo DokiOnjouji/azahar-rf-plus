@@ -1976,6 +1976,15 @@ PicaCore::RenderPropertiesGuess PicaCore::GuessCmdRenderProperties(PAddr list, u
     return find_info;
 }
 
+bool PicaCore::CommandList::LoadRunAhead(Core::RunAheadReader& r, Memory::MemorySystem& mem) {
+    if (!r.ReadPod(addr) || !r.ReadPod(length) || !r.ReadPod(current_index)) {
+        return false;
+    }
+    const u8* ptr = mem.GetPhysicalPointer(addr);
+    head = reinterpret_cast<const u32*>(ptr);
+    return true;
+}
+
 template <class Archive>
 void PicaCore::CommandList::serialize(Archive& ar, const u32 file_version) {
     ar & addr;

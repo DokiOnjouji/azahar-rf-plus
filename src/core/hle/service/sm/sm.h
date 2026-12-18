@@ -147,6 +147,34 @@ public:
         preserved_idle_services.clear();
     }
 
+    /// Reconciles live host resources (camera capture, microphone sampling) after a full `.cst`
+    /// savestate load, deduplicating shared service modules via `GetRunAheadModuleKey()`.
+    void ReconcileHostResourcesAfterStateLoad() {
+        boost::container::small_vector<const void*, 16> reconciled_modules;
+        for (const auto& [name, port] : registered_services) {
+            if (!port) {
+                continue;
+            }
+            const auto server = port->GetServerPort();
+            const auto& handler = server ? server->hle_handler : nullptr;
+            if (!handler) {
+                continue;
+            }
+            const void* const key = handler->GetRunAheadModuleKey();
+            bool already_done = false;
+            for (const void* seen : reconciled_modules) {
+                if (seen == key) {
+                    already_done = true;
+                    break;
+                }
+            }
+            if (!already_done) {
+                reconciled_modules.push_back(key);
+                handler->ReconcileHostResourcesAfterStateLoad();
+            }
+        }
+    }
+
     template <typename T>
     std::shared_ptr<T> GetService(const std::string& service_name) const {
         static_assert(std::is_base_of_v<Kernel::SessionRequestHandler, T>,

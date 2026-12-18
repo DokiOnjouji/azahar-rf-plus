@@ -31,6 +31,7 @@ public:
     void TransferHostStateFrom(Kernel::SessionRequestHandler& prev) override {
         MoveMicFrom(static_cast<MIC_U&>(prev));
     }
+    void ReconcileHostResourcesAfterStateLoad() override;
 
 private:
     /**

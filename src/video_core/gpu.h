@@ -22,6 +22,8 @@ struct FrameBufferInfo;
 } // namespace Service::GSP
 
 namespace Core {
+class RunAheadReader;
+class RunAheadWriter;
 class System;
 }
 
@@ -211,6 +213,11 @@ public:
     /// returning true if one or more late interrupts were delivered (indicating GSP/Timing state
     /// changed after the last command hand-over).
     [[nodiscard]] bool WaitIdleAndNoteDeliveries();
+
+    /// Flat binary Run-Ahead checkpoint save/restore for PICA hardware state (bypasses
+    /// Boost.Serialization and preserves live heuristics/caches in place).
+    void SaveRunAheadState(Core::RunAheadWriter& w);
+    bool LoadRunAheadState(Core::RunAheadReader& r);
 
 private:
     void DecoderLoop();

@@ -134,6 +134,9 @@ constexpr u64 cyclesToMs(s64 cycles) {
 
 namespace Core {
 
+class RunAheadReader;
+class RunAheadWriter;
+
 using TimedCallback = std::function<void(std::uintptr_t user_data, int cycles_late)>;
 
 struct TimingEventType {
@@ -360,6 +363,11 @@ public:
     void UnlockEventQueue() {
         event_queue_locked = false;
     }
+
+    /// Flat binary Run-Ahead checkpoint save/restore (reuses live Timer objects & TimingEventType*
+    /// pointers in place without Boost.Serialization or event-name string allocations).
+    void SaveRunAheadState(RunAheadWriter& w);
+    bool LoadRunAheadState(RunAheadReader& r);
 
     /// Generates a random tick count to seed the system tick timer with.
     static s64 GenerateBaseTicks();

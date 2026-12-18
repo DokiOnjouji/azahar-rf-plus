@@ -2382,6 +2382,25 @@ void GPU::InvalidateRunAheadPages(std::span<const Core::RunAheadRamDelta::Restor
     }
 }
 
+void GPU::SaveRunAheadState(Core::RunAheadWriter& w) {
+    const IdleToken idle = WaitIdle();
+    (void)idle;
+    impl->pica.SaveRunAhead(w);
+}
+
+bool GPU::LoadRunAheadState(Core::RunAheadReader& r) {
+    const IdleToken idle = WaitIdle();
+    (void)idle;
+    if (!impl->pica.LoadRunAhead(r)) {
+        return false;
+    }
+    impl->pica.vs_setup.uniforms_dirty = true;
+    impl->pica.vs_setup.cached_shader = nullptr;
+    impl->pica.gs_setup.uniforms_dirty = true;
+    impl->pica.gs_setup.cached_shader = nullptr;
+    return true;
+}
+
 template <class Archive>
 void GPU::serialize(Archive& ar, const u32 file_version) {
     const IdleToken idle = WaitIdle();
@@ -2395,9 +2414,7 @@ void GPU::serialize(Archive& ar, const u32 file_version) {
         impl->pica.lighting.lut_dirty = impl->pica.lighting.LutAllDirty;
         impl->pica.fog.lut_dirty = true;
         impl->pica.proctex.table_dirty = impl->pica.proctex.TableAllDirty;
-        if (!impl->memory.IsRunAheadCheckpointMode()) {
-            ResetHeuristics(ResetReason::StateLoad, idle);
-        }
+        ResetHeuristics(ResetReason::StateLoad, idle);
     }
 }
 

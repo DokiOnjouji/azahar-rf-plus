@@ -10,7 +10,6 @@
 #include "common/logging/log.h"
 #include "common/settings.h"
 #include "core/core.h"
-#include "core/run_ahead_checkpoint_context.h"
 #include "core/file_sys/archive_ncch.h"
 #include "core/file_sys/file_backend.h"
 #include "core/hle/applets/applet.h"
@@ -37,7 +36,7 @@
 #include "core/hw/aes/key.h"
 #include "core/loader/loader.h"
 
-SERVICE_CONSTRUCT_IMPL(Service::APT::Module)
+SERVICE_CONSTRUCT_DESERIALIZE_IMPL(Service::APT::Module)
 
 namespace Service::APT {
 
@@ -1572,9 +1571,6 @@ std::shared_ptr<Module> Module::APTInterface::GetModule() const {
 }
 
 Module::Module(Core::System& system) : system(system) {
-    if (Core::RunAheadCheckpointContext::IsActive()) {
-        return;
-    }
     applet_manager = std::make_shared<AppletManager>(system);
 
     using Kernel::MemoryPermission;
@@ -1584,6 +1580,8 @@ Module::Module(Core::System& system) : system(system) {
                                               0, Kernel::MemoryRegion::SYSTEM, "APT:SharedFont")
                           .Unwrap();
 }
+
+Module::Module(Core::System& system, Service::DeserializeTag) : system(system) {}
 
 Module::~Module() {}
 

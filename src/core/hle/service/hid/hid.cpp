@@ -12,7 +12,6 @@
 #include "common/logging/log.h"
 #include "core/3ds.h"
 #include "core/core.h"
-#include "core/run_ahead_checkpoint_context.h"
 #include "core/hle/ipc_helpers.h"
 #include "core/hle/kernel/event.h"
 #include "core/hle/kernel/handle_table.h"
@@ -46,9 +45,8 @@ void Module::serialize(Archive& ar, const unsigned int file_version) {
     ar & next_gyroscope_index;
     ar & enable_accelerometer_count;
     ar & enable_gyroscope_count;
-    if (Archive::is_loading::value && !Core::RunAheadCheckpointContext::IsActive()) {
-        LoadInputDevices();
-    }
+    // Input devices load lazily via `is_device_reload_pending{true}` on the next poll callback
+    // unless transferred in place by `MoveInputDevicesFrom()`.
     ar & state.hex;
     ar & circle_pad_old_x;
     ar & circle_pad_old_y;
@@ -416,6 +414,9 @@ void Module::UpdateAccelerometerCallback(std::uintptr_t user_data, s64 cycles_la
     SharedMem* mem = reinterpret_cast<SharedMem*>(shared_mem->GetPointer());
     system.Memory().RecordRunAheadWritePtr(mem, sizeof(SharedMem));
 
+    if (is_device_reload_pending.exchange(false))
+        LoadInputDevices();
+
     mem->accelerometer.index = next_accelerometer_index;
     next_accelerometer_index = (next_accelerometer_index + 1) % mem->accelerometer.entries.size();
 
@@ -469,6 +470,9 @@ void Module::UpdateAccelerometerCallback(std::uintptr_t user_data, s64 cycles_la
 void Module::UpdateGyroscopeCallback(std::uintptr_t user_data, s64 cycles_late) {
     SharedMem* mem = reinterpret_cast<SharedMem*>(shared_mem->GetPointer());
     system.Memory().RecordRunAheadWritePtr(mem, sizeof(SharedMem));
+
+    if (is_device_reload_pending.exchange(false))
+        LoadInputDevices();
 
     mem->gyroscope.index = next_gyroscope_index;
     next_gyroscope_index = (next_gyroscope_index + 1) % mem->gyroscope.entries.size();
