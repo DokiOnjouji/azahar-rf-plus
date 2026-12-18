@@ -127,6 +127,13 @@ public:
         /// (Slot 1) checkpoint during continuous stick/touch bursts; skips ~2.3 ms of redundant
         /// serialization and hot-set backup every rollback frame while input keeps changing.
         static constexpr std::uint32_t DEFER_SECOND_CKPT_STREAK = 2;
+
+        /// Maximum read-only FS File::Read size (64 KiB) completed synchronously with zero
+        /// simulated delay while Run-Ahead is active; prevents periodic BGM/SFX streaming reads
+        /// from leaving unserializable AsyncWakeUpCallback timers pending across VBlanks and
+        /// repeatedly disengaging Run-Ahead (~1.6x/s in streaming titles) while keeping large
+        /// uncached archive/level loads asynchronous on host threads.
+        static constexpr std::size_t SYNC_FILE_READ_MAX_BYTES = 64 * 1024;
     };
 
     struct InputSnapshot {
@@ -355,7 +362,10 @@ public:
             prewarm_frames = 0;
             prewarm_depth = 0;
             speculating = true;
-            active_depth = effective_wanted;
+            // Always enter speculation at depth 1 (1 emulated frame in 1 host VBlank) so priming
+            // or re-priming after a transient async disengage never jumps multiple frames in one
+            // VBlank or creates an audio/FPS surplus; depth ramps 1 -> 2 on the next calm frame.
+            active_depth = 1;
             rollback_streak = 0;
             last_speculated_input = in.current_input;
             ++stats.frames_primed;
@@ -367,8 +377,10 @@ public:
             };
         }
 
-        // Seamless live depth transition (2f <-> 1f) without disengaging to 0f or dumping audio.
-        if (effective_wanted != active_depth) {
+        // Seamless live depth step-down (2f -> 1f) takes effect immediately on any frame.
+        // Ramping up (1f -> 2f) waits for a calm CommitAndStep below so the ring grows by
+        // +1 slot in 1 host VBlank with zero emulated-time or audio surplus.
+        if (effective_wanted < active_depth) {
             active_depth = effective_wanted;
             observed_rollback_work_us = 0;
         }
@@ -403,6 +415,10 @@ public:
                     .target_depth = active_depth,
                     .defer_intermediate_checkpoint = false,
                 };
+            }
+            if (effective_wanted > active_depth) {
+                ++active_depth;
+                observed_rollback_work_us = 0;
             }
             ++stats.frames_committed;
             return Decision{
@@ -448,6 +464,14 @@ public:
         const std::int64_t max_budget = (frame_budget_us * Thresholds::ROLLBACK_BUDGET_MAX_PCT) /
                                         Thresholds::OVERLOAD_BUDGET_DEN;
         return std::min(base + Thresholds::ROLLBACK_BUDGET_MARGIN_US, max_budget);
+    }
+
+    /// Returns true when a read-only FS File::Read should complete synchronously with zero
+    /// simulated delay while Run-Ahead is active, avoiding transient async disengagements on
+    /// cached or small (<= SYNC_FILE_READ_MAX_BYTES) streaming audio/SFX reads.
+    [[nodiscard]] static constexpr bool ShouldCompleteReadSynchronously(
+        bool run_ahead_active, bool cache_ready, std::size_t length) noexcept {
+        return run_ahead_active && (cache_ready || length <= Thresholds::SYNC_FILE_READ_MAX_BYTES);
     }
 
     bool IsSpeculating() const {

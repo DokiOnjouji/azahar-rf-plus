@@ -381,6 +381,9 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
         if (kernel->AreAsyncOperationsPending()) {
             // Async completions are Core::Timing events that need RunLoop to keep ticking;
             // disengage cleanly until the async operation finishes while keeping the audio margin.
+            if (run_ahead_phase != RunAheadPhase::Idle) {
+                ++run_ahead_async_disengages;
+            }
             DisengageRunAhead(/*keep_audio_margin=*/Settings::values.run_ahead_frames.GetValue() >
                               0);
         } else {
@@ -1246,6 +1249,7 @@ void System::Shutdown(bool is_deserializing) {
     DisengageRunAhead();
     run_ahead_ram.Reset();
     run_ahead_policy.Reset();
+    run_ahead_async_disengages = 0;
     run_ahead_ram_configured = false;
     FileSys::RomFSReader::ClearPreservedForRunAhead();
     FileSys::DiskFile::ClearPreservedForRunAhead();
@@ -1621,19 +1625,27 @@ void System::DisengageRunAhead(bool keep_audio_margin) {
     if (run_ahead_vma_snapshots) {
         run_ahead_vma_snapshots->Clear();
     }
+    if (timing) {
+        // Re-anchor FrameLimiter's emulated clock so a mid-rollback or mid-prime disengage
+        // never presents a <= 0 or 2x emulated_dt_us to AutoFrameDelay on the next VBlank.
+        frame_limiter.SyncEmulatedTime(timing->GetGlobalTimeUs());
+    }
     run_ahead_ckpt_ring_head = 0;
     run_ahead_ckpt_ring_count = 0;
     run_ahead_ring_coalesced = false;
     run_ahead_target_depth = 0;
     run_ahead_remaining_prime = 0;
     run_ahead_defer_intermediate_ckpt = false;
-    run_ahead_ring_coalesced = false;
     run_ahead_phase = RunAheadPhase::Idle;
     run_ahead_boundary_pending = false;
     run_ahead_speculation_aborted.store(false, std::memory_order_relaxed);
     run_ahead_vma_mutated.store(false, std::memory_order_relaxed);
     run_ahead_policy.ForceDisengage();
-    frame_limiter.SetRunAheadWorkBudget(std::chrono::microseconds::zero());
+    if (!keep_audio_margin) {
+        // Preserve the wake-up / handover-alignment budget across transient async/abort pauses
+        // when Run-Ahead remains enabled so the next calm Bypass frame does not hand over early.
+        frame_limiter.SetRunAheadWorkBudget(std::chrono::microseconds::zero());
+    }
 }
 
 void System::RollbackAndDisengageRunAhead(bool keep_audio_margin) {
@@ -1663,7 +1675,9 @@ void System::RollbackAndDisengageRunAhead(bool keep_audio_margin) {
             run_ahead_speculation_aborted.store(false, std::memory_order_relaxed);
             run_ahead_vma_mutated.store(false, std::memory_order_relaxed);
             run_ahead_policy.ForceDisengage();
-            frame_limiter.SetRunAheadWorkBudget(std::chrono::microseconds::zero());
+            if (!keep_audio_margin) {
+                frame_limiter.SetRunAheadWorkBudget(std::chrono::microseconds::zero());
+            }
             return;
         }
     }
@@ -2133,19 +2147,28 @@ void System::StepRunAheadAtBoundary() {
         run_ahead_target_depth = decision.target_depth;
         run_ahead_defer_intermediate_ckpt = false;
         dsp_core->SetRunAheadAudioMode(decision.target_depth);
-        // Always commit at least the oldest speculative frame; when stepping down (e.g. 2f -> 1f)
-        // on a calm frame, drain extra buffered slots so the ring shrinks seamlessly without
-        // disengaging to 0f.
-        do {
-            dsp_core->CommitOldestSpeculativeAudio();
-            run_ahead_ram.Commit(/*keep_armed=*/true);
-            if (run_ahead_ckpt_ring_count > 0) {
-                run_ahead_ckpt_ring_head =
-                    (run_ahead_ckpt_ring_head + 1) % RunAheadRamDelta::MAX_SLOTS;
-                --run_ahead_ckpt_ring_count;
-            }
-        } while (run_ahead_ckpt_ring_count >= decision.target_depth &&
-                 run_ahead_ckpt_ring_count > 0);
+        const bool ramping_up = decision.target_depth > run_ahead_ckpt_ring_count &&
+                                run_ahead_ckpt_ring_count > 0 && !run_ahead_ring_coalesced;
+        if (ramping_up) {
+            // Grow the checkpoint ring by +1 slot in 1 host VBlank (1f -> 2f) without popping
+            // Slot 0 or committing speculative audio, keeping 60 Hz pacing and audio buffer
+            // depth strictly conserved across gradual priming and step-down recovery.
+            run_ahead_ram.SealActiveSlot();
+        } else {
+            // Always commit at least the oldest speculative frame; when stepping down (e.g. 2f -> 1f)
+            // on a calm frame, drain extra buffered slots so the ring shrinks seamlessly without
+            // disengaging to 0f.
+            do {
+                dsp_core->CommitOldestSpeculativeAudio();
+                run_ahead_ram.Commit(/*keep_armed=*/true);
+                if (run_ahead_ckpt_ring_count > 0) {
+                    run_ahead_ckpt_ring_head =
+                        (run_ahead_ckpt_ring_head + 1) % RunAheadRamDelta::MAX_SLOTS;
+                    --run_ahead_ckpt_ring_count;
+                }
+            } while (run_ahead_ckpt_ring_count >= decision.target_depth &&
+                     run_ahead_ckpt_ring_count > 0);
+        }
         run_ahead_dirty_pages_sum += dirty_now;
         run_ahead_faults_sum += run_ahead_ram.LastFaultCount();
         ++run_ahead_telemetry_active_steps;
@@ -2222,13 +2245,14 @@ void System::LogRunAheadTelemetryIfDue() {
             : 0.0;
 
     LOG_INFO(Core,
-             "[RUNAHEAD] active={} depth={} commits={} ({:.1f}%) rollbacks={} defer={} aborts={} "
-             "overload={} stepdowns={} ckpt={:.0f}us ({:.0f}KiB) rb={:.0f}us dirty={:.0f}pg "
-             "hot={}pg faults={:.1f}/f",
+             "[RUNAHEAD] active={} depth={} commits={} ({:.1f}%) rollbacks={} defer={} primes={} "
+             "async={} aborts={} overload={} stepdowns={} ckpt={:.0f}us ({:.0f}KiB) rb={:.0f}us "
+             "dirty={:.0f}pg hot={}pg faults={:.1f}/f",
              run_ahead_policy.IsSpeculating(), run_ahead_policy.ActiveDepth(),
              stats.frames_committed, commit_pct, stats.frames_rolled_back,
-             stats.deferred_intermediate_checkpoints, stats.frames_aborted,
-             stats.overload_disengages, stats.depth_step_downs, avg_ckpt_us,
+             stats.deferred_intermediate_checkpoints, stats.frames_primed,
+             run_ahead_async_disengages, stats.frames_aborted, stats.overload_disengages,
+             stats.depth_step_downs, avg_ckpt_us,
              static_cast<double>(run_ahead_last_ckpt_bytes) / 1024.0, avg_rb_us, avg_dirty,
              run_ahead_ram.HotPageCount(), avg_faults);
 

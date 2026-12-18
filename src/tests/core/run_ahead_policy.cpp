@@ -226,8 +226,16 @@ TEST_CASE("RunAheadPolicy: multi-frame depth clamping and live depth switching",
     for (std::uint32_t i = 0; i < RunAheadPolicy::Thresholds::PRIME_PREWARM_FRAMES; ++i) {
         REQUIRE(policy.DecideFrame(in).action == RunAheadPolicy::Action::Bypass);
     }
+    // Gradual priming: enters at depth 1 in 1 host VBlank (zero multi-frame jump / audio surplus),
+    // then ramps 1 -> 2 on the next calm CommitAndStep, clamped at MAX_RUN_AHEAD_FRAMES (2).
     auto d = policy.DecideFrame(in);
     REQUIRE(d.action == RunAheadPolicy::Action::Prime);
+    REQUIRE(d.target_depth == 1);
+    REQUIRE(policy.ActiveDepth() == 1);
+
+    // First calm commit ramps 1 -> 2 (clamped at MAX_RUN_AHEAD_FRAMES).
+    d = policy.DecideFrame(in);
+    REQUIRE(d.action == RunAheadPolicy::Action::CommitAndStep);
     REQUIRE(d.target_depth == RunAheadPolicy::Thresholds::MAX_RUN_AHEAD_FRAMES);
     REQUIRE(policy.ActiveDepth() == 2);
 
@@ -244,7 +252,15 @@ TEST_CASE("RunAheadPolicy: multi-frame depth clamping and live depth switching",
     REQUIRE(policy.ActiveDepth() == 1);
     REQUIRE(policy.IsSpeculating());
 
+    // Changing input while ramping up (1 -> 2 requested) stays at depth 1 so rollbacks never
+    // leap +1 emulated frame; the next calm frame ramps seamlessly to depth 2.
     in.configured_frames = 2;
+    in.current_input.buttons = 1;
+    d = policy.DecideFrame(in);
+    REQUIRE(d.action == RunAheadPolicy::Action::RollbackAndResim);
+    REQUIRE(d.target_depth == 1);
+    REQUIRE(policy.ActiveDepth() == 1);
+
     d = policy.DecideFrame(in);
     REQUIRE(d.action == RunAheadPolicy::Action::CommitAndStep);
     REQUIRE(d.target_depth == 2);
@@ -265,6 +281,8 @@ TEST_CASE("RunAheadPolicy: 2f overload steps down gracefully to 1f and recovers 
         REQUIRE(policy.DecideFrame(in).action == RunAheadPolicy::Action::Bypass);
     }
     REQUIRE(policy.DecideFrame(in).action == RunAheadPolicy::Action::Prime);
+    REQUIRE(policy.ActiveDepth() == 1);
+    REQUIRE(policy.DecideFrame(in).action == RunAheadPolicy::Action::CommitAndStep);
     REQUIRE(policy.ActiveDepth() == 2);
 
     // Sustained 2f rollback overload (> 96% of budget) steps down to 1f instead of hard-disengaging.
@@ -446,6 +464,9 @@ TEST_CASE("RunAheadPolicy: defers intermediate checkpoint during continuous 2f r
         REQUIRE(policy.DecideFrame(in).action == RunAheadPolicy::Action::Bypass);
     }
     REQUIRE(policy.DecideFrame(in).action == RunAheadPolicy::Action::Prime);
+    REQUIRE(policy.ActiveDepth() == 1);
+    REQUIRE(policy.DecideFrame(in).action == RunAheadPolicy::Action::CommitAndStep);
+    REQUIRE(policy.ActiveDepth() == 2);
 
     // First single-frame input change (e.g. button tap) keeps full 2-slot checkpoint ring.
     in.current_input.circle_x = 20;
@@ -486,6 +507,19 @@ TEST_CASE("RunAheadPolicy: defers intermediate checkpoint during continuous 2f r
     REQUIRE_FALSE(policy.DecideFrame(in).defer_intermediate_checkpoint);
     in.current_input.circle_x = 100;
     REQUIRE_FALSE(policy.DecideFrame(in).defer_intermediate_checkpoint);
+}
+
+TEST_CASE("RunAheadPolicy: sync file read helper avoids async disengages on small/cached reads",
+          "[core][run_ahead]") {
+    constexpr std::size_t CAP = RunAheadPolicy::Thresholds::SYNC_FILE_READ_MAX_BYTES;
+    // Inactive Run-Ahead never alters File::Read scheduling.
+    REQUIRE_FALSE(RunAheadPolicy::ShouldCompleteReadSynchronously(false, true, 1024));
+    REQUIRE_FALSE(RunAheadPolicy::ShouldCompleteReadSynchronously(false, false, 1024));
+    // Active Run-Ahead completes cached reads (any size) and small uncached reads synchronously.
+    REQUIRE(RunAheadPolicy::ShouldCompleteReadSynchronously(true, true, CAP * 4));
+    REQUIRE(RunAheadPolicy::ShouldCompleteReadSynchronously(true, false, CAP));
+    // Large uncached reads stay asynchronous to avoid stalling the emulation thread.
+    REQUIRE_FALSE(RunAheadPolicy::ShouldCompleteReadSynchronously(true, false, CAP + 1));
 }
 
 } // namespace Core

@@ -514,6 +514,11 @@ public:
     /// VMA remaps must defer/abort speculation rather than committing irreversible state).
     bool IsRunAheadSpeculating() const;
 
+    /// True whenever Run-Ahead is actively engaged (speculating or replaying canonical).
+    bool IsRunAheadActive() const {
+        return run_ahead_phase != RunAheadPhase::Idle;
+    }
+
     /// Marks the active speculative Run-Ahead frame as aborted so the frame boundary forces a
     /// clean rollback and canonical re-execution.
     void NoteRunAheadSpeculationAbort();
@@ -712,6 +717,7 @@ private:
     u64 run_ahead_faults_sum{0};
     u64 run_ahead_telemetry_active_steps{0};
     u64 run_ahead_telemetry_frames{0};
+    u64 run_ahead_async_disengages{0};
 
     friend class boost::serialization::access;
     template <typename Archive>
