@@ -1594,9 +1594,15 @@ void GPU::SetBufferSwap(u32 screen_id, const Service::GSP::FrameBufferInfo& info
                 render_pace.NoteShown(*left);
                 render_pace.SetStride(info.stride);
             }
-            // The game's frame ends here, whenever the decoder gets to it
-            impl->system.perf_stats->EndGameFrame();
-            Common::Hitches::NoteGameFrame();
+            // The game's frame ends here, whenever the decoder gets to it.
+            // Register suppressed Run-Ahead replay swaps separately so rollbacks do not
+            // inflate the displayed Game FPS counter (2x-3x) or hitch-tracker swap count.
+            if (impl->run_ahead_suppress_present) {
+                impl->system.perf_stats->EndRunAheadReplayFrame();
+            } else {
+                impl->system.perf_stats->EndGameFrame();
+                Common::Hitches::NoteGameFrame();
+            }
             impl->frame_ordinal = 0;
         }
         // The transfer that fills the buffer may still be on its way through the decoder:
@@ -1656,8 +1662,12 @@ void GPU::SetBufferSwap(u32 screen_id, const Service::GSP::FrameBufferInfo& info
         MicroProfileFlip();
         // (Counted at hand-over where the swap came through the decoder's queue)
         if (!from_queue) {
-            impl->system.perf_stats->EndGameFrame();
-            Common::Hitches::NoteGameFrame();
+            if (impl->run_ahead_suppress_present) {
+                impl->system.perf_stats->EndRunAheadReplayFrame();
+            } else {
+                impl->system.perf_stats->EndGameFrame();
+                Common::Hitches::NoteGameFrame();
+            }
         }
         // Steps once per guest frame (top screen buffer swap).
         CITRA_TRACE_SET_COUNTER("azahar.game_frame", impl->system.perf_stats->GetGameFrameCount());

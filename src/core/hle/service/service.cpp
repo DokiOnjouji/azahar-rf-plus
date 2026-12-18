@@ -150,12 +150,31 @@ void ServiceFrameworkBase::InstallAsNamedPort(Kernel::KernelSystem& kernel) {
 
 void ServiceFrameworkBase::RegisterHandlersBase(const FunctionInfoBase* functions, std::size_t n) {
     if (shared_handlers == nullptr && handlers.empty()) {
+        struct HandlerCacheKey {
+            const void* invoker;
+            const FunctionInfoBase* table;
+            std::size_t count;
+
+            bool operator==(const HandlerCacheKey&) const = default;
+        };
+        struct HandlerCacheKeyHash {
+            std::size_t operator()(const HandlerCacheKey& key) const noexcept {
+                std::size_t h = std::hash<const void*>{}(key.invoker);
+                h ^= std::hash<const void*>{}(key.table) + 0x9e3779b97f4a7c15ULL + (h << 6) +
+                     (h >> 2);
+                h ^= std::hash<std::size_t>{}(key.count) + 0x9e3779b97f4a7c15ULL + (h << 6) +
+                     (h >> 2);
+                return h;
+            }
+        };
         static std::mutex cache_mutex;
-        static std::unordered_map<const FunctionInfoBase*,
-                                  std::unique_ptr<boost::container::flat_map<u32, FunctionInfoBase>>>
+        static std::unordered_map<HandlerCacheKey,
+                                  std::unique_ptr<boost::container::flat_map<u32, FunctionInfoBase>>,
+                                  HandlerCacheKeyHash>
             handler_cache;
+        const HandlerCacheKey key{reinterpret_cast<const void*>(handler_invoker), functions, n};
         std::scoped_lock lock{cache_mutex};
-        auto& entry = handler_cache[functions];
+        auto& entry = handler_cache[key];
         if (!entry) {
             entry = std::make_unique<boost::container::flat_map<u32, FunctionInfoBase>>();
             entry->reserve(n);

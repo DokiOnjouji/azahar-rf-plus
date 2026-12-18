@@ -1011,7 +1011,12 @@ public:
 
     /// Binds/unbinds the active Run-Ahead dirty-page undo log (nullptr when inactive).
     void SetRunAheadRamDelta(Core::RunAheadRamDelta* delta);
-    [[nodiscard]] Core::RunAheadRamDelta* GetRunAheadRamDelta() const;
+    [[nodiscard]] Core::RunAheadRamDelta* GetRunAheadRamDelta() const noexcept {
+        return run_ahead_ram_ptr;
+    }
+    [[nodiscard]] bool HasRunAheadRamDelta() const noexcept {
+        return run_ahead_ram_ptr != nullptr;
+    }
 
     /// Configures a RunAheadRamDelta with FCRAM, VRAM, N3DS extra RAM, and DSP RAM regions.
     void ConfigureRunAheadRamDelta(Core::RunAheadRamDelta& delta) const;
@@ -1019,9 +1024,18 @@ public:
     /// Updates a RunAheadRamDelta's hardware write-protection FaultView to the current page table.
     void UpdateRunAheadFaultView(Core::RunAheadRamDelta& delta) const;
 
-    /// Records a host/HLE/GPU write into guest RAM during Run-Ahead speculation (no-op when off).
-    void RecordRunAheadWritePtr(const void* ptr, std::size_t size) const;
-    void RecordRunAheadWritePAddr(PAddr addr, u32 size) const;
+    /// Records a host/HLE/GPU write into guest RAM during Run-Ahead speculation (inline no-op
+    /// when inactive so callers pay zero function-call overhead when Run-Ahead is off).
+    void RecordRunAheadWritePtr(const void* ptr, std::size_t size) const {
+        if (run_ahead_ram_ptr != nullptr) [[unlikely]] {
+            RecordRunAheadWritePtrSlow(ptr, size);
+        }
+    }
+    void RecordRunAheadWritePAddr(PAddr addr, u32 size) const {
+        if (run_ahead_ram_ptr != nullptr) [[unlikely]] {
+            RecordRunAheadWritePAddrSlow(addr, size);
+        }
+    }
 
     /// Enables lightweight Run-Ahead checkpoint mode for Boost.Serialization: skips the 134-266 MiB
     /// guest RAM blobs (handled by RunAheadRamDelta) and serializes PageTable shared_ptrs as
@@ -1145,8 +1159,12 @@ private:
     void ApplyReadThrough(PageTable& page_table, VAddr vaddr);
 
 private:
+    void RecordRunAheadWritePtrSlow(const void* ptr, std::size_t size) const;
+    void RecordRunAheadWritePAddrSlow(PAddr addr, u32 size) const;
+
     class Impl;
     std::unique_ptr<Impl> impl;
+    Core::RunAheadRamDelta* run_ahead_ram_ptr = nullptr;
 
     friend class boost::serialization::access;
     template <class Archive>

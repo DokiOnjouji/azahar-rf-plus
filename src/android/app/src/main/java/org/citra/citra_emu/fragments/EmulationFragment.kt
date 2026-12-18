@@ -1743,13 +1743,30 @@ class EmulationFragment :
             val timeGpu = 6
             val timeSwap = 7
             val timeRem = 8
+            val runAheadDepthIdx = 9
             perfStatsUpdater = Runnable {
                 val sb = StringBuilder()
                 val perfStats = NativeLibrary.getPerfStats()
                 val dividerString = "\u00A0\u2502 "
                 if (perfStats[fps] > 0) {
                     if (activeSettings.get(BooleanSetting.PERF_OVERLAY_SHOW_FPS)) {
-                        sb.append(String.format("FPS:\u00A0%d", (perfStats[fps] + 0.5).toInt()))
+                        val runAheadDepth =
+                            if (perfStats.size > runAheadDepthIdx) {
+                                perfStats[runAheadDepthIdx].toInt()
+                            } else {
+                                0
+                            }
+                        if (runAheadDepth > 0) {
+                            sb.append(
+                                String.format(
+                                    "FPS:\u00A0%d\u00A0(%df)",
+                                    (perfStats[fps] + 0.5).toInt(),
+                                    runAheadDepth
+                                )
+                            )
+                        } else {
+                            sb.append(String.format("FPS:\u00A0%d", (perfStats[fps] + 0.5).toInt()))
+                        }
                     }
 
                     if (activeSettings.get(BooleanSetting.PERF_OVERLAY_SHOW_FRAMETIME)) {

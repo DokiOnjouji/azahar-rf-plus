@@ -56,6 +56,10 @@ public:
         double system_fps;
         /// Game FPS (GSP frame submissions) in Hz
         double game_fps;
+        /// Run-Ahead suppressed replay frame rate in Hz (counted separately from game_fps)
+        double run_ahead_replay_fps = 0;
+        /// Active Run-Ahead depth in frames (0 = inactive, 1 = 1f, 2 = 2f)
+        u32 run_ahead_depth = 0;
         /// Walltime in seconds, between guest vblank events
         double time_vblank_interval;
         // Walltime in seconds of the vblank interval spent in SVC processing, excluding GPU and IPC
@@ -88,6 +92,15 @@ public:
     void BeginSystemFrame();
     void EndSystemFrame();
     void EndGameFrame();
+    void EndRunAheadReplayFrame();
+
+    void NotePresentedSystemTime(std::chrono::microseconds current_system_time_us) {
+        last_presented_system_us.store(current_system_time_us.count(), std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] std::chrono::microseconds LastPresentedSystemTimeUs() const {
+        return std::chrono::microseconds{last_presented_system_us.load(std::memory_order_relaxed)};
+    }
 
     Results GetAndResetStats(std::chrono::microseconds current_system_time_us);
 
@@ -153,8 +166,12 @@ private:
     u32 system_frames = 0;
     /// Cumulative number of game frames (GSP frame submissions) since last reset
     u32 game_frames = 0;
+    /// Cumulative number of suppressed Run-Ahead replay frames since last reset
+    u32 run_ahead_replay_frames = 0;
     /// Number of game frames since the emulation started, without resets.
     u64 total_game_frames = 0;
+    /// Monotonic emulated timestamp captured on presented VBlanks (never dips mid-rollback)
+    std::atomic<s64> last_presented_system_us{0};
     /// Cumulative number of transmitted artic base traffic
     std::atomic<u32> artic_transmitted = 0;
     // System events that affect performance

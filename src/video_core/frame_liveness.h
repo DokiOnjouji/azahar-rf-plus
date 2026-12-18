@@ -258,6 +258,7 @@ private:
     bool allowed = true;
     bool active = false;
     bool right_eye_active = false;
+    bool run_ahead_active = false;
     bool run_ahead_suppressed = false;
     bool swapped_top_this_vblank = false;
 

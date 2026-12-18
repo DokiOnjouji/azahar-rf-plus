@@ -718,6 +718,7 @@ private:
     u64 run_ahead_telemetry_active_steps{0};
     u64 run_ahead_telemetry_frames{0};
     u64 run_ahead_async_disengages{0};
+    std::atomic<u32> run_ahead_active_depth{0};
 
     friend class boost::serialization::access;
     template <typename Archive>

@@ -2831,11 +2831,8 @@ u8* MemorySystem::GetDspMemory(std::size_t offset) const {
 }
 
 void MemorySystem::SetRunAheadRamDelta(Core::RunAheadRamDelta* delta) {
+    run_ahead_ram_ptr = delta;
     impl->run_ahead_ram = delta;
-}
-
-Core::RunAheadRamDelta* MemorySystem::GetRunAheadRamDelta() const {
-    return impl->run_ahead_ram;
 }
 
 void MemorySystem::ConfigureRunAheadRamDelta(Core::RunAheadRamDelta& delta) const {
@@ -2872,11 +2869,11 @@ void MemorySystem::UpdateRunAheadFaultView(Core::RunAheadRamDelta& delta) const 
     });
 }
 
-void MemorySystem::RecordRunAheadWritePtr(const void* ptr, std::size_t size) const {
+void MemorySystem::RecordRunAheadWritePtrSlow(const void* ptr, std::size_t size) const {
     impl->RecordRunAheadPtr(ptr, size);
 }
 
-void MemorySystem::RecordRunAheadWritePAddr(PAddr addr, u32 size) const {
+void MemorySystem::RecordRunAheadWritePAddrSlow(PAddr addr, u32 size) const {
     impl->RecordRunAheadPAddr(addr, size);
 }
 

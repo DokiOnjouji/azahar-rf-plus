@@ -909,12 +909,23 @@ void System::PrepareReschedule() {
 }
 
 PerfStats::Results System::GetAndResetPerfStats() {
-    return (perf_stats && timing) ? perf_stats->GetAndResetStats(timing->GetGlobalTimeUs())
-                                  : PerfStats::Results{};
+    if (!perf_stats || !timing) {
+        return PerfStats::Results{};
+    }
+    const auto presented_us = perf_stats->LastPresentedSystemTimeUs();
+    const auto system_us = presented_us.count() > 0 ? presented_us : timing->GetGlobalTimeUs();
+    auto results = perf_stats->GetAndResetStats(system_us);
+    results.run_ahead_depth = run_ahead_active_depth.load(std::memory_order_relaxed);
+    return results;
 }
 
 PerfStats::Results System::GetLastPerfStats() {
-    return perf_stats ? perf_stats->GetLastStats() : PerfStats::Results{};
+    if (!perf_stats) {
+        return PerfStats::Results{};
+    }
+    auto results = perf_stats->GetLastStats();
+    results.run_ahead_depth = run_ahead_active_depth.load(std::memory_order_relaxed);
+    return results;
 }
 
 double System::GetStableFrameTimeScale() {
@@ -1250,6 +1261,7 @@ void System::Shutdown(bool is_deserializing) {
     run_ahead_ram.Reset();
     run_ahead_policy.Reset();
     run_ahead_async_disengages = 0;
+    run_ahead_active_depth.store(0, std::memory_order_relaxed);
     run_ahead_ram_configured = false;
     FileSys::RomFSReader::ClearPreservedForRunAhead();
     FileSys::DiskFile::ClearPreservedForRunAhead();
@@ -1641,6 +1653,7 @@ void System::DisengageRunAhead(bool keep_audio_margin) {
     run_ahead_speculation_aborted.store(false, std::memory_order_relaxed);
     run_ahead_vma_mutated.store(false, std::memory_order_relaxed);
     run_ahead_policy.ForceDisengage();
+    run_ahead_active_depth.store(0, std::memory_order_relaxed);
     if (!keep_audio_margin) {
         // Preserve the wake-up / handover-alignment budget across transient async/abort pauses
         // when Run-Ahead remains enabled so the next calm Bypass frame does not hand over early.
@@ -1675,6 +1688,7 @@ void System::RollbackAndDisengageRunAhead(bool keep_audio_margin) {
             run_ahead_speculation_aborted.store(false, std::memory_order_relaxed);
             run_ahead_vma_mutated.store(false, std::memory_order_relaxed);
             run_ahead_policy.ForceDisengage();
+            run_ahead_active_depth.store(0, std::memory_order_relaxed);
             if (!keep_audio_margin) {
                 frame_limiter.SetRunAheadWorkBudget(std::chrono::microseconds::zero());
             }
@@ -2119,6 +2133,16 @@ void System::StepRunAheadAtBoundary() {
             for (auto& core : cpu_cores) {
                 core->SyncRunAheadJitMode(false);
             }
+            if (run_ahead_ram_configured) {
+                // Release undo slabs and checkpoint buffers immediately when disabled live.
+                run_ahead_ram.Reset();
+                run_ahead_ram_configured = false;
+                run_ahead_vma_snapshots.reset();
+                for (auto& buf : run_ahead_checkpoint_ring) {
+                    std::vector<u8>{}.swap(buf);
+                }
+                std::vector<RunAheadRamDelta::RestoredPage>{}.swap(run_ahead_restored_pages);
+            }
         }
         break;
     case RunAheadPolicy::Action::Prime: {
@@ -2211,6 +2235,9 @@ void System::StepRunAheadAtBoundary() {
     }
     }
 
+    run_ahead_active_depth.store(
+        run_ahead_policy.IsSpeculating() ? run_ahead_policy.ActiveDepth() : 0u,
+        std::memory_order_relaxed);
     frame_limiter.SetRunAheadWorkBudget(
         std::chrono::microseconds{run_ahead_policy.RecommendedWorkBudgetUs(inputs.frame_budget_us)});
 

@@ -161,6 +161,12 @@ void PerfStats::EndGameFrame() {
     PerfStats::game_frames_updated = true;
 }
 
+void PerfStats::EndRunAheadReplayFrame() {
+    std::scoped_lock lock{object_mutex};
+
+    run_ahead_replay_frames += 1;
+}
+
 double PerfStats::GetMeanFrametime() const {
     std::scoped_lock lock{object_mutex};
 
@@ -194,6 +200,7 @@ PerfStats::Results PerfStats::GetAndResetStats(microseconds current_system_time_
 
     last_stats.system_fps = static_cast<double>(system_frames) / interval;
     last_stats.game_fps = static_cast<double>(game_frames) / interval;
+    last_stats.run_ahead_replay_fps = static_cast<double>(run_ahead_replay_frames) / interval;
     last_stats.time_vblank_interval =
         system_frames ? (duration_cast<DoubleSecs>(accumulated_frametime).count() /
                          static_cast<double>(system_frames))
@@ -228,7 +235,7 @@ PerfStats::Results PerfStats::GetAndResetStats(microseconds current_system_time_
                    .count() /
                static_cast<double>(system_frames))
             : 0;
-    last_stats.emulation_speed = system_us_per_second.count() / 1'000'000.0;
+    last_stats.emulation_speed = std::max(0.0, system_us_per_second.count() / 1'000'000.0);
     last_stats.artic_transmitted = static_cast<double>(artic_transmitted) / interval;
     last_stats.artic_events.raw = artic_events.raw | prev_artic_event.raw;
 
@@ -243,6 +250,7 @@ PerfStats::Results PerfStats::GetAndResetStats(microseconds current_system_time_
     accumulated_gpu_time_in_timed_svc = Clock::duration::zero();
     accumulated_swap_time = Clock::duration::zero();
     game_frames = 0;
+    run_ahead_replay_frames = 0;
     artic_transmitted = 0;
     prev_artic_event.raw &= artic_events.raw;
 

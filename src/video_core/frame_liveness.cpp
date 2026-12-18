@@ -76,12 +76,16 @@ void FrameLiveness::UpdateActive() {
     const bool stereo_shown =
         Settings::values.render_3d.GetValue() != Settings::StereoRenderOption::Off &&
         Settings::values.render_3d_which_display.GetValue() != Settings::StereoWhichDisplay::None;
+    const bool prev_run_ahead = run_ahead_active;
     right_eye_active =
         allowed && Settings::values.disable_right_eye_render.GetValue() && !stereo_shown;
-    const bool wanted = right_eye_active || Settings::values.run_ahead_frames.GetValue() > 0;
+    run_ahead_active = Settings::values.run_ahead_frames.GetValue() > 0;
+    const bool wanted = right_eye_active || run_ahead_active;
     if (wanted != active) {
         active = wanted;
         Forget();
+    } else if (prev_run_ahead && !run_ahead_active) {
+        ResetRunAheadSkip();
     }
 }
 
@@ -1256,9 +1260,11 @@ void FrameLiveness::NoteDisplay() {
             }
         }
     }
-    run_ahead_skip_policy.NoteVBlank(swapped_top_this_vblank);
-    skip_suppressed_handover.store(run_ahead_skip_policy.ShouldSkipSuppressedHandover(),
-                                   std::memory_order_release);
+    if (run_ahead_active) {
+        run_ahead_skip_policy.NoteVBlank(swapped_top_this_vblank);
+        skip_suppressed_handover.store(run_ahead_skip_policy.ShouldSkipSuppressedHandover(),
+                                       std::memory_order_release);
+    }
     swapped_top_this_vblank = false;
 }
 
@@ -1297,9 +1303,11 @@ void FrameLiveness::NoteSuppressedVBlank() {
             }
         }
     }
-    run_ahead_skip_policy.NoteVBlank(swapped_top_this_vblank);
-    skip_suppressed_handover.store(run_ahead_skip_policy.ShouldSkipSuppressedHandover(),
-                                   std::memory_order_release);
+    if (run_ahead_active) {
+        run_ahead_skip_policy.NoteVBlank(swapped_top_this_vblank);
+        skip_suppressed_handover.store(run_ahead_skip_policy.ShouldSkipSuppressedHandover(),
+                                       std::memory_order_release);
+    }
     swapped_top_this_vblank = false;
 }
 
@@ -1479,7 +1487,7 @@ void FrameLiveness::LookAtLastFrames() {
     if (total == 0) {
         return;
     }
-    if (Settings::values.run_ahead_frames.GetValue() > 0 && !previous.empty() && !current.empty()) {
+    if (run_ahead_active && !previous.empty() && !current.empty()) {
         const auto& screens = gpu.impl->pica.regs.framebuffer_config;
         const bool right_eye =
             Settings::values.mono_render_option.GetValue() == Settings::MonoRenderOption::RightEye;
@@ -1597,26 +1605,30 @@ void FrameLiveness::EndFrame() {
 #endif
 
     trust_policy.TickFrame();
-    run_ahead_skip_policy.TickFrame();
-    skip_suppressed_handover.store(run_ahead_skip_policy.ShouldSkipSuppressedHandover(),
-                                   std::memory_order_release);
-    if (frame % 300 == 0 && Settings::values.run_ahead_frames.GetValue() > 0) {
-        const auto rstats = run_ahead_skip_policy.GetStats();
-        if (rstats.skipped_draws + rstats.skipped_fills + rstats.skipped_transfers +
-                rstats.mispredictions >
-            0) {
-            LOG_INFO(HW_GPU,
-                     "[RUNAHEAD-GPU] replay skipped: {} draws, {} fills, {} transfers | "
-                     "mispred={} full_rate={} distrust={} known={}",
-                     rstats.skipped_draws, rstats.skipped_fills, rstats.skipped_transfers,
-                     rstats.mispredictions, run_ahead_skip_policy.IsFullRate(),
-                     run_ahead_skip_policy.Distrust(), run_ahead_skip_policy.KnownCount());
-            run_ahead_skip_policy.ResetStats();
+    if (run_ahead_active) {
+        run_ahead_skip_policy.TickFrame();
+        skip_suppressed_handover.store(run_ahead_skip_policy.ShouldSkipSuppressedHandover(),
+                                       std::memory_order_release);
+        if (frame % 300 == 0) {
+            const auto rstats = run_ahead_skip_policy.GetStats();
+            if (rstats.skipped_draws + rstats.skipped_fills + rstats.skipped_transfers +
+                    rstats.mispredictions >
+                0) {
+                LOG_INFO(HW_GPU,
+                         "[RUNAHEAD-GPU] replay skipped: {} draws, {} fills, {} transfers | "
+                         "mispred={} full_rate={} distrust={} known={}",
+                         rstats.skipped_draws, rstats.skipped_fills, rstats.skipped_transfers,
+                         rstats.mispredictions, run_ahead_skip_policy.IsFullRate(),
+                         run_ahead_skip_policy.Distrust(), run_ahead_skip_policy.KnownCount());
+                run_ahead_skip_policy.ResetStats();
+            }
         }
     }
     if (frame % 256 == 0) {
         trust_policy.EvictStale(frame);
-        run_ahead_skip_policy.EvictStale(frame);
+        if (run_ahead_active) {
+            run_ahead_skip_policy.EvictStale(frame);
+        }
         for (Places* places : {&shown_places, &unseen_places}) {
             places->erase(std::remove_if(places->begin(), places->end(),
                                          [this](const ShownPlace& place) {
