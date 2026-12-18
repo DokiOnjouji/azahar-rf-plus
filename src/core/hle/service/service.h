@@ -103,6 +103,9 @@ private:
 
     /// Function used to safely up-cast pointers to the derived class before invoking a handler.
     InvokerFn* handler_invoker;
+    /// Fast path: non-owning pointer to a process-lifetime cached flat_map keyed by the
+    /// static FunctionInfo array pointer, avoiding 75+ heap allocations per rollback/load.
+    const boost::container::flat_map<u32, FunctionInfoBase>* shared_handlers = nullptr;
     boost::container::flat_map<u32, FunctionInfoBase> handlers;
 };
 

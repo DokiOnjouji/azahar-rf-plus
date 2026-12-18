@@ -268,16 +268,18 @@ static GameCoin ReadGameCoinData() {
 }
 
 Module::Module(Core::System& system_) : system(system_) {
-    // Open the SharedExtSaveData archive 0xF000000B and create the gamecoin.dat file if it doesn't
-    // exist
-    const std::string& nand_directory = FileUtil::GetUserPath(FileUtil::UserPath::NANDDir);
-    FileSys::ArchiveFactory_ExtSaveData extdata_archive_factory(nand_directory,
-                                                                FileSys::ExtSaveDataType::Shared);
-    const FileSys::Path archive_path(ptm_shared_extdata_id);
-    const auto archive_result = extdata_archive_factory.Open(archive_path, 0);
-    // If the archive didn't exist, write the default game coin file
-    if (archive_result.Code() == FileSys::ResultNotFormatted) {
-        WriteGameCoinData(default_game_coin);
+    if (!Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+        // Open the SharedExtSaveData archive 0xF000000B and create the gamecoin.dat file if it
+        // doesn't exist
+        const std::string& nand_directory = FileUtil::GetUserPath(FileUtil::UserPath::NANDDir);
+        FileSys::ArchiveFactory_ExtSaveData extdata_archive_factory(
+            nand_directory, FileSys::ExtSaveDataType::Shared);
+        const FileSys::Path archive_path(ptm_shared_extdata_id);
+        const auto archive_result = extdata_archive_factory.Open(archive_path, 0);
+        // If the archive didn't exist, write the default game coin file
+        if (archive_result.Code() == FileSys::ResultNotFormatted) {
+            WriteGameCoinData(default_game_coin);
+        }
     }
 
     constexpr u64 update_nanoseconds =

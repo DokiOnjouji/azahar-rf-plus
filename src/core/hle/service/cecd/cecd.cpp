@@ -1510,6 +1510,9 @@ Module::Interface::Interface(std::shared_ptr<Module> cecd, const char* name, u32
     : ServiceFramework(name, max_session), cecd(std::move(cecd)) {}
 
 Module::Module(Core::System& system) : system(system) {
+    if (Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+        return;
+    }
     using namespace Kernel;
     cecinfo_event = system.Kernel().CreateEvent(Kernel::ResetType::OneShot, "CECD::cecinfo_event");
     cecinfosys_event =

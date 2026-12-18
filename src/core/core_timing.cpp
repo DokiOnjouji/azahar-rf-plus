@@ -27,12 +27,15 @@ Timing::Timing(std::size_t num_cores, u32 cpu_clock_percentage, s64 override_bas
     Reset(num_cores, cpu_clock_percentage, override_base_ticks);
 }
 
-void Timing::Reset(std::size_t num_cores, u32 cpu_clock_percentage, s64 override_base_ticks) {
+void Timing::Reset(std::size_t num_cores, u32 cpu_clock_percentage, s64 override_base_ticks,
+                   bool keep_event_types) {
     // Generate non-zero base tick count to simulate time the system ran before launching the game.
     // This accounts for games that rely on the system tick to seed randomness.
     const auto base_ticks = override_base_ticks >= 0 ? override_base_ticks : GenerateBaseTicks();
 
-    event_types.clear();
+    if (!keep_event_types) {
+        event_types.clear();
+    }
     event_queue_locked = false;
     processor_clock_multiplier = 1;
     processor_clock_granted = 1.0;

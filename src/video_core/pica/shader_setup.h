@@ -5,9 +5,12 @@
 #pragma once
 
 #include <optional>
+#include <type_traits>
 #include <unordered_map>
 #include <boost/container/static_vector.hpp>
+#include <boost/serialization/binary_object.hpp>
 #include "common/vector_math.h"
+#include "core/memory.h"
 #include "video_core/pica/packed_attribute.h"
 #include "video_core/pica_types.h"
 
@@ -40,6 +43,12 @@ private:
     friend class boost::serialization::access;
     template <class Archive>
     void serialize(Archive& ar, const u32 file_version) {
+        if (Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+            ar& boost::serialization::make_binary_object(f.data(), sizeof(f));
+            ar& boost::serialization::make_binary_object(b.data(), sizeof(b));
+            ar& boost::serialization::make_binary_object(i.data(), sizeof(i));
+            return;
+        }
         ar & f;
         ar & b;
         ar & i;
@@ -241,8 +250,35 @@ private:
     void serialize(Archive& ar, const u32 file_version) {
         ar & uniforms;
         ar & uniform_queue;
-        ar & program_code;
-        ar & swizzle_data;
+        if (Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+            const u32 prev_code_len = std::min(biggest_program_size, MAX_PROGRAM_CODE_LENGTH);
+            const u32 prev_swiz_len = std::min(biggest_swizzle_size, MAX_SWIZZLE_DATA_LENGTH);
+            u32 code_len = prev_code_len;
+            u32 swiz_len = prev_swiz_len;
+            ar & code_len;
+            ar & swiz_len;
+            if (code_len > 0) {
+                ar& boost::serialization::make_binary_object(
+                    program_code.data(), static_cast<std::size_t>(code_len) * sizeof(u32));
+            }
+            if (swiz_len > 0) {
+                ar& boost::serialization::make_binary_object(
+                    swizzle_data.data(), static_cast<std::size_t>(swiz_len) * sizeof(u32));
+            }
+            if constexpr (Archive::is_loading::value) {
+                if (prev_code_len > code_len) {
+                    std::fill(program_code.begin() + code_len,
+                              program_code.begin() + prev_code_len, 0u);
+                }
+                if (prev_swiz_len > swiz_len) {
+                    std::fill(swizzle_data.begin() + swiz_len,
+                              swizzle_data.begin() + prev_swiz_len, 0u);
+                }
+            }
+        } else {
+            ar & program_code;
+            ar & swizzle_data;
+        }
         ar & program_code_hash_dirty;
         ar & swizzle_data_hash_dirty;
         ar & biggest_program_size;

@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <memory>
+#include <boost/serialization/binary_object.hpp>
 #include <boost/serialization/shared_ptr.hpp>
 #include <boost/serialization/split_member.hpp>
 #include <boost/serialization/version.hpp>
@@ -62,6 +63,16 @@ public:
 
         template <class Archive>
         void serialize(Archive& ar, const unsigned int file_version) {
+            if (Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+                ar& boost::serialization::make_binary_object(cpu_registers.data(),
+                                                             sizeof(cpu_registers));
+                ar& boost::serialization::make_binary_object(fpu_registers.data(),
+                                                             sizeof(fpu_registers));
+                ar & cpsr;
+                ar & fpscr;
+                ar & fpexc;
+                return;
+            }
             ar & cpu_registers;
             ar & fpu_registers;
             ar & cpsr;
@@ -105,6 +116,10 @@ public:
 
     /// Notify CPU emulation that page tables have changed
     virtual void SetPageTable(const std::shared_ptr<Memory::PageTable>& page_table) = 0;
+
+    /// Rebuilds JIT state if Run-Ahead was toggled on/off live while a game is already running so
+    /// fastmem fallback blocks never bypass AddressSpaceView write protection.
+    virtual void SyncRunAheadJitMode(bool /*enable*/) {}
 
     /**
      * Set the Program Counter to an address
@@ -263,7 +278,12 @@ private:
         ar << id;
         ar << break_flag;
         const auto page_table = GetPageTable();
-        ar << page_table;
+        if (Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+            const u32 pt_idx = Memory::MemorySystem::ActivePreservedPageTableIndex(page_table);
+            ar << pt_idx;
+        } else {
+            ar << page_table;
+        }
         for (int i = 0; i < 15; i++) {
             const auto r = GetReg(i);
             ar << r;
@@ -304,12 +324,21 @@ private:
 
     template <class Archive>
     void load(Archive& ar, const unsigned int file_version) {
-        ClearInstructionCache();
+        const bool fast_checkpoint = Memory::MemorySystem::ActiveRunAheadCheckpointMode();
+        if (!fast_checkpoint) {
+            ClearInstructionCache();
+        }
         ar >> timer;
         ar >> id;
         ar >> break_flag;
         std::shared_ptr<Memory::PageTable> page_table{};
-        ar >> page_table;
+        if (fast_checkpoint) {
+            u32 pt_idx = 0;
+            ar >> pt_idx;
+            page_table = Memory::MemorySystem::ActivePreservedPageTable(pt_idx);
+        } else {
+            ar >> page_table;
+        }
         SetPageTable(page_table);
         u32 r;
         for (int i = 0; i < 15; i++) {

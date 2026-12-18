@@ -54,6 +54,7 @@ struct GPU::Impl {
     /// of its images is presented
     u32 refresh_multiplier{1};
     u32 present_every{1};
+    bool run_ahead_suppress_present{false};
     Service::GSP::InterruptHandler signal_interrupt;
 
     // The thread that decodes commands, see GPU::Submit. What is below the mutex is under it.
@@ -79,6 +80,9 @@ struct GPU::Impl {
         Service::GSP::FrameBufferInfo swap_info{};
         /// Nor a swap: the composing of a VBlank's image, in its place as well
         bool is_present{};
+        /// Run-Ahead suppressed VBlank marker: notifies FrameLiveness of display reads without
+        /// composing/presenting so unseen-work pruning never drops draws on rollback frames.
+        bool is_suppressed_present{};
         u64 present_vblank{};
         /// When it was put into the queue, on the host's clock
         std::chrono::steady_clock::time_point queued_at{};

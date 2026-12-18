@@ -467,7 +467,7 @@ void GPU::DecoderLoop() {
         impl->working_raised.clear();
         lock.unlock();
         const auto start = std::chrono::steady_clock::now();
-        const bool is_command = !next.is_swap && !next.is_present;
+        const bool is_command = !next.is_swap && !next.is_present && !next.is_suppressed_present;
         if (next.is_present) {
             const u64 lag = static_cast<u64>(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(start - next.queued_at)
@@ -483,6 +483,10 @@ void GPU::DecoderLoop() {
             CITRA_HITCH_SCOPE(Compose);
             impl->memory.SetGpuReader(true);
             impl->renderer->ComposeFrame(next.present_vblank);
+        } else if (next.is_suppressed_present) {
+            // Keep FrameLiveness aware of display reads on suppressed Run-Ahead frames so
+            // back-to-back canonical + speculative frames never look like overwritten unseen work.
+            frame_liveness->NoteDisplay();
         } else if (next.is_swap) {
             SetBufferSwap(next.swap_screen, next.swap_info);
         } else {
@@ -2065,7 +2069,8 @@ void GPU::VBlankCallback(std::uintptr_t user_data, s64 cycles_late) {
                  SCREEN_REFRESH_RATE * multiplier, present_every == 1 ? "one" : "second",
                  every_image ? ", at 60 Hz" : "");
     }
-    const bool presents = ++impl->vblank_count % present_every == 0;
+    const bool presents =
+        (++impl->vblank_count % present_every == 0) && !impl->run_ahead_suppress_present;
     impl->next_vblank_ticks =
         static_cast<u64>(impl->timing.GetGlobalTicks() + period - cycles_late);
     if (impl->early_completion && UsesDecoder() && impl->renderer->ComposesApart()) {
@@ -2088,10 +2093,18 @@ void GPU::VBlankCallback(std::uintptr_t user_data, s64 cycles_late) {
             render_pace.ClearFilled();
         }
         if (!presents) {
+            if (impl->run_ahead_suppress_present) {
+                Impl::QueuedCommand item{};
+                item.is_suppressed_present = true;
+                item.submit_ticks = static_cast<u64>(impl->timing.GetGlobalTicks());
+                impl->Queue(std::move(item));
+            }
             impl->timing.ScheduleEvent(period - cycles_late, impl->vblank_event);
+            impl->system.NoteRunAheadFrameBoundary();
             return;
         }
 
+        impl->system.frame_limiter.AlignRunAheadHandover();
         Impl::QueuedCommand item{};
         item.is_present = true;
         item.queued_at = std::chrono::steady_clock::now();
@@ -2102,6 +2115,7 @@ void GPU::VBlankCallback(std::uintptr_t user_data, s64 cycles_late) {
         impl->renderer->EndEmulatedFrame();
 
         impl->timing.ScheduleEvent(period - cycles_late, impl->vblank_event);
+        impl->system.NoteRunAheadFrameBoundary();
         return;
     }
     WaitIdle(WaitReason::VBlank);
@@ -2121,14 +2135,18 @@ void GPU::VBlankCallback(std::uintptr_t user_data, s64 cycles_late) {
 
     // Present renderered frame.
     if (presents) {
+        impl->system.frame_limiter.AlignRunAheadHandover();
         frame_liveness->NoteDisplay();
         CITRA_TRACE_SCOPE("VBlank::SwapBuffers");
         CITRA_HITCH_SCOPE(Compose);
         impl->renderer->SwapBuffers();
+    } else if (impl->run_ahead_suppress_present) {
+        frame_liveness->NoteDisplay();
     }
 
     // Reschedule recurrent event
     impl->timing.ScheduleEvent(period - cycles_late, impl->vblank_event);
+    impl->system.NoteRunAheadFrameBoundary();
 }
 
 void GPU::RecreateRenderer(Frontend::EmuWindow& emu_window, Frontend::EmuWindow* secondary_window) {
@@ -2182,7 +2200,7 @@ void GPU::ReleaseRenderer() {
     LOG_INFO(HW_GPU, "Renderer released for context destroy");
 }
 
-void GPU::PrepareForStateLoad() {
+void GPU::PrepareForStateLoad(bool for_run_ahead) {
     const IdleToken idle = WaitIdle();
     if (impl->vblank_event) {
         impl->timing.UnscheduleEvent(impl->vblank_event, 0);
@@ -2191,13 +2209,27 @@ void GPU::PrepareForStateLoad() {
     impl->signal_interrupt = nullptr;
     impl->deliver_interrupt = nullptr;
     impl->pica.SetInterruptHandler(impl->signal_interrupt);
+    impl->presents_queued = 0;
+    impl->presents_done.store(0);
+    impl->frame_ordinal = 0;
+    if (for_run_ahead) {
+        // Preserve learned early-completion tables, list-scan state, and display refresh phase
+        // across Run-Ahead rollbacks so the canonical frame continues receiving early P3D/PPF
+        // completions instead of stalling until VBlank and dropping guest buffer swaps.
+        {
+            std::scoped_lock lock{impl->decoder_mutex};
+            impl->raised.clear();
+            impl->has_raised.store(false);
+            impl->working_raised.clear();
+        }
+        render_pace.ReleaseHeld();
+        render_pace.ClearFilled();
+        return;
+    }
     impl->next_vblank_ticks = 0;
     impl->vblank_count = 0;
     impl->refresh_multiplier = 1;
     impl->present_every = 1;
-    impl->presents_queued = 0;
-    impl->presents_done.store(0);
-    impl->frame_ordinal = 0;
     impl->list_scan = {};
     impl->list_scan_draws_known = false;
     {
@@ -2226,6 +2258,44 @@ void GPU::RebindTiming() {
     }
 }
 
+void GPU::SyncNextVBlankTicks() {
+    const u32 multiplier = std::max<u32>(1u, impl->refresh_multiplier);
+    const s64 period = static_cast<s64>(FRAME_TICKS / multiplier);
+    impl->next_vblank_ticks = static_cast<u64>(impl->timing.GetGlobalTicks() + period);
+}
+
+void GPU::SetRunAheadSuppressPresent(bool suppress) {
+    impl->run_ahead_suppress_present = suppress;
+}
+
+bool GPU::IsRunAheadSuppressPresent() const {
+    return impl->run_ahead_suppress_present;
+}
+
+void GPU::InvalidateRunAheadPages(std::span<const Core::RunAheadRamDelta::RestoredPage> pages) {
+    if (pages.empty()) {
+        return;
+    }
+    const IdleToken idle = WaitIdle();
+    (void)idle;
+    // Coalesce contiguous 4 KiB pages into larger spans to minimize RasterizerCache lookups.
+    for (std::size_t i = 0; i < pages.size();) {
+        if (!pages[i].gpu_visible || pages[i].paddr == 0) {
+            ++i;
+            continue;
+        }
+        const PAddr start = pages[i].paddr;
+        u32 total_size = pages[i].size;
+        ++i;
+        while (i < pages.size() && pages[i].gpu_visible &&
+               pages[i].paddr == start + total_size) {
+            total_size += pages[i].size;
+            ++i;
+        }
+        impl->rasterizer->InvalidateRegion(start, total_size);
+    }
+}
+
 template <class Archive>
 void GPU::serialize(Archive& ar, const u32 file_version) {
     const IdleToken idle = WaitIdle();
@@ -2239,7 +2309,9 @@ void GPU::serialize(Archive& ar, const u32 file_version) {
         impl->pica.lighting.lut_dirty = impl->pica.lighting.LutAllDirty;
         impl->pica.fog.lut_dirty = true;
         impl->pica.proctex.table_dirty = impl->pica.proctex.TableAllDirty;
-        ResetHeuristics(ResetReason::StateLoad, idle);
+        if (!impl->memory.IsRunAheadCheckpointMode()) {
+            ResetHeuristics(ResetReason::StateLoad, idle);
+        }
     }
 }
 

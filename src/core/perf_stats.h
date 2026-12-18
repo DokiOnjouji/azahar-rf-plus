@@ -254,6 +254,30 @@ public:
     }
 
     /**
+     * Reserves a minimum work budget in AutoFrameDelay (e.g. Run-Ahead rollback headroom) so
+     * low-latency pacing wakes early enough to absorb an input-changed rollback without missing
+     * the VBlank deadline. Pass 0 when Run-Ahead is inactive.
+     */
+    void SetRunAheadWorkBudget(std::chrono::microseconds budget) {
+        run_ahead_work_budget_us.store(std::max<s64>(0, budget.count()), std::memory_order_relaxed);
+    }
+
+    /**
+     * Advances the limiter's emulated time origin past a suppressed Run-Ahead priming frame so
+     * the next presented frame measures a single host VBlank period (16.67 ms) instead of 2x.
+     */
+    void SyncEmulatedTime(std::chrono::microseconds current_system_time_us) {
+        previous_system_time_us = current_system_time_us;
+    }
+
+    /**
+     * Aligns early calm Run-Ahead frames to the AutoFrameDelay hand-over deadline right before
+     * queuing present so calm and rollback frames arrive at FramePacer on a constant cadence.
+     * No-op when low-latency pacing or Run-Ahead headroom is inactive.
+     */
+    void AlignRunAheadHandover();
+
+    /**
      * How fast emulated time has been passing lately, relative to real time: 1 when the
      * emulation keeps up, less when it does not. Measured over a second or so in a way that
      * leaves out the odd long frame: only being slow most of the time counts as slow.
@@ -288,6 +312,8 @@ private:
     /// Factor on the speed limit, see SetPacingScale
     std::atomic<double> pacing_scale{1.0};
     std::atomic<bool> pacing_active{false};
+    std::atomic<s64> run_ahead_work_budget_us{0};
+    std::chrono::microseconds last_handover_align_us{0};
     bool low_latency_was_enabled = false;
     AutoFrameDelayPolicy auto_frame_delay;
 

@@ -754,7 +754,9 @@ Module::Module(Core::System& system_) : system(system_) {
         notification_ids[i] = i;
     }
 
-    LoadNewsDBSavedata();
+    if (!Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+        LoadNewsDBSavedata();
+    }
 }
 
 void InstallInterfaces(Core::System& system) {

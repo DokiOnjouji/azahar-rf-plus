@@ -50,6 +50,18 @@ public:
         artic_controller = ac;
     }
 
+    void SampleLiveExtraInput(u32& out_buttons, s16& out_c_stick_x, s16& out_c_stick_y);
+    void SetRunAheadFrozenExtraInput(u32 buttons, s16 c_stick_x, s16 c_stick_y);
+    void ClearRunAheadFrozenExtraInput();
+
+    /// Transfers host ZL/ZR/C-Stick devices across an in-place Run-Ahead rollback.
+    void MoveInputDevicesFrom(IR_RST& other) {
+        zl_button = std::move(other.zl_button);
+        zr_button = std::move(other.zr_button);
+        c_stick = std::move(other.c_stick);
+        is_device_reload_pending.store(false, std::memory_order_relaxed);
+    }
+
 private:
     /**
      * GetHandles service function
@@ -97,6 +109,10 @@ private:
     int update_period{0};
 
     std::shared_ptr<Service::HID::ArticBaseController> artic_controller = nullptr;
+    bool run_ahead_frozen_active{false};
+    u32 run_ahead_frozen_buttons{0};
+    s16 run_ahead_frozen_c_stick_x{0};
+    s16 run_ahead_frozen_c_stick_y{0};
 
     template <class Archive>
     void serialize(Archive& ar, const unsigned int);

@@ -1678,6 +1678,9 @@ static void CaptureFrameBuffer(Core::System& system, u32 capture_offset, std::sp
 }
 
 void AppletManager::CaptureFrameBuffers() {
+    if (framebuffer_backup.size() != FRAMEBUFFER_BACKUP_SIZE) {
+        framebuffer_backup.resize(FRAMEBUFFER_BACKUP_SIZE);
+    }
     CaptureFrameBuffer(system, capture_info_suspended_app->bottom_screen_left_offset,
                        framebuffer_backup, GSP::FRAMEBUFFER_SAVE_AREA_BOTTOM,
                        GSP::BOTTOM_FRAMEBUFFER_HEIGHT,
@@ -1694,6 +1697,9 @@ void AppletManager::CaptureFrameBuffers() {
 }
 
 void AppletManager::TransferCapturedFramebuffers() {
+    if (framebuffer_backup.size() != FRAMEBUFFER_BACKUP_SIZE) {
+        framebuffer_backup.resize(FRAMEBUFFER_BACKUP_SIZE);
+    }
     constexpr u32 VRAM_TRANSFER_OFFSET = 0x500000;
 
     const VAddr dst_vaddr = Memory::VRAM_VADDR + VRAM_TRANSFER_OFFSET;

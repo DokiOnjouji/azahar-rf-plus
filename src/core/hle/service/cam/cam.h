@@ -151,6 +151,10 @@ public:
     ~Module();
     void ReloadCameraDevices();
 
+    /// Transfers live host camera backends from a previous CAM::Module instance so Run-Ahead
+    /// rollbacks do not tear down and reopen OS camera devices.
+    void MoveCamerasFrom(Module& other);
+
     class Interface : public ServiceFramework<Interface> {
     public:
         Interface(std::shared_ptr<Module> cam, const char* name, u32 max_session);

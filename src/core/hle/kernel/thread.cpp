@@ -81,7 +81,9 @@ void Thread::serialize(Archive& ar, const unsigned int file_version) {
             ar & wakeup_callback;
         }
     }
-    ar & wakeup_callback;
+    if (!Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+        ar & wakeup_callback;
+    }
     ar & unschedule_mode;
     if constexpr (Archive::is_loading::value) {
         has_wakeup_event.store(true, std::memory_order_relaxed);

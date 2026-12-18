@@ -31,7 +31,8 @@ void Module::serialize(Archive& ar, const unsigned int file_version) {
     ar & ports;
     ar & is_camera_reload_pending;
     ar & initialized;
-    if (Archive::is_loading::value && initialized) {
+    if (Archive::is_loading::value && initialized &&
+        !Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
         for (int i = 0; i < NumCameras; i++) {
             LoadCameraImplementation(cameras[i], i);
         }
@@ -1165,6 +1166,57 @@ Module::~Module() {
 
 void Module::ReloadCameraDevices() {
     is_camera_reload_pending.store(true);
+}
+
+void Module::MoveCamerasFrom(Module& other) {
+    other.CancelReceiving(0);
+    other.CancelReceiving(1);
+
+    std::array<bool, NumCameras> other_capturing{};
+    for (const auto& port : other.ports) {
+        if (port.is_busy && port.camera_id >= 0 && port.camera_id < NumCameras) {
+            other_capturing[port.camera_id] = true;
+        }
+    }
+
+    for (int i = 0; i < NumCameras; ++i) {
+        cameras[i].impl = std::move(other.cameras[i].impl);
+    }
+
+    if (!initialized) {
+        for (int i = 0; i < NumCameras; ++i) {
+            if (cameras[i].impl && other_capturing[i]) {
+                cameras[i].impl->StopCapture();
+            }
+            cameras[i].impl.reset();
+        }
+        return;
+    }
+
+    std::array<bool, NumCameras> want_capturing{};
+    for (const auto& port : ports) {
+        if (port.is_busy && port.camera_id >= 0 && port.camera_id < NumCameras) {
+            want_capturing[port.camera_id] = true;
+        }
+    }
+
+    for (int i = 0; i < NumCameras; ++i) {
+        if (!cameras[i].impl) {
+            LoadCameraImplementation(cameras[i], i);
+            other_capturing[i] = false;
+        }
+        if (want_capturing[i] && !other_capturing[i]) {
+            cameras[i].impl->StartCapture();
+        } else if (!want_capturing[i] && other_capturing[i]) {
+            cameras[i].impl->StopCapture();
+        }
+    }
+
+    for (std::size_t i = 0; i < ports.size(); ++i) {
+        if (ports[i].is_receiving) {
+            StartReceiving(static_cast<int>(i));
+        }
+    }
 }
 
 void Module::LoadCameraImplementation(CameraConfig& camera, int camera_id) {

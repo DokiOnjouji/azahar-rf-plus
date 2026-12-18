@@ -288,10 +288,46 @@ void FrameLimiter::SetWaitCallback(WaitCallback callback) {
 }
 
 void FrameLimiter::WaitOnce() {
+    last_handover_align_us = microseconds::zero();
     if (frame_advancing_enabled) {
         // Frame advancing is enabled: wait on event instead of doing framelimiting
         WaitForFrameAdvance();
     }
+}
+
+void FrameLimiter::AlignRunAheadHandover() {
+    last_handover_align_us = microseconds::zero();
+    if (frame_advancing_enabled || Settings::GetFrameLimit() == 0 ||
+        !Settings::IsLowLatencyPacingEnabled()) {
+        return;
+    }
+    if (run_ahead_work_budget_us.load(std::memory_order_relaxed) <= 0) {
+        return;
+    }
+    const auto now = Clock::now();
+    const s64 elapsed_work_us =
+        std::max<s64>(0, duration_cast<microseconds>(now - previous_walltime).count());
+    const s64 align_us = auto_frame_delay.ComputeHandoverAlignUs(
+        duration_cast<microseconds>(now.time_since_epoch()).count(), elapsed_work_us);
+    if (align_us <= 0) {
+        return;
+    }
+    CITRA_TRACE_SCOPE("RunAheadHandoverAlign");
+    CITRA_HITCH_SCOPE_ABSORB(Limiter);
+    const microseconds wanted{align_us};
+    if (wait_callback) {
+        wait_callback(std::chrono::steady_clock::now() + wanted);
+    } else {
+        std::this_thread::sleep_for(wanted);
+    }
+    const auto now_after = Clock::now();
+    const auto elapsed = duration_cast<microseconds>(now_after - now);
+    if (now_after - now > wanted) {
+        Common::Hitches::MoveTime(Common::Hitches::Category::Limiter,
+                                  Common::Hitches::Category::LimiterOvershoot,
+                                  now_after - now - wanted);
+    }
+    last_handover_align_us = std::max(microseconds::zero(), elapsed);
 }
 
 void FrameLimiter::DoFrameLimiting(microseconds current_system_time_us) {
@@ -319,7 +355,9 @@ void FrameLimiter::DoFrameLimiting(microseconds current_system_time_us) {
 
     auto now = Clock::now();
     last_interval_emulated = current_system_time_us - previous_system_time_us;
-    last_interval_work = duration_cast<microseconds>(now - previous_walltime);
+    const microseconds raw_work = duration_cast<microseconds>(now - previous_walltime);
+    last_interval_work = std::max(microseconds::zero(), raw_work - last_handover_align_us);
+    last_handover_align_us = microseconds::zero();
     // Of that, what the thread spent running: the rest it waited (for the GPU, for a file)
     const microseconds cpu_time = ThreadCpuTime();
     last_interval_cpu = previous_cpu_time > microseconds::zero() && cpu_time > previous_cpu_time
@@ -361,6 +399,7 @@ void FrameLimiter::DoFrameLimiting(microseconds current_system_time_us) {
             .max_lag_us = max_lag_time_us.count(),
             .vsync_enabled = Settings::values.use_vsync.GetValue(),
             .pacing_active = pacing_active.load(std::memory_order_relaxed),
+            .min_work_budget_us = run_ahead_work_budget_us.load(std::memory_order_relaxed),
         });
         on_schedule = decision.on_schedule;
         if (decision.sleep_us > 0) {

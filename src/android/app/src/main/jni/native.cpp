@@ -43,6 +43,7 @@
 #include "common/trace_markers.h"
 #include "core/core.h"
 #include "core/file_sys/bundled_mods.h"
+#include "core/heuristics/run_ahead_policy.h"
 #include "core/frontend/applets/default_applets.h"
 #include "core/frontend/camera/factory.h"
 #include "core/hle/service/am/am.h"
@@ -711,6 +712,22 @@ void Java_org_citra_citra_1emu_NativeLibrary_setScreenUpscaling([[maybe_unused]]
              "Screen upscaling set to {} at {}%{}, output resolution to {}%, supersampling {}",
              upscaling, sharpness, bottom != JNI_FALSE ? ", the bottom screen too" : "", output,
              supersampling != JNI_FALSE ? "on" : "off");
+}
+
+void Java_org_citra_citra_1emu_NativeLibrary_setLatencySettings([[maybe_unused]] JNIEnv* env,
+                                                                [[maybe_unused]] jobject obj,
+                                                                jint latency_mode,
+                                                                jint run_ahead_frames) {
+    const jint clamped_latency = std::clamp(
+        latency_mode, static_cast<jint>(Settings::LatencyMode::Standard),
+        static_cast<jint>(Settings::LatencyMode::DirectFrontBuffer));
+    const int clamped_run_ahead = std::clamp(
+        static_cast<int>(run_ahead_frames), 0,
+        static_cast<int>(Core::RunAheadPolicy::Thresholds::MAX_RUN_AHEAD_FRAMES));
+    Settings::values.latency_mode = static_cast<Settings::LatencyMode>(clamped_latency);
+    Settings::values.run_ahead_frames = clamped_run_ahead;
+    LOG_INFO(Frontend, "Latency mode set to {}, run-ahead frames set to {}", clamped_latency,
+             clamped_run_ahead);
 }
 
 jboolean Java_org_citra_citra_1emu_NativeLibrary_areKeysAvailable([[maybe_unused]] JNIEnv* env,

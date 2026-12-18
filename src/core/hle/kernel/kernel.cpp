@@ -243,6 +243,31 @@ void KernelSystem::UpdateCore1AppCpuLimit() {
     GetThreadManager(1).UpdateAppCpuLimit();
 }
 
+void KernelSystem::PrepareForRunAheadRestore() {
+    // Clear per-session objects in reverse dependency order while keeping KernelSystem,
+    // ThreadManagers, TimerManager, and ResourceLimitList alive at stable addresses so
+    // preserved idle services retain valid KernelSystem& and TimingEventType* references.
+    for (auto& tm : thread_managers) {
+        tm->current_thread.reset();
+        tm->ready_queue.clear();
+        tm->wakeup_callback_table.clear();
+        tm->thread_list.clear();
+    }
+    named_ports.clear();
+    current_process.reset();
+    std::fill(stored_processes.begin(), stored_processes.end(), nullptr);
+    process_list.clear();
+    if (timer_manager) {
+        timer_manager->timer_callback_table.clear();
+    }
+    config_mem_handler.reset();
+    shared_page_handler.reset();
+    current_cpu = nullptr;
+    next_object_id = 0;
+    next_process_id = 10;
+    next_thread_id = 1;
+}
+
 template <class Archive>
 void KernelSystem::serialize(Archive& ar, const unsigned int) {
     ar & memory_regions;

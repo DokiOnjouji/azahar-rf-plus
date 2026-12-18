@@ -115,7 +115,8 @@ struct BossSSData {
 
 using BossTaskProperty = std::variant<u8, u16, u32, u64, std::vector<u8>, std::vector<u32>>;
 struct BossTaskProperties {
-    bool task_result;
+    bool task_result{};
+    bool modified{};
     std::map<PropertyID, BossTaskProperty> properties{
         {static_cast<PropertyID>(0x00), u8()},
         {static_cast<PropertyID>(0x01), u8()},

@@ -54,8 +54,12 @@ void VirtualMemoryArea::serialize(Archive& ar, const unsigned int) {
 SERIALIZE_IMPL(VirtualMemoryArea)
 
 VMManager::VMManager(Memory::MemorySystem& memory, Kernel::Process& proc)
-    : page_table(std::make_shared<Memory::PageTable>()), memory(memory), process(proc) {
-    Reset();
+    : page_table(memory.IsRunAheadCheckpointMode() ? nullptr
+                                                   : std::make_shared<Memory::PageTable>()),
+      memory(memory), process(proc) {
+    if (!memory.IsRunAheadCheckpointMode()) {
+        Reset();
+    }
 }
 
 VMManager::~VMManager() = default;
@@ -370,6 +374,9 @@ VMManager::VMAIter VMManager::MergeAdjacent(VMAIter iter) {
 }
 
 void VMManager::UpdatePageTableForVMA(const VirtualMemoryArea& vma) {
+    if (Core::System::GetInstance().IsRunAheadSpeculating()) {
+        Core::System::GetInstance().NoteRunAheadSpeculationAbort();
+    }
     switch (vma.type) {
     case VMAType::Free:
         memory.UnmapRegion(*page_table, vma.base, vma.size);
@@ -407,6 +414,20 @@ ResultVal<std::vector<std::pair<MemoryRef, u32>>> VMManager::GetBackingBlocksFor
 
 template <class Archive>
 void VMManager::serialize(Archive& ar, const unsigned int) {
+    if (memory.IsRunAheadCheckpointMode()) {
+        // vma_map and page_table are both immutable during speculation (UpdatePageTableForVMA
+        // aborts speculation on any VMA mutation) and preserved in place across rollbacks.
+        u32 pt_idx = 0;
+        if constexpr (Archive::is_saving::value) {
+            pt_idx = memory.GetPreservedPageTableIndex(page_table);
+        }
+        ar & pt_idx;
+        if constexpr (Archive::is_loading::value) {
+            page_table = memory.GetPreservedPageTable(pt_idx);
+            is_locked = true;
+        }
+        return;
+    }
     ar & vma_map;
     ar & page_table;
     if (Archive::is_loading::value) {

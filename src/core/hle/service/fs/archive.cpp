@@ -128,6 +128,10 @@ ArchiveManager::OpenFileFromArchive(ArchiveHandle archive_handle, const FileSys:
 
 Result ArchiveManager::DeleteFileFromArchive(ArchiveHandle archive_handle,
                                              const FileSys::Path& path) {
+    if (system.IsRunAheadSpeculating()) {
+        system.NoteRunAheadSpeculationAbort();
+        return ResultSuccess;
+    }
     ArchiveBackend* archive = GetArchive(archive_handle);
     if (archive == nullptr)
         return FileSys::ResultInvalidArchiveHandle;
@@ -139,6 +143,10 @@ Result ArchiveManager::RenameFileBetweenArchives(ArchiveHandle src_archive_handl
                                                  const FileSys::Path& src_path,
                                                  ArchiveHandle dest_archive_handle,
                                                  const FileSys::Path& dest_path) {
+    if (system.IsRunAheadSpeculating()) {
+        system.NoteRunAheadSpeculationAbort();
+        return ResultSuccess;
+    }
     ArchiveBackend* src_archive = GetArchive(src_archive_handle);
     ArchiveBackend* dest_archive = GetArchive(dest_archive_handle);
     if (src_archive == nullptr || dest_archive == nullptr)
@@ -154,6 +162,10 @@ Result ArchiveManager::RenameFileBetweenArchives(ArchiveHandle src_archive_handl
 
 Result ArchiveManager::DeleteDirectoryFromArchive(ArchiveHandle archive_handle,
                                                   const FileSys::Path& path) {
+    if (system.IsRunAheadSpeculating()) {
+        system.NoteRunAheadSpeculationAbort();
+        return ResultSuccess;
+    }
     ArchiveBackend* archive = GetArchive(archive_handle);
     if (archive == nullptr)
         return FileSys::ResultInvalidArchiveHandle;
@@ -163,6 +175,10 @@ Result ArchiveManager::DeleteDirectoryFromArchive(ArchiveHandle archive_handle,
 
 Result ArchiveManager::DeleteDirectoryRecursivelyFromArchive(ArchiveHandle archive_handle,
                                                              const FileSys::Path& path) {
+    if (system.IsRunAheadSpeculating()) {
+        system.NoteRunAheadSpeculationAbort();
+        return ResultSuccess;
+    }
     ArchiveBackend* archive = GetArchive(archive_handle);
     if (archive == nullptr)
         return FileSys::ResultInvalidArchiveHandle;
@@ -172,6 +188,10 @@ Result ArchiveManager::DeleteDirectoryRecursivelyFromArchive(ArchiveHandle archi
 
 Result ArchiveManager::CreateFileInArchive(ArchiveHandle archive_handle, const FileSys::Path& path,
                                            u64 file_size, u32 attributes) {
+    if (system.IsRunAheadSpeculating()) {
+        system.NoteRunAheadSpeculationAbort();
+        return ResultSuccess;
+    }
     ArchiveBackend* archive = GetArchive(archive_handle);
     if (archive == nullptr)
         return FileSys::ResultInvalidArchiveHandle;
@@ -181,6 +201,10 @@ Result ArchiveManager::CreateFileInArchive(ArchiveHandle archive_handle, const F
 
 Result ArchiveManager::CreateDirectoryFromArchive(ArchiveHandle archive_handle,
                                                   const FileSys::Path& path, u32 attributes) {
+    if (system.IsRunAheadSpeculating()) {
+        system.NoteRunAheadSpeculationAbort();
+        return ResultSuccess;
+    }
     ArchiveBackend* archive = GetArchive(archive_handle);
     if (archive == nullptr)
         return FileSys::ResultInvalidArchiveHandle;
@@ -192,6 +216,10 @@ Result ArchiveManager::RenameDirectoryBetweenArchives(ArchiveHandle src_archive_
                                                       const FileSys::Path& src_path,
                                                       ArchiveHandle dest_archive_handle,
                                                       const FileSys::Path& dest_path) {
+    if (system.IsRunAheadSpeculating()) {
+        system.NoteRunAheadSpeculationAbort();
+        return ResultSuccess;
+    }
     ArchiveBackend* src_archive = GetArchive(src_archive_handle);
     ArchiveBackend* dest_archive = GetArchive(dest_archive_handle);
     if (src_archive == nullptr || dest_archive == nullptr)
@@ -455,6 +483,18 @@ void ArchiveManager::RegisterSelfNCCH(Loader::AppLoader& app_loader) {
 
     auto* factory = static_cast<FileSys::ArchiveFactory_SelfNCCH*>(itr->second.get());
     factory->Register(app_loader);
+}
+
+void ArchiveManager::CopySelfNCCHStaticDataFrom(const ArchiveManager& other) {
+    auto dst_it = id_code_map.find(ArchiveIdCode::SelfNCCH);
+    auto src_it = other.id_code_map.find(ArchiveIdCode::SelfNCCH);
+    if (dst_it == id_code_map.end() || src_it == other.id_code_map.end() ||
+        !dst_it->second || !src_it->second) {
+        return;
+    }
+    auto* dst = static_cast<FileSys::ArchiveFactory_SelfNCCH*>(dst_it->second.get());
+    const auto* src = static_cast<const FileSys::ArchiveFactory_SelfNCCH*>(src_it->second.get());
+    dst->CopyStaticBlobsFrom(*src);
 }
 
 void ArchiveManager::RegisterArticSaveDataSource(

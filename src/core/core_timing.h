@@ -285,7 +285,10 @@ public:
 
     /// Resets timers, event registry, and clock governor in place (for reusing Timing across
     /// save-state loads without invalidating references held by kept-alive GPU/DSP subsystems).
-    void Reset(std::size_t num_cores, u32 cpu_clock_percentage, s64 override_base_ticks = -1);
+    /// When `keep_event_types` is true (Run-Ahead in-place rollback), preserves registered
+    /// TimingEventType pointers held by kept-alive Kernel/ThreadManager/idle service instances.
+    void Reset(std::size_t num_cores, u32 cpu_clock_percentage, s64 override_base_ticks = -1,
+               bool keep_event_types = false);
 
     /**
      * Returns the event_type identifier. if name is not unique, it will assert.

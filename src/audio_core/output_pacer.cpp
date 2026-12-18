@@ -23,7 +23,23 @@ constexpr double FramesIn(double milliseconds) {
 // The margin: what the queue should still hold at its lowest
 constexpr double MARGIN_START = FramesIn(16.0);
 constexpr double MARGIN_LEAST = FramesIn(10.0);
+/// Minimum queue margin (24 ms) for 1-frame Run-Ahead when audio commits in 16.67 ms frame bursts
+/// instead of 5 ms DSP ticks, leaving headroom above one full VBlank burst plus rollback jitter.
+constexpr double RUN_AHEAD_MARGIN_FLOOR_1F = FramesIn(24.0);
+/// Minimum queue margin (38 ms) for 2-frame Run-Ahead so two speculative frames in flight
+/// (33.3 ms) plus rollback/depth-transition jitter never underrun or drop audio.
+constexpr double RUN_AHEAD_MARGIN_FLOOR_2F = FramesIn(38.0);
 constexpr double MARGIN_MOST = FramesIn(50.0);
+
+constexpr double RunAheadMinMargin(u32 run_ahead_depth) {
+    if (run_ahead_depth >= 2) {
+        return RUN_AHEAD_MARGIN_FLOOR_2F;
+    }
+    if (run_ahead_depth == 1) {
+        return RUN_AHEAD_MARGIN_FLOOR_1F;
+    }
+    return MARGIN_LEAST;
+}
 /// Less than this left counts as having come close to running out
 constexpr double CLOSE_CALL = FramesIn(6.0);
 constexpr double CLOSE_CALL_RAISE = FramesIn(2.0);
@@ -236,7 +252,7 @@ void OutputPacer::UpdateRate(std::size_t waiting, std::size_t num_frames, double
                             static_cast<s64>(margin * 1e6 / native_sample_rate));
 }
 
-void OutputPacer::UpdateMargin(std::size_t left, std::size_t num_frames) {
+void OutputPacer::UpdateMargin(std::size_t left, std::size_t num_frames, u32 run_ahead_depth) {
     recent_left[recent_next] = left;
     recent_next = (recent_next + 1) % recent_left.size();
 
@@ -247,6 +263,11 @@ void OutputPacer::UpdateMargin(std::size_t left, std::size_t num_frames) {
         frames_since_review = 0;
         lowest_since_review = std::numeric_limits<std::size_t>::max();
         return;
+    }
+
+    const double min_margin = RunAheadMinMargin(run_ahead_depth);
+    if (margin < min_margin) {
+        margin = min_margin;
     }
 
     frames_since_raise += num_frames;
@@ -261,8 +282,8 @@ void OutputPacer::UpdateMargin(std::size_t left, std::size_t num_frames) {
     frames_since_review += num_frames;
     if (static_cast<double>(frames_since_review) >= REVIEW_INTERVAL) {
         if (static_cast<double>(frames_since_raise) >= RAISE_HOLD &&
-            static_cast<double>(lowest_since_review) > MARGIN_LEAST + REVIEW_SLACK) {
-            margin = std::max(margin - REVIEW_LOWER, MARGIN_LEAST);
+            static_cast<double>(lowest_since_review) > min_margin + REVIEW_SLACK) {
+            margin = std::max(margin - REVIEW_LOWER, min_margin);
         }
         frames_since_review = 0;
         lowest_since_review = std::numeric_limits<std::size_t>::max();
@@ -270,11 +291,18 @@ void OutputPacer::UpdateMargin(std::size_t left, std::size_t num_frames) {
 }
 
 OutputPacer::Result OutputPacer::Render(OutputFifo& fifo, s16* buffer, std::size_t num_frames,
-                                        double production_speed, Refill refill) {
+                                        double production_speed, Refill refill,
+                                        u32 run_ahead_depth) {
     if (steady != static_cast<bool>(refill)) {
         steady = static_cast<bool>(refill);
         if (steady) {
             margin = STEADY_TARGET;
+        }
+    }
+    if (!steady && run_ahead_depth > 0) {
+        const double floor_margin = RunAheadMinMargin(run_ahead_depth);
+        if (margin < floor_margin) {
+            margin = floor_margin;
         }
     }
     std::size_t waiting = fifo.Size() + (input_end - input_next);
@@ -329,7 +357,7 @@ OutputPacer::Result OutputPacer::Render(OutputFifo& fifo, s16* buffer, std::size
                 frames_waiting += num_frames;
             }
             std::memset(buffer, 0, num_frames * 2 * sizeof(s16));
-            UpdateMargin(waiting, num_frames);
+            UpdateMargin(waiting, num_frames, run_ahead_depth);
             return {num_frames, rate, static_cast<std::size_t>(margin), waiting, 0, 0};
         }
         // The emulation paused for longer than the margin. A short pause is worth covering the
@@ -457,7 +485,7 @@ OutputPacer::Result OutputPacer::Render(OutputFifo& fifo, s16* buffer, std::size
         frames_waiting += silent_frames;
     }
 
-    UpdateMargin(left_in_fifo + (input_end - input_next), num_frames);
+    UpdateMargin(left_in_fifo + (input_end - input_next), num_frames, run_ahead_depth);
     return Result{
         .silent_frames = silent_frames,
         .rate = rate,

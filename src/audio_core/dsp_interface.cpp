@@ -153,6 +153,62 @@ void DspInterface::EnableStretching(bool enable) {
     enable_time_stretching = enable;
 }
 
+void DspInterface::SetSpeculativeAudioCapture(bool enable) {
+    std::scoped_lock lock{production_mutex, csnd_mutex};
+    speculative_audio_capture.store(enable, std::memory_order_release);
+    if (enable && speculative_audio_buckets.empty()) {
+        auto& bucket = speculative_audio_buckets.emplace_back();
+        bucket.reserve(2048);
+    }
+}
+
+void DspInterface::BeginSpeculativeAudioFrame() {
+    std::scoped_lock lock{production_mutex, csnd_mutex};
+    speculative_audio_capture.store(true, std::memory_order_release);
+    auto& bucket = speculative_audio_buckets.emplace_back();
+    bucket.reserve(2048);
+}
+
+void DspInterface::CommitOldestSpeculativeAudio() {
+    std::scoped_lock lock{production_mutex, csnd_mutex};
+    if (speculative_audio_buckets.empty()) {
+        return;
+    }
+    const bool was_capturing = speculative_audio_capture.exchange(false, std::memory_order_acq_rel);
+    auto& oldest = speculative_audio_buckets.front();
+    if (!oldest.empty()) {
+        PushSamples(oldest, false);
+    }
+    speculative_audio_buckets.pop_front();
+    speculative_audio_capture.store(was_capturing, std::memory_order_release);
+}
+
+void DspInterface::CommitSpeculativeAudio() {
+    std::scoped_lock lock{production_mutex, csnd_mutex};
+    speculative_audio_capture.store(false, std::memory_order_release);
+    while (!speculative_audio_buckets.empty()) {
+        auto& bucket = speculative_audio_buckets.front();
+        if (!bucket.empty()) {
+            PushSamples(bucket, false);
+        }
+        speculative_audio_buckets.pop_front();
+    }
+}
+
+void DspInterface::DiscardSpeculativeAudio() {
+    std::scoped_lock lock{production_mutex, csnd_mutex};
+    speculative_audio_capture.store(false, std::memory_order_release);
+    speculative_audio_buckets.clear();
+    csnd_pending.clear();
+}
+
+void DspInterface::SetRunAheadAudioMode(u32 depth) {
+    run_ahead_audio_depth.store(depth, std::memory_order_release);
+    if (depth > 0) {
+        spare_frames.store(0, std::memory_order_relaxed);
+    }
+}
+
 void DspInterface::OutputFrame(StereoFrame16 frame) {
     std::scoped_lock lock{production_mutex};
     OutputFrameLocked(std::move(frame));
@@ -172,7 +228,9 @@ void DspInterface::OutputSample(std::array<s16, 2> sample) {
 
 bool DspInterface::QueueFrameAhead() {
     if ((Common::TraceMarkers::Experiments2() & Common::TraceMarkers::NoAudioAhead) != 0 ||
-        !ahead_allowed.load(std::memory_order_relaxed)) {
+        !ahead_allowed.load(std::memory_order_relaxed) ||
+        run_ahead_audio_depth.load(std::memory_order_acquire) > 0 ||
+        speculative_audio_capture.load(std::memory_order_acquire)) {
         return false;
     }
     // The emulation thread holds this for as long as it takes to mix one frame, so it is worth
@@ -191,6 +249,9 @@ bool DspInterface::QueueFrameAhead() {
 }
 
 bool DspInterface::TakeSpareFrame() {
+    if (run_ahead_audio_depth.load(std::memory_order_acquire) > 0) {
+        return false;
+    }
     u32 spare = spare_frames.load(std::memory_order_relaxed);
     while (spare != 0) {
         if (spare_frames.compare_exchange_weak(spare, spare - 1, std::memory_order_relaxed)) {
@@ -242,6 +303,20 @@ void DspInterface::MixCsnd(std::span<std::array<s16, 2>> samples) {
 }
 
 void DspInterface::PushSamples(std::span<const std::array<s16, 2>> samples, bool ahead) {
+    if (!ahead && speculative_audio_capture.load(std::memory_order_relaxed)) {
+        // Buffer speculative samples in the active frame's bucket until Lazy-Rollback commits or
+        // discards this frame.
+        if (speculative_audio_buckets.empty()) {
+            auto& bucket = speculative_audio_buckets.emplace_back();
+            bucket.reserve(2048);
+        }
+        auto& active_bucket = speculative_audio_buckets.back();
+        constexpr std::size_t MAX_SPECULATIVE_SAMPLES = 16384;
+        if (active_bucket.size() + samples.size() <= MAX_SPECULATIVE_SAMPLES) {
+            active_bucket.insert(active_bucket.end(), samples.begin(), samples.end());
+        }
+        return;
+    }
     if (!sink) {
         return;
     }
@@ -396,8 +471,9 @@ void DspInterface::OutputCallback(s16* buffer, std::size_t num_frames) {
             // held at what the emulation is meant to run at: full speed but for what keeps it
             // in step with the display. Not while it is told to run at another speed: sound
             // that kept its own pace then would hold up a game that waits for it to end.
+            const u32 run_ahead_depth = run_ahead_audio_depth.load(std::memory_order_acquire);
             const bool steady =
-                ahead_allowed.load(std::memory_order_relaxed) &&
+                run_ahead_depth == 0 && ahead_allowed.load(std::memory_order_relaxed) &&
                 Settings::GetFrameLimit() == 100.0 &&
                 (Common::TraceMarkers::Experiments2() & Common::TraceMarkers::NoAudioAhead) == 0;
             const double production_speed =
@@ -408,7 +484,7 @@ void DspInterface::OutputCallback(s16* buffer, std::size_t num_frames) {
             const OutputPacer::Refill refill{steady ? +queue_frame : nullptr, this};
             const OutputPacer::Result result =
                 output_pacer.Render(fifo, buffer + 2 * frames_written, num_frames - frames_written,
-                                    production_speed, refill);
+                                    production_speed, refill, run_ahead_depth);
             paced = true;
             ahead = result.ahead_frames;
             if (result.spare_frames != 0) {

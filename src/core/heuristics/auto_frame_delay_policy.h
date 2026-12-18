@@ -70,6 +70,9 @@ public:
         static constexpr s64 VSYNC_MAX_CPU_PCT = 75;
         /// Max share (%) of a frame period allowed as a VSync-blocked pre-poll delay.
         static constexpr s64 VSYNC_MAX_DELAY_PCT = 70;
+        /// Safety margin (us) subtracted from the target hand-over deadline during pre-present
+        /// alignment so OS timer overshoot never pushes a calm Run-Ahead frame past its deadline.
+        static constexpr s64 HANDOVER_ALIGN_MARGIN_US = 500;
     };
 
     struct Input {
@@ -81,6 +84,10 @@ public:
         s64 max_lag_us{25'000};
         bool vsync_enabled{};
         bool pacing_active{};
+        /// Minimum work budget (us) to reserve ahead of the deadline (e.g. Run-Ahead rollback
+        /// headroom) so bimodal calm/rollback workloads wake up early enough for a rollback
+        /// without missing VSync. Zero when Run-Ahead is inactive.
+        s64 min_work_budget_us{};
     };
 
     struct Decision {
@@ -149,6 +156,9 @@ public:
             predicted_budget_us < last_predicted_us - Thresholds::MAX_BUDGET_DECREASE_US) {
             predicted_budget_us = last_predicted_us - Thresholds::MAX_BUDGET_DECREASE_US;
         }
+        const s64 min_budget_us = std::clamp(in.min_work_budget_us, s64{0},
+                                             std::max(Thresholds::MIN_WORK_BUDGET_US, period_us));
+        predicted_budget_us = std::max(predicted_budget_us, min_budget_us);
 
         if (!deadline_valid) {
             // Anchor the ideal hand-over deadline to the first observed VBlank hand-over.
@@ -184,13 +194,32 @@ public:
         }
 
         last_predicted_us = predicted_budget_us;
+        last_min_work_budget_us = min_budget_us;
+        last_period_us = period_us;
+        last_sleep_us = std::max<s64>(sleep_us, 0);
         last_vsync_delay = vsync_delay_applied;
         return Decision{
-            .sleep_us = std::max<s64>(sleep_us, 0),
+            .sleep_us = last_sleep_us,
             .predicted_work_us = predicted_budget_us,
             .on_schedule = sleep_us > 0,
             .vsync_delay_applied = vsync_delay_applied,
         };
+    }
+
+    /**
+     * When a minimum work budget is active (e.g. Run-Ahead rollback headroom), calm frames finish
+     * several milliseconds earlier than rollback frames. Aligning hand-over to
+     * `deadline_us - HANDOVER_ALIGN_MARGIN_US` keeps consecutive Queue(present) intervals locked
+     * to a constant 16.67 ms phase without adding latency on input-changed rollback frames.
+     */
+    [[nodiscard]] s64 ComputeHandoverAlignUs(s64 now_us, s64 elapsed_work_us = 0) const noexcept {
+        if (!deadline_valid || last_min_work_budget_us <= 0 || last_period_us <= 0) {
+            return 0;
+        }
+        const s64 spent_us = last_sleep_us + std::max<s64>(0, elapsed_work_us);
+        const s64 max_align_us = std::max<s64>(0, last_period_us - spent_us);
+        const s64 target_us = deadline_us - Thresholds::HANDOVER_ALIGN_MARGIN_US;
+        return std::clamp(target_us - now_us, s64{0}, max_align_us);
     }
 
     [[nodiscard]] s64 OverrunBackoffUs() const noexcept {
@@ -211,6 +240,9 @@ public:
         deadline_us = 0;
         deadline_valid = false;
         last_predicted_us = 0;
+        last_min_work_budget_us = 0;
+        last_period_us = 0;
+        last_sleep_us = 0;
         last_vsync_delay = false;
         overrun_backoff_us = 0;
         calm_streak = 0;
@@ -267,6 +299,9 @@ private:
     s64 deadline_us{};
     bool deadline_valid{};
     s64 last_predicted_us{};
+    s64 last_min_work_budget_us{};
+    s64 last_period_us{};
+    s64 last_sleep_us{};
     bool last_vsync_delay{};
     s64 overrun_backoff_us{};
     u32 calm_streak{};

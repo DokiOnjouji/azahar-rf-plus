@@ -9,6 +9,7 @@ import sys
 DEFAULT_PATHS = [
     "src/core/heuristics/auto_frame_delay_policy.h",
     "src/core/heuristics/clock_governor_policy.h",
+    "src/core/heuristics/run_ahead_policy.h",
     "src/core/memory/guard_policy.h",
     "src/core/memory/gpu_guard.h",
     "src/core/memory/late_writes.h",

@@ -41,11 +41,18 @@ SERIALIZE_EXPORT_IMPL(Service::CFG::Module)
 
 namespace Service::CFG {
 
+void Module::MoveConfigStateFrom(Module& other) {
+    cfg_config_file_buffer = other.cfg_config_file_buffer;
+    cfg_system_save_data_archive = std::move(other.cfg_system_save_data_archive);
+}
+
 template <class Archive>
 void Module::serialize(Archive& ar, const unsigned int) {
     DEBUG_SERIALIZATION_POINT;
-    ar & cfg_config_file_buffer;
-    ar & cfg_system_save_data_archive;
+    if (!Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+        ar & cfg_config_file_buffer;
+        ar & cfg_system_save_data_archive;
+    }
     ar & mac_address;
     ar & load_savegame_res.raw;
     ar & preferred_region_code;
@@ -1047,6 +1054,9 @@ void Module::SaveMCUConfig() {
 }
 
 Module::Module(Core::System& system_) : system(system_) {
+    if (Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+        return;
+    }
     load_savegame_res = LoadConfigNANDSaveFile();
     LoadMCUConfig();
     (void)GetMacAddress();

@@ -46,6 +46,7 @@
 #include "core/hw/unique_data.h"
 #include "core/loader/loader.h"
 #include "core/loader/smdh.h"
+#include "core/memory.h"
 #include "core/nus_download.h"
 
 SERIALIZE_EXPORT_IMPL(Service::AM::Module)
@@ -5333,7 +5334,13 @@ void Module::Interface::Sign(Kernel::HLERequestContext& ctx) {
 
 template <class Archive>
 void Module::serialize(Archive& ar, const unsigned int) {
-    std::scoped_lock lock(am_lists_mutex);
+    // None of the serialized fields below touch am_title_list or am_ticket_list. During Run-Ahead
+    // checkpoints, avoid acquiring am_lists_mutex so background title scans after LoadState do not
+    // stall the emulation thread for ~200+ ms.
+    std::unique_lock lock(am_lists_mutex, std::defer_lock);
+    if (!Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+        lock.lock();
+    }
     DEBUG_SERIALIZATION_POINT;
     ar & cia_installing;
     ar & force_old_device_id;
@@ -5885,14 +5892,25 @@ bool Module::IsTitleImportPending(u64 title_id) const {
 }
 
 Module::Module(Core::System& _system) : system(_system) {
-    FileUtil::CreateFullPath(GetTicketDirectory());
-    EnsureDefaultCertificates();
-    bundle_cia_handler = std::make_unique<BundleCIAHandler>();
-    system_updater_mutex = system.Kernel().CreateMutex(false, "AM::SystemUpdaterMutex");
+    if (!Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+        FileUtil::CreateFullPath(GetTicketDirectory());
+        EnsureDefaultCertificates();
+        bundle_cia_handler = std::make_unique<BundleCIAHandler>();
+        system_updater_mutex = system.Kernel().CreateMutex(false, "AM::SystemUpdaterMutex");
+    }
 }
 
 Module::~Module() {
     stop_scan_flag = true;
+}
+
+void Module::CopyTitleCachesFrom(Module& other) {
+    std::scoped_lock lock{am_lists_mutex, other.am_lists_mutex};
+    am_title_list = other.am_title_list;
+    am_ticket_list = other.am_ticket_list;
+    if (other.bundle_cia_handler) {
+        bundle_cia_handler = std::move(other.bundle_cia_handler);
+    }
 }
 
 std::shared_ptr<Module> GetModule(Core::System& system) {

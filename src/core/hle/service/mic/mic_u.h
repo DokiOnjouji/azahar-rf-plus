@@ -21,6 +21,10 @@ public:
 
     void ReloadMic();
 
+    /// Transfers the live host AudioCore::Input stream from a previous MIC_U instance so
+    /// Run-Ahead rollbacks do not tear down and reopen the OS microphone stream (~200 ms stall).
+    void MoveMicFrom(MIC_U& other);
+
 private:
     /**
      * MIC::MapSharedMem service function

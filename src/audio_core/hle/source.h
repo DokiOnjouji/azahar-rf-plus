@@ -8,6 +8,7 @@
 #include <utility>
 #include <vector>
 #include <boost/serialization/array.hpp>
+#include <boost/serialization/binary_object.hpp>
 #include <boost/serialization/deque.hpp>
 #include <boost/serialization/priority_queue.hpp>
 #include <boost/serialization/vector.hpp>
@@ -18,6 +19,7 @@
 #include "audio_core/hle/filter.h"
 #include "audio_core/interpolate.h"
 #include "common/common_types.h"
+#include "core/memory.h"
 
 namespace Memory {
 class MemorySystem;
@@ -226,6 +228,58 @@ private:
     private:
         template <class Archive>
         void serialize(Archive& ar, const unsigned int) {
+            if (Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+                const bool was_idle = !enabled && input_queue.empty() && current_buffer.empty();
+                bool idle = was_idle;
+                ar & idle;
+                if (idle) {
+                    if constexpr (Archive::is_loading::value) {
+                        if (!was_idle) {
+                            *this = SourceState{};
+                        }
+                    }
+                    return;
+                }
+                ar & enabled;
+                ar & sync_count;
+                ar& boost::serialization::make_binary_object(gain.data(), sizeof(gain));
+                ar& boost::serialization::make_binary_object(gain_ramp_start.data(),
+                                                             sizeof(gain_ramp_start));
+                ar& boost::serialization::make_binary_object(gain_ramp_active.data(),
+                                                             sizeof(gain_ramp_active));
+                ar & input_queue;
+                ar & mono_or_stereo;
+                ar & format;
+                ar & current_sample_number;
+                ar & current_buffer_physical_address;
+                ar & current_buffer_length;
+                ar & current_buffer_mono_or_stereo;
+                ar & current_buffer_format;
+                ar & current_buffer_is_looping;
+                thread_local std::vector<std::array<s16, 2>> flat_buf;
+                u32 count = static_cast<u32>(current_buffer.size());
+                ar & count;
+                if (count > 0) {
+                    flat_buf.resize(count);
+                    if constexpr (Archive::is_saving::value) {
+                        std::copy(current_buffer.begin(), current_buffer.end(), flat_buf.begin());
+                    }
+                    ar& boost::serialization::make_binary_object(
+                        flat_buf.data(), static_cast<std::size_t>(count) * sizeof(flat_buf[0]));
+                    if constexpr (Archive::is_loading::value) {
+                        current_buffer.assign(flat_buf.begin(), flat_buf.end());
+                    }
+                } else if constexpr (Archive::is_loading::value) {
+                    current_buffer.clear();
+                }
+                ar & buffer_update;
+                ar & current_buffer_id;
+                ar& boost::serialization::make_binary_object(adpcm_coeffs.data(),
+                                                             sizeof(adpcm_coeffs));
+                ar & rate_multiplier;
+                ar & interpolation_mode;
+                return;
+            }
             ar & enabled;
             ar & sync_count;
             ar & gain;
@@ -282,9 +336,18 @@ private:
     template <class Archive>
     void serialize(Archive& ar, const unsigned int) {
         ar & state;
-        ar & backup_state;
-        ar & current_frame;
-        ar & backup_frame;
+        if (Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+            if (state.enabled) {
+                ar& boost::serialization::make_binary_object(current_frame.data(),
+                                                             sizeof(current_frame));
+            } else if constexpr (Archive::is_loading::value) {
+                current_frame = {};
+            }
+        } else {
+            ar & backup_state;
+            ar & current_frame;
+            ar & backup_frame;
+        }
     }
     friend class boost::serialization::access;
 };

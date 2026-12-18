@@ -45,8 +45,10 @@
 #include "core/memory/gpu_guard.h"
 #include "core/memory/gpu_wait_reason.h"
 #include "core/memory/late_writes.h"
+#include "core/heuristics/run_ahead_policy.h"
 #include "core/memory/page_address.h"
 #include "core/memory/write_counts.h"
+#include "core/run_ahead_ram.h"
 #include "video_core/gpu.h"
 #include "video_core/renderer_base.h"
 
@@ -70,6 +72,9 @@ namespace {
 /// The emulated system's memory when host MMU access is in use: one shared piece that page
 /// tables show in their views. Set for as long as the MemorySystem that owns it lives.
 Common::SharedBacking* host_backing = nullptr;
+
+/// Thread-local pointer to the MemorySystem currently running a lightweight Run-Ahead checkpoint.
+thread_local MemorySystem* tls_run_ahead_checkpoint_memory = nullptr;
 
 /// Where the four memories of the emulated system are in it
 constexpr std::size_t BACKING_FCRAM = 0;
@@ -271,6 +276,20 @@ void PageTable::Pointers::ApplyToView(std::size_t first, std::size_t count, bool
     WalkRuns(
         first, count,
         [this](std::size_t offset, std::size_t backing_offset, std::size_t length, bool writable) {
+            if (writable && host_view_backing != nullptr) {
+                if (auto* const ra = Core::RunAheadRamDelta::ActiveFaultInstance(); ra != nullptr)
+                    [[unlikely]] {
+                    if (ra->IsTracking()) {
+                        // Remapping a page writable (e.g. after RasterizerCache un-marks a surface)
+                        // replaces our PROT_READ guard on AddressSpaceView; snapshot its pre-write
+                        // bytes now so subsequent fastmem stores never bypass the undo log.
+                        ra->RecordWritePtr(host_view_backing->Data() + backing_offset, length);
+                    }
+                    // Ensure newly writable ranges are tracked in mapped_runs and re-armed on the
+                    // next speculative frame even if they were unmapped/cached when first armed.
+                    ra->NoteViewMappedWritable(host_view->Base(), offset, length);
+                }
+            }
             host_view->Map(offset, backing_offset, length, writable);
             if (mirror) [[unlikely]] {
                 mirror->Map(offset, backing_offset, length, writable);
@@ -1064,6 +1083,7 @@ public:
                                                  FlushMode::Invalidate);
                     page = GetPointerForRasterizerCache(current_vaddr & ~CITRA_PAGE_MASK).GetPtr();
                 }
+                RecordRunAheadPtr(page + page_offset, copy_amount);
                 std::memcpy(page + page_offset, src_buffer, copy_amount);
                 break;
             }
@@ -1073,6 +1093,7 @@ public:
                            "Missing memory for watchpoint page");
 
                 u8* dest_ptr = it->second.memory.GetPtr() + page_offset;
+                RecordRunAheadPtr(dest_ptr, copy_amount);
                 std::memcpy(dest_ptr, src_buffer, copy_amount);
                 break;
             }
@@ -1082,7 +1103,9 @@ public:
                     RasterizerFlushVirtualRegion(current_vaddr, static_cast<u32>(copy_amount),
                                                  FlushMode::Invalidate);
                 }
-                std::memcpy(RasterizerCachePointer(current_vaddr), src_buffer, copy_amount);
+                u8* dest_ptr = RasterizerCachePointer(current_vaddr);
+                RecordRunAheadPtr(dest_ptr, copy_amount);
+                std::memcpy(dest_ptr, src_buffer, copy_amount);
                 break;
             }
             default:
@@ -1229,10 +1252,62 @@ public:
         }
     }
 
+    Core::RunAheadRamDelta* run_ahead_ram = nullptr;
+    bool run_ahead_checkpoint_mode = false;
+
+    void RecordRunAheadPtr(const void* ptr, std::size_t size) const {
+        if (run_ahead_ram != nullptr) [[unlikely]] {
+            run_ahead_ram->RecordWritePtr(ptr, size);
+        }
+    }
+
+    void RecordRunAheadPAddr(PAddr addr, u32 size) const {
+        if (run_ahead_ram != nullptr) [[unlikely]] {
+            run_ahead_ram->RecordWritePAddr(addr, size);
+        }
+    }
+
+    u32 GetPreservedPageTableIndex(const std::shared_ptr<PageTable>& pt) const {
+        if (!pt) {
+            return std::numeric_limits<u32>::max();
+        }
+        for (std::size_t i = 0; i < page_table_list.size(); ++i) {
+            if (page_table_list[i] == pt) {
+                return static_cast<u32>(i);
+            }
+        }
+        return std::numeric_limits<u32>::max();
+    }
+
+    std::shared_ptr<PageTable> GetPreservedPageTable(u32 index) const {
+        if (index < page_table_list.size()) {
+            return page_table_list[index];
+        }
+        return nullptr;
+    }
+
 private:
     friend class boost::serialization::access;
     template <class Archive>
     void serialize(Archive& ar, const unsigned int file_version) {
+        if (run_ahead_checkpoint_mode) {
+            // Fast Run-Ahead checkpoint: guest RAM bytes are tracked by RunAheadRamDelta and
+            // page tables + cache_marker stay live in place (VMA remaps abort speculation).
+            u32 current_pt_idx = 0;
+            if constexpr (Archive::is_saving::value) {
+                current_pt_idx = GetPreservedPageTableIndex(current_page_table);
+            }
+            ar & current_pt_idx;
+            if constexpr (Archive::is_loading::value) {
+                current_page_table = GetPreservedPageTable(current_pt_idx);
+            }
+            ar & fcram_mem;
+            ar & vram_mem;
+            ar & n3ds_extra_ram_mem;
+            ar & dsp_mem;
+            ar & plugin_fb_address;
+            return;
+        }
         bool save_n3ds_ram = Settings::values.is_new_3ds.GetValue();
         ar & save_n3ds_ram;
         ar& boost::serialization::make_binary_object(vram.get(), Memory::VRAM_SIZE);
@@ -1737,6 +1812,7 @@ void MemorySystem::Write(const std::shared_ptr<PageTable>& page_table, const VAd
                 std::array<u8, sizeof(T)> bytes;
                 std::memcpy(bytes.data(), &data, sizeof(T));
                 const std::size_t first = CITRA_PAGE_SIZE - offset;
+                impl->RecordRunAheadPtr(&page_pointer[offset], first);
                 std::memcpy(&page_pointer[offset], bytes.data(), first);
                 for (std::size_t i = first; i < sizeof(T); ++i) {
                     Write<u8>(page_table, vaddr + static_cast<VAddr>(i), bytes[i]);
@@ -1745,6 +1821,7 @@ void MemorySystem::Write(const std::shared_ptr<PageTable>& page_table, const VAd
             }
         }
         // NOTE: Avoid adding any extra logic to this fast-path block
+        impl->RecordRunAheadPtr(&page_pointer[offset], sizeof(T));
         std::memcpy(&page_pointer[offset], &data, sizeof(T));
         return;
     }
@@ -1805,7 +1882,9 @@ void MemorySystem::Write(const std::shared_ptr<PageTable>& page_table, const VAd
     }
     [[likely]] case PageType::RasterizerCachedMemory: {
         RasterizerFlushVirtualRegion(vaddr, sizeof(T), FlushMode::Invalidate);
-        std::memcpy(impl->RasterizerCachePointer(vaddr), &data, sizeof(T));
+        u8* dest = impl->RasterizerCachePointer(vaddr);
+        impl->RecordRunAheadPtr(dest, sizeof(T));
+        std::memcpy(dest, &data, sizeof(T));
         break;
     }
     case PageType::RasterizerCachedMemoryWatchpoint: {
@@ -1833,6 +1912,7 @@ bool MemorySystem::WriteExclusive(const VAddr vaddr, const T data, const T expec
     u8* page_pointer = impl->current_page_table->pointers[vaddr >> CITRA_PAGE_BITS];
 
     if (page_pointer) {
+        impl->RecordRunAheadPtr(&page_pointer[vaddr & CITRA_PAGE_MASK], sizeof(T));
         const auto volatile_pointer =
             reinterpret_cast<volatile T*>(&page_pointer[vaddr & CITRA_PAGE_MASK]);
         return Common::AtomicCompareAndSwap(volatile_pointer, data, expected);
@@ -1869,8 +1949,9 @@ bool MemorySystem::WriteExclusive(const VAddr vaddr, const T data, const T expec
     }
     [[likely]] case PageType::RasterizerCachedMemory: {
         RasterizerFlushVirtualRegion(vaddr, sizeof(T), FlushMode::Invalidate);
-        const auto volatile_pointer =
-            reinterpret_cast<volatile T*>(impl->RasterizerCachePointer(vaddr));
+        u8* dest = impl->RasterizerCachePointer(vaddr);
+        impl->RecordRunAheadPtr(dest, sizeof(T));
+        const auto volatile_pointer = reinterpret_cast<volatile T*>(dest);
         return Common::AtomicCompareAndSwap(volatile_pointer, data, expected);
     }
     case PageType::RasterizerCachedMemoryWatchpoint: {
@@ -2236,6 +2317,7 @@ u32 MemorySystem::CpuWriteCount(PAddr addr, u32 size) const {
 }
 
 void MemorySystem::NoteGpuWritten(PAddr addr, u32 size) {
+    RecordRunAheadWritePAddr(addr, size);
     impl->write_counts.NoteGpuWritten(addr, size);
     impl->gpu_guard.NoteGpuWritten(addr, size);
 }
@@ -2359,6 +2441,7 @@ void MemorySystem::InvalidatePhysicalRegion(PAddr addr, u32 size) {
     if (size == 0 || !impl->system.IsPoweredOn()) {
         return;
     }
+    impl->RecordRunAheadPAddr(addr, size);
     const auto flush_range = [this](VAddr vaddr, u32 len) {
         const u64 last = u64{vaddr} + len - 1;
         bool any_marked = false;
@@ -2617,6 +2700,7 @@ void MemorySystem::ZeroBlock(const Kernel::Process& process, const VAddr dest_ad
                                              FlushMode::Invalidate);
                 page = GetPointerForRasterizerCache(current_vaddr & ~CITRA_PAGE_MASK).GetPtr();
             }
+            impl->RecordRunAheadPtr(page + page_offset, copy_amount);
             std::memset(page + page_offset, 0, copy_amount);
             break;
         }
@@ -2626,6 +2710,7 @@ void MemorySystem::ZeroBlock(const Kernel::Process& process, const VAddr dest_ad
                        "Missing memory for watchpoint page");
 
             u8* dest_ptr = it->second.memory.GetPtr() + page_offset;
+            impl->RecordRunAheadPtr(dest_ptr, copy_amount);
             std::memset(dest_ptr, 0, copy_amount);
             break;
         }
@@ -2633,7 +2718,9 @@ void MemorySystem::ZeroBlock(const Kernel::Process& process, const VAddr dest_ad
         case PageType::RasterizerCachedMemoryWatchpoint: {
             RasterizerFlushVirtualRegion(current_vaddr, static_cast<u32>(copy_amount),
                                          FlushMode::Invalidate);
-            std::memset(GetPointerForRasterizerCache(current_vaddr), 0, copy_amount);
+            u8* dest_ptr = GetPointerForRasterizerCache(current_vaddr).GetPtr();
+            impl->RecordRunAheadPtr(dest_ptr, copy_amount);
+            std::memset(dest_ptr, 0, copy_amount);
             break;
         }
         default:
@@ -2739,6 +2826,89 @@ MemoryRef MemorySystem::GetFCRAMRef(std::size_t offset) const {
 u8* MemorySystem::GetDspMemory(std::size_t offset) const {
     ASSERT(offset <= Memory::DSP_RAM_SIZE);
     return impl->dsp_ram.get() + offset;
+}
+
+void MemorySystem::SetRunAheadRamDelta(Core::RunAheadRamDelta* delta) {
+    impl->run_ahead_ram = delta;
+}
+
+Core::RunAheadRamDelta* MemorySystem::GetRunAheadRamDelta() const {
+    return impl->run_ahead_ram;
+}
+
+void MemorySystem::ConfigureRunAheadRamDelta(Core::RunAheadRamDelta& delta) const {
+    const bool is_n3ds = Settings::values.is_new_3ds.GetValue();
+    std::vector<Core::RunAheadRamDelta::Region> regions;
+    regions.push_back({impl->fcram.get(),
+                       is_n3ds ? Memory::FCRAM_N3DS_SIZE : Memory::FCRAM_SIZE,
+                       Memory::FCRAM_PADDR, true, false});
+    regions.push_back({impl->vram.get(), Memory::VRAM_SIZE, Memory::VRAM_PADDR, true, false});
+    if (is_n3ds) {
+        regions.push_back(
+            {impl->n3ds_extra_ram.get(), Memory::N3DS_EXTRA_RAM_SIZE, 0u, false, false});
+    }
+    // DSP RAM (512 KiB) is always pre-copied upfront so raw DSP HLE pointers never miss.
+    regions.push_back({impl->dsp_ram.get(), Memory::DSP_RAM_SIZE, 0u, false, true});
+    delta.Configure(regions, Core::RunAheadPolicy::Thresholds::MAX_DIRTY_PAGES,
+                    Core::RunAheadPolicy::Thresholds::MAX_HOT_PAGES);
+}
+
+void MemorySystem::UpdateRunAheadFaultView(Core::RunAheadRamDelta& delta) const {
+    if (!impl->current_page_table) {
+        delta.SetFaultView({});
+        return;
+    }
+    u8* const view_base = impl->current_page_table->pointers.HostView();
+    if (view_base == nullptr) {
+        delta.SetFaultView({});
+        return;
+    }
+    delta.SetFaultView(Core::RunAheadRamDelta::FaultView{
+        .view_base = view_base,
+        .view_size = HOST_VIEW_SIZE,
+        .page_ptrs = impl->current_page_table->GetPointerArray().data(),
+    });
+}
+
+void MemorySystem::RecordRunAheadWritePtr(const void* ptr, std::size_t size) const {
+    impl->RecordRunAheadPtr(ptr, size);
+}
+
+void MemorySystem::RecordRunAheadWritePAddr(PAddr addr, u32 size) const {
+    impl->RecordRunAheadPAddr(addr, size);
+}
+
+void MemorySystem::SetRunAheadCheckpointMode(bool active) {
+    impl->run_ahead_checkpoint_mode = active;
+    tls_run_ahead_checkpoint_memory = active ? this : nullptr;
+}
+
+bool MemorySystem::IsRunAheadCheckpointMode() const {
+    return impl->run_ahead_checkpoint_mode;
+}
+
+u32 MemorySystem::GetPreservedPageTableIndex(const std::shared_ptr<PageTable>& pt) const {
+    return impl->GetPreservedPageTableIndex(pt);
+}
+
+std::shared_ptr<PageTable> MemorySystem::GetPreservedPageTable(u32 index) const {
+    return impl->GetPreservedPageTable(index);
+}
+
+bool MemorySystem::ActiveRunAheadCheckpointMode() {
+    return tls_run_ahead_checkpoint_memory != nullptr;
+}
+
+u32 MemorySystem::ActivePreservedPageTableIndex(const std::shared_ptr<PageTable>& pt) {
+    return tls_run_ahead_checkpoint_memory
+               ? tls_run_ahead_checkpoint_memory->GetPreservedPageTableIndex(pt)
+               : std::numeric_limits<u32>::max();
+}
+
+std::shared_ptr<PageTable> MemorySystem::ActivePreservedPageTable(u32 index) {
+    return tls_run_ahead_checkpoint_memory
+               ? tls_run_ahead_checkpoint_memory->GetPreservedPageTable(index)
+               : nullptr;
 }
 
 } // namespace Memory

@@ -91,6 +91,7 @@ u32 GSP_GPU::GetUnusedThreadId() const {
 
 CommandBuffer* GSP_GPU::GetCommandBuffer(u32 thread_id) {
     auto* ptr = shared_memory->GetPointer(0x800 + (thread_id * sizeof(CommandBuffer)));
+    system.Memory().RecordRunAheadWritePtr(ptr, sizeof(CommandBuffer));
     return reinterpret_cast<CommandBuffer*>(ptr);
 }
 
@@ -122,11 +123,14 @@ std::pair<bool, FrameBufferInfo*> GSP_GPU::GetFrameBufferInfo(u32 thread_id, u32
 
 FrameBufferUpdate* GSP_GPU::GetFrameBufferUpdate(u32 thread_id, u32 screen_index) {
     const u32 offset = 0x200 + (2 * thread_id + screen_index) * sizeof(FrameBufferUpdate);
-    return reinterpret_cast<FrameBufferUpdate*>(shared_memory->GetPointer(offset));
+    auto* ptr = shared_memory->GetPointer(offset);
+    system.Memory().RecordRunAheadWritePtr(ptr, sizeof(FrameBufferUpdate));
+    return reinterpret_cast<FrameBufferUpdate*>(ptr);
 }
 
 InterruptRelayQueue* GSP_GPU::GetInterruptRelayQueue(u32 thread_id) {
     u8* ptr = shared_memory->GetPointer(sizeof(InterruptRelayQueue) * thread_id);
+    system.Memory().RecordRunAheadWritePtr(ptr, sizeof(InterruptRelayQueue));
     return reinterpret_cast<InterruptRelayQueue*>(ptr);
 }
 
@@ -1540,6 +1544,13 @@ void VramBackupHandler::RestoreVRAMWithState(State state) {
 
 void VramBackupHandler::SaveVRAMBank(size_t bank_id) {
     ASSERT(bank_id < BANK_COUNT);
+    if (system.IsRunAheadSpeculating()) {
+        system.NoteRunAheadSpeculationAbort();
+        return;
+    }
+    if (vram_backup[bank_id].size() != VRAM_BACKUP_BANK_SIZE) {
+        vram_backup[bank_id].resize(VRAM_BACKUP_BANK_SIZE);
+    }
 
     VAddr bank_vaddr = Memory::VRAM_VADDR + bank_id * VRAM_BACKUP_BANK_SIZE;
 
@@ -1552,6 +1563,13 @@ void VramBackupHandler::SaveVRAMBank(size_t bank_id) {
 
 void VramBackupHandler::RestoreVRAMBank(size_t bank_id) {
     ASSERT(bank_id < BANK_COUNT);
+    if (system.IsRunAheadSpeculating()) {
+        system.NoteRunAheadSpeculationAbort();
+        return;
+    }
+    if (vram_backup[bank_id].size() != VRAM_BACKUP_BANK_SIZE) {
+        vram_backup[bank_id].resize(VRAM_BACKUP_BANK_SIZE);
+    }
 
     VAddr bank_vaddr = Memory::VRAM_VADDR + bank_id * VRAM_BACKUP_BANK_SIZE;
     Memory::GuestWrite write{system.Memory(), bank_vaddr, VRAM_BACKUP_BANK_SIZE};

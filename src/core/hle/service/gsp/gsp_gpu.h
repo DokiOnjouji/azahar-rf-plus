@@ -131,8 +131,10 @@ private:
 class VramBackupHandler {
 public:
     VramBackupHandler() : system(Core::Global<Core::System>()) {
-        for (auto& v : vram_backup) {
-            v.resize(VRAM_BACKUP_BANK_SIZE);
+        if (!Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+            for (auto& v : vram_backup) {
+                v.resize(VRAM_BACKUP_BANK_SIZE);
+            }
         }
     }
 
@@ -181,8 +183,10 @@ private:
 
     template <class Archive>
     void serialize(Archive& ar, const unsigned int) {
-        for (size_t i = 0; i < BANK_COUNT; i++) {
-            ar& vram_backup[i];
+        if (!Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+            for (size_t i = 0; i < BANK_COUNT; i++) {
+                ar& vram_backup[i];
+            }
         }
 
         ar & curr_state;
@@ -634,6 +638,37 @@ private:
 
         template <class Archive>
         void serialize(Archive& ar, const unsigned int) {
+            if (Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+                if constexpr (Archive::is_saving::value) {
+                    u16 count = 0;
+                    for (std::size_t i = 0; i < array_size; ++i) {
+                        if (elements[i].first != InterruptId::COUNT) {
+                            ++count;
+                        }
+                    }
+                    ar << count;
+                    for (std::size_t i = 0; i < array_size; ++i) {
+                        if (elements[i].first != InterruptId::COUNT) {
+                            const u16 idx = static_cast<u16>(i);
+                            ar << idx << elements[i].first << elements[i].second;
+                        }
+                    }
+                } else {
+                    for (auto& elem : elements) {
+                        elem.first = InterruptId::COUNT;
+                        elem.second = 0;
+                    }
+                    u16 count = 0;
+                    ar >> count;
+                    for (u16 k = 0; k < count; ++k) {
+                        u16 idx = 0;
+                        ar >> idx;
+                        ar >> elements[idx].first >> elements[idx].second;
+                    }
+                }
+                ar & head;
+                return;
+            }
             ar & elements;
             ar & head;
         }

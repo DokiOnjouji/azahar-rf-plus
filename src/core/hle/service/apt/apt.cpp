@@ -1571,6 +1571,9 @@ std::shared_ptr<Module> Module::APTInterface::GetModule() const {
 }
 
 Module::Module(Core::System& system) : system(system) {
+    if (Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+        return;
+    }
     applet_manager = std::make_shared<AppletManager>(system);
 
     using Kernel::MemoryPermission;

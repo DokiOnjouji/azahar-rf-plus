@@ -27,6 +27,7 @@
 #include "common/settings.h"
 #include "core/core.h"
 #include "core/core_timing.h"
+#include "core/memory.h"
 
 using InterruptType = Service::DSP::InterruptType;
 
@@ -164,8 +165,10 @@ private:
 
     template <class Archive>
     void serialize(Archive& ar, const unsigned int) {
-        ar& boost::serialization::make_binary_object(backup_dsp_memory.raw_memory.data(),
-                                                     backup_dsp_memory.raw_memory.size());
+        if (!Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+            ar& boost::serialization::make_binary_object(backup_dsp_memory.raw_memory.data(),
+                                                         backup_dsp_memory.raw_memory.size());
+        }
         ar & dsp_state;
         ar & pipe_data;
         ar & sleep_pending;

@@ -93,7 +93,8 @@ void File::Read(Kernel::HLERequestContext& ctx) {
                   offset, length, backend->GetSize());
     }
 
-    const bool allows_cache_reads = backend->AllowsCachedReads();
+    const bool allows_cache_reads =
+        backend->AllowsCachedReads() && !Core::System::GetInstance().IsRunAheadSpeculating();
 #ifdef CITRA_ENABLE_TRACE_MARKERS
     if (Kernel::WaitTrace::PointsArmed()) {
         Kernel::WaitTrace::NotePoint(
@@ -257,6 +258,16 @@ void File::Write(Kernel::HLERequestContext& ctx) {
         rb.PushMappedBuffer(buffer);
         return;
     }
+
+    // Never allow speculative Run-Ahead frames to mutate real storage/save files: abort
+    // speculation so the engine rolls back and performs the true write on the canonical frame.
+    if (Core::System::GetInstance().IsRunAheadSpeculating()) {
+        Core::System::GetInstance().NoteRunAheadSpeculationAbort();
+        rb.Push(ResultSuccess);
+        rb.Push<u32>(length);
+        rb.PushMappedBuffer(buffer);
+        return;
+    }
     bool flush = (flags & 0xFF) != 0, update_timestamp = (flags & 0xFF00) != 0;
 
     // Do not use asynchronous fs operations here for the same reason as File::Read.
@@ -345,6 +356,13 @@ void File::SetSize(Kernel::HLERequestContext& ctx) {
     if (file->subfile) {
         IPC::RequestBuilder rb = rp.MakeBuilder(1, 0);
         rb.Push(FileSys::ResultUnsupportedOpenFlags);
+        return;
+    }
+
+    if (Core::System::GetInstance().IsRunAheadSpeculating()) {
+        Core::System::GetInstance().NoteRunAheadSpeculationAbort();
+        IPC::RequestBuilder rb = rp.MakeBuilder(1, 0);
+        rb.Push(ResultSuccess);
         return;
     }
 

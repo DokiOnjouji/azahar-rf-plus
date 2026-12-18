@@ -16,10 +16,12 @@
 #include "common/vector_math.h"
 #include "core/arm/arm_interface.h"
 #include "core/cheats/cheats.h"
+#include "core/heuristics/run_ahead_policy.h"
 #include "core/hle/service/apt/applet_manager.h"
 #include "core/hle/service/plgldr/plgldr.h"
 #include "core/movie.h"
 #include "core/perf_stats.h"
+#include "core/run_ahead_ram.h"
 
 namespace Frontend {
 class EmuWindow;
@@ -505,6 +507,17 @@ public:
         return core_loop_thread_id;
     }
 
+    /// Called by GPU::VBlankCallback at the end of each emulated VBlank period.
+    void NoteRunAheadFrameBoundary();
+
+    /// True while executing a speculative Run-Ahead frame (side effects like disk writes or
+    /// VMA remaps must defer/abort speculation rather than committing irreversible state).
+    bool IsRunAheadSpeculating() const;
+
+    /// Marks the active speculative Run-Ahead frame as aborted so the frame boundary forces a
+    /// clean rollback and canonical re-execution.
+    void NoteRunAheadSpeculationAbort();
+
 private:
     /**
      * Initialize the emulated system.
@@ -648,6 +661,53 @@ private:
     int override_gdb_port = -1;
 
     std::thread::id core_loop_thread_id{};
+
+    // --- Lazy-Rollback Delta Run-Ahead state ---
+    enum class RunAheadPhase : u8 {
+        Idle,
+        RunningCanonicalThenSpec,
+        PrimingSpeculative,
+        RunningSpeculative,
+    };
+
+    bool IsRunAheadEligible() const;
+    void StepRunAheadAtBoundary();
+    bool BeginRunAheadSpeculativeStep(bool suppress_present);
+    bool CaptureRunAheadCheckpoint();
+    bool RestoreRunAheadCheckpoint();
+    void DisengageRunAhead();
+    void LogRunAheadTelemetryIfDue();
+
+    RunAheadPolicy run_ahead_policy;
+    RunAheadRamDelta run_ahead_ram;
+    RunAheadPhase run_ahead_phase{RunAheadPhase::Idle};
+    u32 run_ahead_target_depth{0};
+    u32 run_ahead_remaining_prime{0};
+    RunAheadPolicy::InputSnapshot run_ahead_frozen_input{};
+    std::array<std::vector<u8>, RunAheadRamDelta::MAX_SLOTS> run_ahead_checkpoint_ring;
+    u32 run_ahead_ckpt_ring_head{0};
+    u32 run_ahead_ckpt_ring_count{0};
+    std::size_t run_ahead_last_ckpt_bytes{0};
+    std::vector<RunAheadRamDelta::RestoredPage> run_ahead_restored_pages;
+    bool run_ahead_boundary_pending{false};
+    std::atomic<bool> run_ahead_speculation_aborted{false};
+    bool run_ahead_ram_configured{false};
+    u64 run_ahead_last_ckpt_us{0};
+    u64 run_ahead_last_rb_us{0};
+    u64 run_ahead_ckpt_us_sum{0};
+    u64 run_ahead_ckpt_count{0};
+    u64 run_ahead_rb_us_sum{0};
+    u64 run_ahead_rb_count{0};
+    u64 run_ahead_dirty_pages_sum{0};
+    u64 run_ahead_faults_sum{0};
+    u64 run_ahead_telemetry_active_steps{0};
+    u64 run_ahead_telemetry_frames{0};
+    // Per-phase Run-Ahead profiling sums:
+    // ckpt: [0]=gpu_wait [1]=timing_cpu [2]=sm [3]=am [4]=dsp [5]=mem_kern [6]=gpu [7]=ram_begin
+    // rb:   [0]=ram_rb [1]=gpu_inv [2]=prep [3]=timing_cpu [4]=sm [5]=am [6]=dsp [7]=mem_kern_gpu
+    std::array<u64, 8> run_ahead_ckpt_parts_us{};
+    std::array<u64, 6> run_ahead_ckpt_parts_bytes{};
+    std::array<u64, 8> run_ahead_rb_parts_us{};
 
     friend class boost::serialization::access;
     template <typename Archive>

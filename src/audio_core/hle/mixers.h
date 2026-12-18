@@ -6,9 +6,11 @@
 
 #include <array>
 #include <boost/serialization/array.hpp>
+#include <boost/serialization/binary_object.hpp>
 #include "audio_core/audio_types.h"
 #include "audio_core/hle/effects.h"
 #include "audio_core/hle/shared_memory.h"
+#include "core/memory.h"
 
 namespace AudioCore::HLE {
 
@@ -61,6 +63,17 @@ private:
 
         template <class Archive>
         void serialize(Archive& ar, const unsigned int) {
+            if (Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+                ar& boost::serialization::make_binary_object(intermediate_mixer_volume.data(),
+                                                             sizeof(intermediate_mixer_volume));
+                ar& boost::serialization::make_binary_object(aux_bus_enable.data(),
+                                                             sizeof(aux_bus_enable));
+                ar& boost::serialization::make_binary_object(intermediate_mix_buffer.data(),
+                                                             sizeof(intermediate_mix_buffer));
+                ar & delay_effect;
+                ar & output_format;
+                return;
+            }
             ar & intermediate_mixer_volume;
             ar & aux_bus_enable;
             ar & intermediate_mix_buffer;
@@ -95,6 +108,12 @@ private:
 
     template <class Archive>
     void serialize(Archive& ar, const unsigned int) {
+        if (Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+            ar& boost::serialization::make_binary_object(current_frame.data(),
+                                                         sizeof(current_frame));
+            ar & state;
+            return;
+        }
         ar & current_frame;
         ar & backup_frame;
         ar & state;

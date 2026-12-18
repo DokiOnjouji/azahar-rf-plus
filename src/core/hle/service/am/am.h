@@ -1252,6 +1252,10 @@ public:
      */
     void ScanForAllTitles();
 
+    /// Transfers cached title/ticket lists and bundle handler from a previous AM instance so
+    /// Run-Ahead rollbacks do not re-scan host storage or spawn background scan threads.
+    void CopyTitleCachesFrom(Module& other);
+
 private:
     void ScanForTickets();
 

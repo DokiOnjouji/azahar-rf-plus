@@ -109,6 +109,25 @@ public:
     /// Enable/Disable audio stretching.
     void EnableStretching(bool enable);
 
+    /// Controls Run-Ahead speculative audio capture: when enabled, generated audio frames are
+    /// buffered locally instead of being pushed to the host sink, and audio-thread lookahead
+    /// mixing is suspended so the speculative state can be rolled back cleanly.
+    void SetSpeculativeAudioCapture(bool enable);
+    /// Starts a new speculative audio bucket for the upcoming speculative frame (supports N-frame
+    /// run-ahead by keeping N independent per-frame audio buckets in FIFO order).
+    void BeginSpeculativeAudioFrame();
+    /// Flushes only the oldest speculative audio bucket to the host sink while keeping newer
+    /// buckets buffered (called on steady-state Lazy-Rollback commit).
+    void CommitOldestSpeculativeAudio();
+    /// Flushes all buffered speculative audio buckets to the host sink and exits capture mode
+    /// (called when disengaging Run-Ahead cleanly).
+    void CommitSpeculativeAudio();
+    /// Discards all buffered speculative audio buckets without outputting them (called on rollback).
+    void DiscardSpeculativeAudio();
+    /// Controls Run-Ahead audio pacing mode (0 = off, 1..2 = active depth): suspends audio-thread
+    /// MixFrameAhead and scales OutputPacer's margin floor to absorb frame-commit bursts cleanly.
+    void SetRunAheadAudioMode(u32 depth);
+
     /**
      * Adds one frame of CSND output. On hardware CSND and the DSP reach the codec chip on separate
      * I2S lines and the codec mixes them, here the frame is mixed to the DSP output.
@@ -198,6 +217,10 @@ private:
     StereoBuffer16 csnd_pending;
     std::size_t dsp_samples_since_csnd_frame = 0;
     u32 csnd_frames_without_dsp = 0;
+
+    std::atomic<bool> speculative_audio_capture{false};
+    std::atomic<u32> run_ahead_audio_depth{0};
+    std::deque<std::vector<std::array<s16, 2>>> speculative_audio_buckets;
 
     template <class Archive>
     void serialize(Archive& ar, const unsigned int) {}

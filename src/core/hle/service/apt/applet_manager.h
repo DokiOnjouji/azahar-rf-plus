@@ -18,6 +18,7 @@
 #include "core/hle/kernel/event.h"
 #include "core/hle/result.h"
 #include "core/hle/service/fs/archive.h"
+#include "core/memory.h"
 
 namespace Core {
 class System;
@@ -279,6 +280,15 @@ public:
 
     void ReloadInputDevices();
 
+    /// Transfers host button devices across an in-place Run-Ahead rollback.
+    void MoveInputDevicesFrom(AppletManager& other) {
+        home_button = std::move(other.home_button);
+        power_button = std::move(other.power_button);
+        last_home_button_state = other.last_home_button_state;
+        last_power_button_state = other.last_power_button_state;
+        is_device_reload_pending.store(false, std::memory_order_relaxed);
+    }
+
     /**
      * Clears any existing parameter and places a new one. This function is currently only used by
      * HLE Applets and should be likely removed in the future
@@ -456,7 +466,7 @@ private:
     boost::optional<CaptureBufferInfo> capture_info;
 
     static constexpr size_t FRAMEBUFFER_BACKUP_SIZE = 0xE7000;
-    std::vector<u8> framebuffer_backup = std::vector<u8>(FRAMEBUFFER_BACKUP_SIZE);
+    std::vector<u8> framebuffer_backup;
 
     static constexpr std::size_t NumAppletSlot = 4;
 
@@ -578,7 +588,9 @@ private:
         ar & home_menu_tid_to_start;
         ar & capture_info_suspended_app;
         ar & capture_info;
-        ar & framebuffer_backup;
+        if (!Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+            ar & framebuffer_backup;
+        }
         ar & active_slot;
         ar & last_library_launcher_slot;
         ar & last_prepared_library_applet;
@@ -594,7 +606,7 @@ private:
         ar & library_applet_closing_command;
         ar & next_app_mediatype;
 
-        if (Archive::is_loading::value) {
+        if (Archive::is_loading::value && !Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
             LoadInputDevices();
         }
     }

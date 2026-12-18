@@ -614,6 +614,7 @@ struct Values {
     SwitchableSetting<bool> use_limit_frames_ahead_of_gpu{false,
                                                           Keys::use_limit_frames_ahead_of_gpu};
     SwitchableSetting<LatencyMode> latency_mode{LatencyMode::Standard, Keys::latency_mode};
+    SwitchableSetting<int> run_ahead_frames{0, Keys::run_ahead_frames};
     SwitchableSetting<bool> use_skip_duplicate_frames{false, Keys::use_skip_duplicate_frames};
     SwitchableSetting<bool> shaders_accurate_mul{true, Keys::shaders_accurate_mul};
     SwitchableSetting<bool> use_vsync{true, Keys::use_vsync};

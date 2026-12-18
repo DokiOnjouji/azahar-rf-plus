@@ -149,6 +149,66 @@ TEST_CASE("AutoFrameDelayPolicy: VSync-blocked pre-poll delay when display pacin
     CHECK_FALSE(paced.vsync_delay_applied);
 }
 
+TEST_CASE("AutoFrameDelayPolicy: Run-Ahead min_work_budget reserves rollback headroom and aligns handover",
+          "[core][video_core][low_latency][run_ahead]") {
+    AutoFrameDelayPolicy policy;
+    constexpr s64 PERIOD_US = 16'667;
+    constexpr s64 ROLLBACK_BUDGET_US = 12'000;
+    s64 clock_us = 100'000;
+
+    // Inactive min_work_budget_us -> handover align is 0.
+    const auto base = policy.ComputeSleep(AutoFrameDelayPolicy::Input{
+        .now_us = clock_us,
+        .emulated_dt_us = PERIOD_US,
+        .sleep_scale = 1.0,
+        .actual_work_us = 4'500,
+        .actual_cpu_us = 4'500,
+        .max_lag_us = 25'000,
+        .vsync_enabled = true,
+        .pacing_active = true,
+        .min_work_budget_us = 0,
+    });
+    CHECK(policy.ComputeHandoverAlignUs(clock_us + base.sleep_us + 4'500) == 0);
+    clock_us += base.sleep_us + 4'500;
+
+    // Activate Run-Ahead rollback headroom (12 ms): wake early, align calm frames to deadline,
+    // and let 10.5 ms rollback frames finish on time with zero deadline misses.
+    s64 last_handover = clock_us;
+    for (int f = 0; f < 12; ++f) {
+        const s64 work_us = (f % 3 == 1) ? 10'500 : 4'500;
+        const auto dec = policy.ComputeSleep(AutoFrameDelayPolicy::Input{
+            .now_us = clock_us,
+            .emulated_dt_us = PERIOD_US,
+            .sleep_scale = 1.0,
+            .actual_work_us = work_us,
+            .actual_cpu_us = work_us,
+            .max_lag_us = 25'000,
+            .vsync_enabled = true,
+            .pacing_active = true,
+            .min_work_budget_us = ROLLBACK_BUDGET_US,
+        });
+        CHECK(dec.predicted_work_us >= ROLLBACK_BUDGET_US);
+        clock_us += dec.sleep_us;
+
+        // Next frame runs (calm 4.5 ms or rollback 10.5 ms) and aligns handover to deadline.
+        const s64 next_work_us = ((f + 1) % 3 == 1) ? 10'500 : 4'500;
+        clock_us += next_work_us;
+        const s64 align_us = policy.ComputeHandoverAlignUs(clock_us, next_work_us);
+        if (f > 0) {
+            CHECK(dec.sleep_us + next_work_us + align_us <= PERIOD_US);
+        }
+        clock_us += align_us;
+        const s64 handover_dt = clock_us - last_handover;
+        last_handover = clock_us;
+        if (f > 0) {
+            // Every calm and rollback handover stays locked within +-1 ms of 16.67 ms.
+            CHECK(handover_dt >= PERIOD_US - 1'000);
+            CHECK(handover_dt <= PERIOD_US + 1'000);
+        }
+    }
+    CHECK(policy.OverrunBackoffUs() == 0);
+}
+
 TEST_CASE("LowLatencyPacingPolicy: p95 spike immunity, miss/slip backoff, calm decay, and Reset",
           "[video_core][low_latency]") {
     LowLatencyPacingPolicy policy;

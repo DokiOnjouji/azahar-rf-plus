@@ -8,10 +8,12 @@
 #include <cstddef>
 #include <vector>
 #include <boost/serialization/array.hpp>
+#include <boost/serialization/binary_object.hpp>
 #include <boost/serialization/vector.hpp>
 #include "audio_core/audio_types.h"
 #include "audio_core/hle/shared_memory.h"
 #include "common/common_types.h"
+#include "core/memory.h"
 
 namespace AudioCore::HLE {
 
@@ -49,6 +51,36 @@ private:
 
     template <class Archive>
     void serialize(Archive& ar, const unsigned int) {
+        if (Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+            const bool was_enabled = enabled;
+            ar & enabled;
+            if (!enabled) {
+                if constexpr (Archive::is_loading::value) {
+                    if (was_enabled) {
+                        Reset();
+                    }
+                }
+                return;
+            }
+            ar & delay_samples;
+            ar & g;
+            ar & a;
+            ar & b;
+            for (auto& ch : delay_output) {
+                u32 len = static_cast<u32>(ch.size());
+                ar & len;
+                if constexpr (Archive::is_loading::value) {
+                    ch.resize(len);
+                }
+                if (len > 0) {
+                    ar& boost::serialization::make_binary_object(
+                        ch.data(), static_cast<std::size_t>(len) * sizeof(float));
+                }
+            }
+            ar& boost::serialization::make_binary_object(last_output.data(), sizeof(last_output));
+            ar & delay_pos;
+            return;
+        }
         ar & enabled;
         ar & delay_samples;
         ar & g;

@@ -5,7 +5,11 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstring>
+#include <istream>
+#include <ostream>
 #include <stdexcept>
+#include <streambuf>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -15,6 +19,7 @@
 #include "audio_core/hle/hle.h"
 #include "audio_core/lle/lle.h"
 #include "common/arch.h"
+#include "common/archives.h"
 #include "common/hitch_tracker.h"
 #include "common/logging/log.h"
 #include "common/scope_exit.h"
@@ -25,6 +30,7 @@
 #include "core/arm/exclusive_monitor.h"
 #include "core/hle/service/am/am.h"
 #include "core/hle/service/cam/cam.h"
+#include "core/hle/service/cfg/cfg.h"
 #include "core/hle/service/hid/hid.h"
 #include "core/hle/service/ir/ir_user.h"
 #ifdef CITRA_NCE
@@ -47,7 +53,9 @@
 #include "core/core.h"
 #include "core/core_timing.h"
 #include "core/dumping/backend.h"
+#include "core/file_sys/bundled_mods.h"
 #include "core/file_sys/ncch_container.h"
+#include "core/file_sys/romfs_reader.h"
 #include "core/frontend/image_interface.h"
 #ifdef ENABLE_GDBSTUB
 #include "core/gdbstub/gdbstub.h"
@@ -61,6 +69,7 @@
 #include "core/hle/service/apt/apt.h"
 #include "core/hle/service/cam/cam.h"
 #include "core/hle/service/fs/archive.h"
+#include "core/hle/service/fs/fs_user.h"
 #include "core/hle/service/gsp/gsp.h"
 #include "core/hle/service/gsp/gsp_gpu.h"
 #include "core/hle/service/ir/ir_rst.h"
@@ -315,6 +324,7 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
 
     if (save_state_request_status == SaveStateStatus::LOADING && kernel.get() &&
         !kernel->AreAsyncOperationsPending()) {
+        DisengageRunAhead();
         const u32 slot = save_state_slot;
         save_state_request_status = SaveStateStatus::NONE;
         LOG_INFO(Core, "Begin load of slot {}", slot);
@@ -330,6 +340,7 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
         return ResultStatus::Success;
     } else if (save_state_request_status == SaveStateStatus::SAVING && kernel.get() &&
                !kernel->AreAsyncOperationsPending()) {
+        DisengageRunAhead();
         save_state_request_status = SaveStateStatus::NONE;
         const u32 slot = save_state_slot;
         LOG_INFO(Core, "Begin save to slot {}", slot);
@@ -350,6 +361,17 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
         LOG_ERROR(Core, "Cannot perform save state operation due to pending async operations");
         status_details = "Cannot perform save state operation due to pending async operations";
         return ResultStatus::ErrorSavestate;
+    }
+
+    if (run_ahead_boundary_pending && save_state_request_status == SaveStateStatus::NONE &&
+        kernel.get()) {
+        if (kernel->AreAsyncOperationsPending()) {
+            // Async completions are Core::Timing events that need RunLoop to keep ticking;
+            // disengage cleanly until the async operation finishes.
+            DisengageRunAhead();
+        } else {
+            StepRunAheadAtBoundary();
+        }
     }
 
     // All cores should have executed the same amount of ticks. If this is not the case an event was
@@ -396,6 +418,9 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
                 running_core = cpu_core.get();
                 kernel->SetRunningCPU(running_core);
                 timer.FireDueEvents();
+            }
+            if (run_ahead_boundary_pending) {
+                return status;
             }
             auto& tm = kernel->GetThreadManager(cpu_core->GetID());
             if (tm.GetCurrentThread() != nullptr || tm.HaveReadyThreads()) {
@@ -492,6 +517,9 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
                 kernel->SetRunningCPU(running_core);
                 timer.FireDueEvents();
             }
+            if (run_ahead_boundary_pending) {
+                return status;
+            }
             auto& tm = kernel->GetThreadManager(cpu_core->GetID());
             if (tm.GetCurrentThread() != nullptr || tm.HaveReadyThreads()) {
                 running_core = cpu_core.get();
@@ -508,6 +536,9 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
             }
 #endif
             max_slice = std::min(max_slice, core_max);
+        }
+        if (run_ahead_boundary_pending) {
+            return status;
         }
 #ifdef CITRA_ENABLE_TRACE_MARKERS
         tally.rounds++;
@@ -1198,6 +1229,11 @@ void System::RegisterImageInterface(std::shared_ptr<Frontend::ImageInterface> im
 }
 
 void System::Shutdown(bool is_deserializing) {
+    DisengageRunAhead();
+    run_ahead_ram.Reset();
+    run_ahead_policy.Reset();
+    run_ahead_ram_configured = false;
+    FileSys::RomFSReader::ClearPreservedForRunAhead();
 
 #ifdef ENABLE_SCRIPTING
     // Stop the RPC server before anything its requests may touch is torn down
@@ -1402,6 +1438,740 @@ void System::DebugUnscheduleAllThreadsFromFrontend(bool unschedule) {
             proc->ClearUnscheduleMode(Kernel::UnscheduleMode::FRONTEND);
         }
     }
+}
+
+namespace {
+
+/// Fast buffered std::streambuf writing directly into a pre-sized std::vector<u8> via setp().
+/// Avoids per-field virtual xsputn calls during Boost.Serialization binary_oarchive writes.
+class VectorOutBuf final : public std::streambuf {
+public:
+    explicit VectorOutBuf(std::vector<u8>& buf_) : buf(buf_) {
+        if (buf.size() < 1024 * 1024) {
+            buf.resize(1024 * 1024);
+        }
+        char* const base = reinterpret_cast<char*>(buf.data());
+        setp(base, base + buf.size());
+    }
+
+    std::size_t WrittenSize() const {
+        return static_cast<std::size_t>(pptr() - pbase());
+    }
+
+    void Finalize() {
+        buf.resize(WrittenSize());
+    }
+
+protected:
+    int_type overflow(int_type ch) override {
+        if (ch == traits_type::eof()) {
+            return traits_type::not_eof(ch);
+        }
+        Grow(1);
+        *pptr() = static_cast<char>(ch);
+        pbump(1);
+        return ch;
+    }
+
+    std::streamsize xsputn(const char* s, std::streamsize n) override {
+        if (n <= 0) {
+            return 0;
+        }
+        const std::size_t avail = static_cast<std::size_t>(epptr() - pptr());
+        if (static_cast<std::size_t>(n) > avail) {
+            Grow(static_cast<std::size_t>(n) - avail);
+        }
+        std::memcpy(pptr(), s, static_cast<std::size_t>(n));
+        pbump(static_cast<int>(n));
+        return n;
+    }
+
+private:
+    void Grow(std::size_t extra) {
+        const std::size_t used = WrittenSize();
+        const std::size_t new_size = std::max(buf.size() * 2, used + extra + 64 * 1024);
+        buf.resize(new_size);
+        char* const base = reinterpret_cast<char*>(buf.data());
+        setp(base, base + buf.size());
+        pbump(static_cast<int>(used));
+    }
+
+    std::vector<u8>& buf;
+};
+
+/// Zero-copy std::streambuf reading directly from an existing std::vector<u8>.
+class VectorInBuf final : public std::streambuf {
+public:
+    explicit VectorInBuf(const std::vector<u8>& buf) {
+        char* const begin = reinterpret_cast<char*>(const_cast<u8*>(buf.data()));
+        setg(begin, begin, begin + buf.size());
+    }
+};
+
+} // namespace
+
+void System::NoteRunAheadFrameBoundary() {
+    if (run_ahead_phase != RunAheadPhase::Idle ||
+        Settings::values.run_ahead_frames.GetValue() > 0) {
+        run_ahead_boundary_pending = true;
+    }
+}
+
+bool System::IsRunAheadSpeculating() const {
+    return run_ahead_phase == RunAheadPhase::RunningSpeculative ||
+           run_ahead_phase == RunAheadPhase::PrimingSpeculative;
+}
+
+void System::NoteRunAheadSpeculationAbort() {
+    if (IsRunAheadSpeculating()) {
+        run_ahead_speculation_aborted.store(true, std::memory_order_release);
+    }
+}
+
+bool System::IsRunAheadEligible() const {
+    if (!is_powered_on || !memory || !timing || !gpu || !dsp_core || !kernel ||
+        !service_manager || !archive_manager || cpu_cores.empty()) {
+        return false;
+    }
+    if (nce_session != nullptr) {
+        return false;
+    }
+    if (Settings::values.audio_emulation.GetValue() != Settings::AudioEmulation::HLE ||
+        dynamic_cast<AudioCore::DspHle*>(dsp_core.get()) == nullptr) {
+        return false;
+    }
+    if (FileSys::BundledMods::RefreshMultiplier() > 1) {
+        return false;
+    }
+    if (movie.GetPlayMode() != Core::Movie::PlayMode::None) {
+        return false;
+    }
+    if (video_dumper && video_dumper->IsDumping()) {
+        return false;
+    }
+    if (auto room_member = Network::GetRoomMember().lock()) {
+        if (room_member->IsConnected()) {
+            return false;
+        }
+    }
+    if (kernel->AreAsyncOperationsPending() || save_state_request_status != SaveStateStatus::NONE) {
+        return false;
+    }
+    return Service::HID::GetModule(const_cast<System&>(*this)) != nullptr;
+}
+
+void System::DisengageRunAhead() {
+    if (run_ahead_phase == RunAheadPhase::Idle && !run_ahead_ram.IsTracking() &&
+        run_ahead_ckpt_ring_count == 0) {
+        run_ahead_boundary_pending = false;
+        run_ahead_speculation_aborted.store(false, std::memory_order_relaxed);
+        return;
+    }
+    if (dsp_core) {
+        if (IsRunAheadSpeculating()) {
+            dsp_core->CommitSpeculativeAudio();
+        }
+        dsp_core->SetSpeculativeAudioCapture(false);
+        dsp_core->SetRunAheadAudioMode(0);
+    }
+    if (gpu) {
+        gpu->SetRunAheadSuppressPresent(false);
+    }
+    if (service_manager) {
+        if (auto hid = Service::HID::GetModule(*this)) {
+            hid->SetRunAheadFrozenInput(std::nullopt);
+        }
+    }
+    if (memory) {
+        memory->SetRunAheadRamDelta(nullptr);
+    }
+    run_ahead_ram.Commit(/*keep_armed=*/false);
+    run_ahead_ckpt_ring_head = 0;
+    run_ahead_ckpt_ring_count = 0;
+    run_ahead_target_depth = 0;
+    run_ahead_remaining_prime = 0;
+    run_ahead_phase = RunAheadPhase::Idle;
+    run_ahead_boundary_pending = false;
+    run_ahead_speculation_aborted.store(false, std::memory_order_relaxed);
+    run_ahead_policy.ForceDisengage();
+    frame_limiter.SetRunAheadWorkBudget(std::chrono::microseconds::zero());
+}
+
+bool System::CaptureRunAheadCheckpoint() {
+    auto* const dsp_hle = dynamic_cast<AudioCore::DspHle*>(dsp_core.get());
+    if (!dsp_hle || !memory || !timing || !gpu || !kernel || !service_manager ||
+        !archive_manager || run_ahead_ckpt_ring_count >= RunAheadRamDelta::MAX_SLOTS) {
+        return false;
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto us_since = [](auto a, auto b) -> u64 {
+        return static_cast<u64>(
+            std::chrono::duration_cast<std::chrono::microseconds>(b - a).count());
+    };
+
+    // Ensure all queued GPU work completes and held transfers settle before capturing registers.
+    gpu->WaitIdle();
+    gpu->FinishHeldTransfer();
+    const auto t_wait = std::chrono::steady_clock::now();
+
+    if (!run_ahead_ram_configured) {
+        memory->ConfigureRunAheadRamDelta(run_ahead_ram);
+        run_ahead_ram_configured = true;
+    }
+    memory->UpdateRunAheadFaultView(run_ahead_ram);
+
+    const u32 slot_idx =
+        (run_ahead_ckpt_ring_head + run_ahead_ckpt_ring_count) % RunAheadRamDelta::MAX_SLOTS;
+    auto& ckpt_buf = run_ahead_checkpoint_ring[slot_idx];
+    ckpt_buf.clear();
+    if (ckpt_buf.capacity() < 512 * 1024) {
+        ckpt_buf.reserve(512 * 1024);
+    }
+
+    std::array<u64, 6> part_bytes{};
+    std::array<u64, 8> part_us{};
+    part_us[0] = us_since(t0, t_wait);
+
+    try {
+        memory->SetRunAheadCheckpointMode(true);
+        save_state_status = SaveStateStatus::SAVING;
+        SCOPE_EXIT({
+            save_state_status = SaveStateStatus::NONE;
+            memory->SetRunAheadCheckpointMode(false);
+        });
+
+        VectorOutBuf out_buf(ckpt_buf);
+        std::ostream os(&out_buf);
+        oarchive ar(os, boost::archive::no_header | boost::archive::no_codecvt);
+
+        const auto ts0 = std::chrono::steady_clock::now();
+        const std::size_t b0 = out_buf.WrittenSize();
+        const u32 num_cores = GetNumCores();
+        ar&* timing.get();
+        for (u32 i = 0; i < num_cores; ++i) {
+            ar&* cpu_cores[i].get();
+        }
+        const auto ts1 = std::chrono::steady_clock::now();
+        const std::size_t b1 = out_buf.WrittenSize();
+        ar&* service_manager.get();
+        const auto ts2 = std::chrono::steady_clock::now();
+        const std::size_t b2 = out_buf.WrittenSize();
+        ar&* archive_manager.get();
+        const auto ts3 = std::chrono::steady_clock::now();
+        const std::size_t b3 = out_buf.WrittenSize();
+        ar&* dsp_hle;
+        const auto ts4 = std::chrono::steady_clock::now();
+        const std::size_t b4 = out_buf.WrittenSize();
+        ar&* memory.get();
+        ar&* kernel.get();
+        const auto ts5 = std::chrono::steady_clock::now();
+        const std::size_t b5 = out_buf.WrittenSize();
+        ar&* gpu.get();
+        ar & movie;
+        const auto ts6 = std::chrono::steady_clock::now();
+        const std::size_t b6 = out_buf.WrittenSize();
+        out_buf.Finalize();
+
+        part_us[1] = us_since(ts0, ts1);
+        part_us[2] = us_since(ts1, ts2);
+        part_us[3] = us_since(ts2, ts3);
+        part_us[4] = us_since(ts3, ts4);
+        part_us[5] = us_since(ts4, ts5);
+        part_us[6] = us_since(ts5, ts6);
+        part_bytes = {b1 - b0, b2 - b1, b3 - b2, b4 - b3, b5 - b4, b6 - b5};
+    } catch (const std::exception& e) {
+        LOG_ERROR(Core, "[RUNAHEAD] Checkpoint capture failed: {}", e.what());
+        return false;
+    }
+
+    const auto t_ram0 = std::chrono::steady_clock::now();
+    ++run_ahead_ckpt_ring_count;
+    run_ahead_last_ckpt_bytes = ckpt_buf.size();
+    memory->SetRunAheadRamDelta(&run_ahead_ram);
+    run_ahead_ram.BeginSpeculation();
+    run_ahead_speculation_aborted.store(false, std::memory_order_relaxed);
+
+    const auto t1 = std::chrono::steady_clock::now();
+    part_us[7] = us_since(t_ram0, t1);
+    for (std::size_t i = 0; i < 8; ++i) {
+        run_ahead_ckpt_parts_us[i] += part_us[i];
+    }
+    for (std::size_t i = 0; i < 6; ++i) {
+        run_ahead_ckpt_parts_bytes[i] += part_bytes[i];
+    }
+    run_ahead_last_ckpt_us = us_since(t0, t1);
+    run_ahead_ckpt_us_sum += run_ahead_last_ckpt_us;
+    ++run_ahead_ckpt_count;
+    return true;
+}
+
+bool System::RestoreRunAheadCheckpoint() {
+    auto* const dsp_hle = dynamic_cast<AudioCore::DspHle*>(dsp_core.get());
+    if (!dsp_hle || !memory || !timing || !gpu || !kernel || run_ahead_ckpt_ring_count == 0) {
+        return false;
+    }
+    const auto& oldest_ckpt_buf = run_ahead_checkpoint_ring[run_ahead_ckpt_ring_head];
+    if (oldest_ckpt_buf.empty()) {
+        return false;
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto us_since = [](auto a, auto b) -> u64 {
+        return static_cast<u64>(
+            std::chrono::duration_cast<std::chrono::microseconds>(b - a).count());
+    };
+
+    dsp_core->DiscardSpeculativeAudio();
+    gpu->WaitIdle();
+    const auto tr_wait = std::chrono::steady_clock::now();
+
+    run_ahead_restored_pages.clear();
+    run_ahead_ram.Rollback(&run_ahead_restored_pages, /*keep_armed=*/true);
+    memory->SetRunAheadRamDelta(nullptr);
+    const auto tr1 = std::chrono::steady_clock::now();
+
+    // Targeted RasterizerCache invalidation for GPU-visible pages restored by the undo log.
+    gpu->InvalidateRunAheadPages(run_ahead_restored_pages);
+    const auto tr2 = std::chrono::steady_clock::now();
+
+    const auto prev_am = Service::AM::GetModule(*this);
+    const auto prev_hid = Service::HID::GetModule(*this);
+    const auto prev_cfg = Service::CFG::GetModule(*this);
+    const auto prev_apt = Service::APT::GetModule(*this);
+    const auto prev_cam = Service::CAM::GetModule(*this);
+    const auto prev_ir_rst = service_manager->GetService<Service::IR::IR_RST>("ir:rst");
+    const auto prev_mic = service_manager->GetService<Service::MIC::MIC_U>("mic:u");
+    const auto prev_fs = service_manager->GetService<Service::FS::FS_USER>("fs:USER");
+    std::unordered_map<u32, std::vector<u8>> saved_codeset_memories;
+    std::unordered_map<u32, std::map<VAddr, Kernel::VirtualMemoryArea>> saved_vma_maps;
+    for (const auto& proc : kernel->GetProcessList()) {
+        if (!proc) {
+            continue;
+        }
+        if (proc->codeset && !proc->codeset->memory.empty()) {
+            saved_codeset_memories.emplace(proc->process_id, std::move(proc->codeset->memory));
+        }
+        if (!proc->vm_manager.vma_map.empty()) {
+            saved_vma_maps.emplace(proc->process_id, std::move(proc->vm_manager.vma_map));
+        }
+    }
+    const u32 num_cores = GetNumCores();
+
+    // Prepare in-place reload: preserve Vulkan, Cubeb, SharedBacking, PageTables, cpu_cores,
+    // Dynarmic JIT code caches, exclusive_monitor, ArchiveManager factories, and CustomTexManager.
+    // Keep RunAheadCheckpointMode active across teardown + construction + deserialization so
+    // old Process::~Process() does not wipe/unregister preserved PageTables and newly deserialized
+    // Processes do not allocate/register throwaway 33 MiB PageTables.
+    memory->SetRunAheadCheckpointMode(true);
+    save_state_status = SaveStateStatus::LOADING;
+    SCOPE_EXIT({
+        save_state_status = SaveStateStatus::NONE;
+        memory->SetRunAheadCheckpointMode(false);
+    });
+
+    gpu->PrepareForStateLoad(/*for_run_ahead=*/true);
+    dsp_hle->PrepareForStateLoad();
+    service_manager->PrepareForRunAheadRestore();
+    kernel->PrepareForRunAheadRestore();
+
+    timing->Reset(num_cores, Settings::values.cpu_clock_percentage.GetValue(),
+                  movie.GetOverrideBaseTicks(), /*keep_event_types=*/true);
+    kernel->SetRunningCPU(cpu_cores[0].get());
+    for (auto& core : cpu_cores) {
+        core->ClearExclusiveState();
+    }
+    dsp_hle->RebindTiming();
+    gpu->RebindTiming();
+    const auto tr3 = std::chrono::steady_clock::now();
+
+    std::array<u64, 8> rb_us{};
+    rb_us[0] = us_since(tr_wait, tr1);
+    rb_us[1] = us_since(t0, tr_wait);
+    rb_us[2] = us_since(tr2, tr3);
+
+    try {
+        VectorInBuf in_buf(oldest_ckpt_buf);
+        std::istream is(&in_buf);
+        iarchive ar(is, boost::archive::no_header | boost::archive::no_codecvt);
+
+        const auto td0 = std::chrono::steady_clock::now();
+        ar&* timing.get();
+        for (u32 i = 0; i < num_cores; ++i) {
+            ar&* cpu_cores[i].get();
+        }
+        const auto td1 = std::chrono::steady_clock::now();
+        ar&* service_manager.get();
+        const auto td2 = std::chrono::steady_clock::now();
+        ar&* archive_manager.get();
+        const auto td3 = std::chrono::steady_clock::now();
+        ar&* dsp_hle;
+        const auto td4 = std::chrono::steady_clock::now();
+        ar&* memory.get();
+        dsp_hle->FinishStateLoad();
+        ar&* kernel.get();
+        ar&* gpu.get();
+        gpu->SyncNextVBlankTicks();
+        ar & movie;
+        const auto td5 = std::chrono::steady_clock::now();
+
+        rb_us[3] = us_since(td0, td1);
+        rb_us[4] = us_since(td1, td2);
+        rb_us[5] = us_since(td2, td3);
+        rb_us[6] = us_since(td3, td4);
+        rb_us[7] = us_since(td4, td5);
+    } catch (const std::exception& e) {
+        LOG_ERROR(Core, "[RUNAHEAD] Checkpoint restore failed: {}", e.what());
+        return false;
+    }
+
+    timing->UnlockEventQueue();
+    running_core = cpu_cores[0].get();
+    kernel->SetRunningCPU(running_core);
+    curr_core_reschedule_pending = false;
+
+    if (prev_am) {
+        if (auto new_am = Service::AM::GetModule(*this); new_am && new_am != prev_am) {
+            new_am->CopyTitleCachesFrom(*prev_am);
+        }
+    }
+    if (prev_hid) {
+        if (auto new_hid = Service::HID::GetModule(*this); new_hid && new_hid != prev_hid) {
+            new_hid->MoveInputDevicesFrom(*prev_hid);
+        }
+    }
+    if (prev_cfg) {
+        if (auto new_cfg = Service::CFG::GetModule(*this); new_cfg && new_cfg != prev_cfg) {
+            new_cfg->MoveConfigStateFrom(*prev_cfg);
+        }
+    }
+    if (prev_apt && prev_apt->GetAppletManager()) {
+        if (auto new_apt = Service::APT::GetModule(*this);
+            new_apt && new_apt != prev_apt && new_apt->GetAppletManager()) {
+            new_apt->GetAppletManager()->MoveInputDevicesFrom(*prev_apt->GetAppletManager());
+        }
+    }
+    if (prev_ir_rst) {
+        if (auto new_ir = service_manager->GetService<Service::IR::IR_RST>("ir:rst");
+            new_ir && new_ir != prev_ir_rst) {
+            new_ir->MoveInputDevicesFrom(*prev_ir_rst);
+        }
+    }
+    if (prev_mic) {
+        if (auto new_mic = service_manager->GetService<Service::MIC::MIC_U>("mic:u");
+            new_mic && new_mic != prev_mic) {
+            new_mic->MoveMicFrom(*prev_mic);
+        }
+    }
+    if (prev_cam) {
+        if (auto new_cam = Service::CAM::GetModule(*this); new_cam && new_cam != prev_cam) {
+            new_cam->MoveCamerasFrom(*prev_cam);
+        }
+    }
+    if (prev_fs) {
+        if (auto new_fs = service_manager->GetService<Service::FS::FS_USER>("fs:USER");
+            new_fs && new_fs != prev_fs) {
+            new_fs->MoveAsyncWorkerFrom(*prev_fs);
+        }
+    }
+    for (const auto& proc : kernel->GetProcessList()) {
+        if (!proc) {
+            continue;
+        }
+        if (proc->codeset) {
+            if (auto it = saved_codeset_memories.find(proc->process_id);
+                it != saved_codeset_memories.end()) {
+                proc->codeset->memory = std::move(it->second);
+            }
+        }
+        if (auto it = saved_vma_maps.find(proc->process_id); it != saved_vma_maps.end()) {
+            proc->vm_manager.vma_map = std::move(it->second);
+        }
+    }
+
+    if (auto gsp = service_manager->GetService<Service::GSP::GSP_GPU>("gsp::Gpu")) {
+        gpu->SetInterruptHandler([gsp](Service::GSP::InterruptId interrupt_id, u64 wait_delay_ns) {
+            gsp->SignalInterrupt(interrupt_id, wait_delay_ns);
+        });
+    }
+
+    if (auto plg_ldr = Service::PLGLDR::GetService(*this)) {
+        plg_ldr->SetEnabled(Settings::values.plugin_loader_enabled.GetValue());
+        plg_ldr->SetAllowGameChangeState(Settings::values.allow_plugin_loader.GetValue());
+    }
+
+    // Note: cheat_engine stays alive in place and timing->Reset(..., keep_event_types=true) +
+    // `ar&* timing` already restores its exact CheatCore::run_event without calling Connect()
+    // (which would leak an extra immortal CheatCore::run_event on every rollback).
+    run_ahead_ckpt_ring_head = 0;
+    run_ahead_ckpt_ring_count = 0;
+
+    const auto t1 = std::chrono::steady_clock::now();
+    for (std::size_t i = 0; i < 8; ++i) {
+        run_ahead_rb_parts_us[i] += rb_us[i];
+    }
+    run_ahead_last_rb_us = us_since(t0, t1);
+    run_ahead_rb_us_sum += run_ahead_last_rb_us;
+    ++run_ahead_rb_count;
+    return true;
+}
+
+bool System::BeginRunAheadSpeculativeStep(bool suppress_present) {
+    gpu->SetRunAheadSuppressPresent(suppress_present);
+    if (!CaptureRunAheadCheckpoint()) {
+        return false;
+    }
+    dsp_core->BeginSpeculativeAudioFrame();
+    return true;
+}
+
+void System::StepRunAheadAtBoundary() {
+    run_ahead_boundary_pending = false;
+
+    // Case 1: Intermediate priming frame finished (depth N > 1, present was suppressed).
+    // Seal the just-finished RAM undo slot and immediately start the next speculative frame on
+    // the same host VSync until all N ring slots are filled.
+    if (run_ahead_phase == RunAheadPhase::PrimingSpeculative) {
+        const bool aborted =
+            run_ahead_speculation_aborted.exchange(false, std::memory_order_acq_rel) ||
+            run_ahead_ram.Overflowed();
+        if (aborted || run_ahead_remaining_prime == 0 || !IsRunAheadEligible()) {
+            DisengageRunAhead();
+            return;
+        }
+        run_ahead_ram.SealActiveSlot();
+        frame_limiter.SyncEmulatedTime(timing->GetGlobalTimeUs());
+        const bool suppress_next = (run_ahead_remaining_prime > 1);
+        --run_ahead_remaining_prime;
+        if (BeginRunAheadSpeculativeStep(suppress_next)) {
+            run_ahead_phase = suppress_next ? RunAheadPhase::PrimingSpeculative
+                                            : RunAheadPhase::RunningSpeculative;
+        } else {
+            DisengageRunAhead();
+        }
+        return;
+    }
+
+    // Case 2: The canonical frame after a rollback just finished (live audio, present suppressed).
+    // Immediately re-enter speculation for N frames on the same VSync!
+    if (run_ahead_phase == RunAheadPhase::RunningCanonicalThenSpec) {
+        const u32 requested = std::min<u32>(
+            static_cast<u32>(std::max(0, Settings::values.run_ahead_frames.GetValue())),
+            RunAheadPolicy::Thresholds::MAX_RUN_AHEAD_FRAMES);
+        const u32 depth = std::min(requested, run_ahead_target_depth);
+        auto hid = Service::HID::GetModule(*this);
+        if (depth == 0 || !IsRunAheadEligible() || !hid) {
+            DisengageRunAhead();
+            return;
+        }
+        const auto fresh_input = hid->SampleLiveHostInput();
+        run_ahead_frozen_input = fresh_input;
+        hid->SetRunAheadFrozenInput(fresh_input);
+        run_ahead_policy.UpdateSpeculatedInput(fresh_input);
+
+        // Anchor FrameLimiter's emulated clock to the end of the canonical frame so a depth
+        // step-down rollback (e.g. 2f -> 1f) still reports a clean 1-frame emulated_dt_us.
+        frame_limiter.SyncEmulatedTime(timing->GetGlobalTimeUs());
+
+        const bool suppress_next = (depth > 1);
+        run_ahead_remaining_prime = depth - 1;
+        if (BeginRunAheadSpeculativeStep(suppress_next)) {
+            run_ahead_phase = suppress_next ? RunAheadPhase::PrimingSpeculative
+                                            : RunAheadPhase::RunningSpeculative;
+        } else {
+            DisengageRunAhead();
+        }
+        return;
+    }
+
+    // Case 3: Normal host VSync boundary (Idle or end of RunningSpeculative frame at depth N).
+    const u32 requested =
+        static_cast<u32>(std::max(0, Settings::values.run_ahead_frames.GetValue()));
+    const bool eligible = (requested > 0) && IsRunAheadEligible();
+    auto hid = eligible ? Service::HID::GetModule(*this) : nullptr;
+
+    RunAheadPolicy::FrameInput inputs{};
+    inputs.configured_frames = requested;
+    inputs.eligible = eligible && (hid != nullptr);
+    inputs.speculation_aborted =
+        run_ahead_speculation_aborted.exchange(false, std::memory_order_acq_rel) ||
+        run_ahead_ram.Overflowed();
+    if (hid != nullptr) {
+        inputs.current_input = hid->SampleLiveHostInput();
+    }
+    const s64 work_us = frame_limiter.LastIntervalWork().count();
+    const s64 budget_us = frame_limiter.LastIntervalEmulated().count();
+    inputs.last_work_us = std::max<s64>(0, work_us);
+    inputs.frame_budget_us = budget_us > 1000 ? budget_us : 16667;
+
+    const auto decision = run_ahead_policy.DecideFrame(inputs);
+
+    switch (decision.action) {
+    case RunAheadPolicy::Action::Bypass:
+    case RunAheadPolicy::Action::DisengageAndBypass:
+        DisengageRunAhead();
+        if (inputs.configured_frames == 0) {
+            for (auto& core : cpu_cores) {
+                core->SyncRunAheadJitMode(false);
+            }
+        }
+        break;
+    case RunAheadPolicy::Action::Prime: {
+        // Ensure JIT blocks were compiled without config.page_table/code_cache/translated_ahead
+        // if the user toggled Run-Ahead on live mid-game from the runtime drawer.
+        for (auto& core : cpu_cores) {
+            core->SyncRunAheadJitMode(true);
+        }
+        dsp_core->SetRunAheadAudioMode(decision.target_depth);
+        run_ahead_target_depth = decision.target_depth;
+        run_ahead_frozen_input = inputs.current_input;
+        hid->SetRunAheadFrozenInput(inputs.current_input);
+        const bool suppress_next = (run_ahead_target_depth > 1);
+        run_ahead_remaining_prime = run_ahead_target_depth - 1;
+        if (BeginRunAheadSpeculativeStep(suppress_next)) {
+            run_ahead_phase = suppress_next ? RunAheadPhase::PrimingSpeculative
+                                            : RunAheadPhase::RunningSpeculative;
+        } else {
+            DisengageRunAhead();
+        }
+        break;
+    }
+    case RunAheadPolicy::Action::CommitAndStep: {
+        const u32 dirty_now = run_ahead_ram.DirtyPageCount();
+        run_ahead_target_depth = decision.target_depth;
+        dsp_core->SetRunAheadAudioMode(decision.target_depth);
+        // Always commit at least the oldest speculative frame; when stepping down (e.g. 2f -> 1f)
+        // on a calm frame, drain extra buffered slots so the ring shrinks seamlessly without
+        // disengaging to 0f.
+        do {
+            dsp_core->CommitOldestSpeculativeAudio();
+            run_ahead_ram.Commit(/*keep_armed=*/true);
+            if (run_ahead_ckpt_ring_count > 0) {
+                run_ahead_ckpt_ring_head =
+                    (run_ahead_ckpt_ring_head + 1) % RunAheadRamDelta::MAX_SLOTS;
+                --run_ahead_ckpt_ring_count;
+            }
+        } while (run_ahead_ckpt_ring_count >= decision.target_depth &&
+                 run_ahead_ckpt_ring_count > 0);
+        run_ahead_dirty_pages_sum += dirty_now;
+        run_ahead_faults_sum += run_ahead_ram.LastFaultCount();
+        ++run_ahead_telemetry_active_steps;
+
+        run_ahead_frozen_input = inputs.current_input;
+        hid->SetRunAheadFrozenInput(inputs.current_input);
+        const u32 needed = decision.target_depth > run_ahead_ckpt_ring_count
+                               ? (decision.target_depth - run_ahead_ckpt_ring_count)
+                               : 1u;
+        const bool suppress_next = (needed > 1);
+        run_ahead_remaining_prime = needed - 1;
+        if (BeginRunAheadSpeculativeStep(suppress_next)) {
+            run_ahead_phase = suppress_next ? RunAheadPhase::PrimingSpeculative
+                                            : RunAheadPhase::RunningSpeculative;
+        } else {
+            DisengageRunAhead();
+        }
+        break;
+    }
+    case RunAheadPolicy::Action::RollbackAndResim: {
+        const u32 dirty_now = run_ahead_ram.DirtyPageCount();
+        run_ahead_target_depth = decision.target_depth;
+        dsp_core->SetRunAheadAudioMode(decision.target_depth);
+        if (RestoreRunAheadCheckpoint()) {
+            run_ahead_dirty_pages_sum += dirty_now;
+            run_ahead_faults_sum += run_ahead_ram.LastFaultCount();
+            ++run_ahead_telemetry_active_steps;
+            run_ahead_frozen_input = inputs.current_input;
+            if (auto new_hid = Service::HID::GetModule(*this)) {
+                new_hid->SetRunAheadFrozenInput(inputs.current_input);
+            }
+            dsp_core->SetSpeculativeAudioCapture(false);
+            gpu->SetRunAheadSuppressPresent(true);
+            run_ahead_phase = RunAheadPhase::RunningCanonicalThenSpec;
+        } else {
+            DisengageRunAhead();
+        }
+        break;
+    }
+    }
+
+    frame_limiter.SetRunAheadWorkBudget(
+        std::chrono::microseconds{run_ahead_policy.RecommendedWorkBudgetUs(inputs.frame_budget_us)});
+
+    LogRunAheadTelemetryIfDue();
+}
+
+void System::LogRunAheadTelemetryIfDue() {
+    ++run_ahead_telemetry_frames;
+    constexpr u64 TELEMETRY_PERIOD = 300;
+    if (run_ahead_telemetry_frames < TELEMETRY_PERIOD) {
+        return;
+    }
+    const auto stats = run_ahead_policy.GetStats();
+    const u64 active_steps = stats.frames_committed + stats.frames_rolled_back;
+    const double commit_pct =
+        active_steps > 0 ? (100.0 * static_cast<double>(stats.frames_committed) / active_steps)
+                         : 0.0;
+    const double avg_ckpt_us =
+        run_ahead_ckpt_count > 0
+            ? static_cast<double>(run_ahead_ckpt_us_sum) / run_ahead_ckpt_count
+            : 0.0;
+    const double avg_rb_us =
+        run_ahead_rb_count > 0 ? static_cast<double>(run_ahead_rb_us_sum) / run_ahead_rb_count
+                               : 0.0;
+    const double avg_dirty =
+        run_ahead_telemetry_active_steps > 0
+            ? static_cast<double>(run_ahead_dirty_pages_sum) / run_ahead_telemetry_active_steps
+            : 0.0;
+    const double avg_faults =
+        run_ahead_telemetry_active_steps > 0
+            ? static_cast<double>(run_ahead_faults_sum) / run_ahead_telemetry_active_steps
+            : 0.0;
+
+    LOG_INFO(Core,
+             "[RUNAHEAD] active={} depth={} commits={} ({:.1f}%) rollbacks={} aborts={} overload={} "
+             "stepdowns={} ckpt={:.0f}us ({:.0f}KiB) rb={:.0f}us dirty={:.0f}pg hot={}pg "
+             "faults={:.1f}/f",
+             run_ahead_policy.IsSpeculating(), run_ahead_policy.ActiveDepth(),
+             stats.frames_committed, commit_pct, stats.frames_rolled_back, stats.frames_aborted,
+             stats.overload_disengages, stats.depth_step_downs, avg_ckpt_us,
+             static_cast<double>(run_ahead_last_ckpt_bytes) / 1024.0, avg_rb_us, avg_dirty,
+             run_ahead_ram.HotPageCount(), avg_faults);
+    if (run_ahead_ckpt_count > 0) {
+        const auto cu = [&](std::size_t i) {
+            return static_cast<double>(run_ahead_ckpt_parts_us[i]) / run_ahead_ckpt_count;
+        };
+        const auto cb = [&](std::size_t i) {
+            return static_cast<double>(run_ahead_ckpt_parts_bytes[i]) /
+                   (1024.0 * run_ahead_ckpt_count);
+        };
+        LOG_INFO(Core,
+                 "[RUNAHEAD-PROF] ckpt_us: wait={:.0f} tcpu={:.0f}({:.1f}K) sm={:.0f}({:.1f}K) "
+                 "am={:.0f}({:.1f}K) dsp={:.0f}({:.1f}K) kern={:.0f}({:.1f}K) "
+                 "gpu={:.0f}({:.1f}K) ram={:.0f}",
+                 cu(0), cu(1), cb(0), cu(2), cb(1), cu(3), cb(2), cu(4), cb(3), cu(5), cb(4),
+                 cu(6), cb(5), cu(7));
+    }
+    if (run_ahead_rb_count > 0) {
+        const auto ru = [&](std::size_t i) {
+            return static_cast<double>(run_ahead_rb_parts_us[i]) / run_ahead_rb_count;
+        };
+        LOG_INFO(Core,
+                 "[RUNAHEAD-PROF] rb_us: ram={:.0f} wait={:.0f} prep={:.0f} tcpu={:.0f} "
+                 "sm={:.0f} am={:.0f} dsp={:.0f} mkg={:.0f}",
+                 ru(0), ru(1), ru(2), ru(3), ru(4), ru(5), ru(6), ru(7));
+    }
+
+    run_ahead_telemetry_frames = 0;
+    run_ahead_ckpt_us_sum = 0;
+    run_ahead_ckpt_count = 0;
+    run_ahead_rb_us_sum = 0;
+    run_ahead_rb_count = 0;
+    run_ahead_dirty_pages_sum = 0;
+    run_ahead_faults_sum = 0;
+    run_ahead_telemetry_active_steps = 0;
+    run_ahead_ckpt_parts_us = {};
+    run_ahead_ckpt_parts_bytes = {};
+    run_ahead_rb_parts_us = {};
 }
 
 template <class Archive>

@@ -16,6 +16,7 @@
 #include "core/file_sys/archive_backend.h"
 #include "core/hle/result.h"
 #include "core/loader/loader.h"
+#include "core/memory.h"
 
 namespace FileSys {
 
@@ -29,6 +30,20 @@ struct NCCHData {
 private:
     template <class Archive>
     void serialize(Archive& ar, const unsigned int) {
+        if (Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+            if constexpr (Archive::is_saving::value) {
+                const u32 r_id = RomFSReader::PreserveForRunAhead(romfs_file);
+                const u32 u_id = RomFSReader::PreserveForRunAhead(update_romfs_file);
+                ar << r_id << u_id;
+            } else {
+                u32 r_id = 0;
+                u32 u_id = 0;
+                ar >> r_id >> u_id;
+                romfs_file = RomFSReader::LookupPreservedForRunAhead(r_id);
+                update_romfs_file = RomFSReader::LookupPreservedForRunAhead(u_id);
+            }
+            return;
+        }
         ar & icon;
         ar & logo;
         ar & banner;
@@ -53,6 +68,16 @@ public:
     Result Format(const Path& path, const FileSys::ArchiveFormatInfo& format_info, u64 program_id,
                   u32 directory_buckets, u32 file_buckets) override;
     ResultVal<ArchiveFormatInfo> GetFormatInfo(const Path& path, u64 program_id) const override;
+
+    void CopyStaticBlobsFrom(const ArchiveFactory_SelfNCCH& other) {
+        for (auto& [pid, data] : ncch_data) {
+            if (auto it = other.ncch_data.find(pid); it != other.ncch_data.end()) {
+                data.icon = it->second.icon;
+                data.logo = it->second.logo;
+                data.banner = it->second.banner;
+            }
+        }
+    }
 
 private:
     /// Mapping of ProgramId -> NCCHData

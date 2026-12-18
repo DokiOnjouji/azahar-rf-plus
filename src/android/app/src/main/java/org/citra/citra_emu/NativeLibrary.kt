@@ -283,6 +283,12 @@ object NativeLibrary {
     )
 
     /**
+     * Updates the latency mode and run-ahead frame count live from the next frame on without
+     * reloading all settings.
+     */
+    external fun setLatencySettings(latencyMode: Int, runAheadFrames: Int)
+
+    /**
      * Opens Vulkan with the given driver in place of the system's, if there is one. With
      * [probeCustomDriver] that driver has to show that it works on this device first.
      * @return Whether the given driver was taken; the system's is used otherwise.

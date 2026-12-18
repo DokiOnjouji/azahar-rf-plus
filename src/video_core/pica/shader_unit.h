@@ -8,7 +8,9 @@
 #include <functional>
 #include <span>
 #include <boost/serialization/base_object.hpp>
+#include <boost/serialization/binary_object.hpp>
 
+#include "core/memory.h"
 #include "video_core/pica/output_vertex.h"
 
 namespace Pica {
@@ -78,6 +80,16 @@ private:
     friend class boost::serialization::access;
     template <class Archive>
     void serialize(Archive& ar, const u32 file_version) {
+        if (Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+            ar& boost::serialization::make_binary_object(input.data(), sizeof(input));
+            ar& boost::serialization::make_binary_object(temporary.data(), sizeof(temporary));
+            ar& boost::serialization::make_binary_object(output.data(), sizeof(output));
+            ar & output_bank;
+            ar& boost::serialization::make_binary_object(conditional_code, sizeof(conditional_code));
+            ar& boost::serialization::make_binary_object(address_registers,
+                                                         sizeof(address_registers));
+            return;
+        }
         ar & input;
         ar & temporary;
         ar & output;
@@ -115,6 +127,12 @@ private:
     friend class boost::serialization::access;
     template <class Archive>
     void serialize(Archive& ar, const u32 file_version) {
+        if (Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+            ar& boost::serialization::make_binary_object(buffer.data(), sizeof(buffer));
+            ar & emit_state.raw;
+            ar & output_mask;
+            return;
+        }
         ar & buffer;
         ar & emit_state.raw;
         ar & output_mask;

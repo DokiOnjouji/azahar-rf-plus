@@ -645,6 +645,9 @@ public:
      */
     void SaveMacAddress();
 
+    /// Transfers the immutable 32 KiB CFG buffer and archive handle across Run-Ahead rollbacks.
+    void MoveConfigStateFrom(Module& other);
+
 private:
     void UpdatePreferredRegionCode();
     SystemLanguage GetRawSystemLanguage();

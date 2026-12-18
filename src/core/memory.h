@@ -28,6 +28,7 @@ class Process;
 
 namespace Core {
 class System;
+class RunAheadRamDelta;
 }
 
 namespace AudioCore {
@@ -1007,6 +1008,33 @@ public:
     /// modified (e.g. kernel allocation zeroing, AAC PCM writeback, Luma physical alias).
     /// Zero-cost fast path when no page in the range carries a rasterizer or GPU-guard mark.
     void InvalidatePhysicalRegion(PAddr addr, u32 size);
+
+    /// Binds/unbinds the active Run-Ahead dirty-page undo log (nullptr when inactive).
+    void SetRunAheadRamDelta(Core::RunAheadRamDelta* delta);
+    [[nodiscard]] Core::RunAheadRamDelta* GetRunAheadRamDelta() const;
+
+    /// Configures a RunAheadRamDelta with FCRAM, VRAM, N3DS extra RAM, and DSP RAM regions.
+    void ConfigureRunAheadRamDelta(Core::RunAheadRamDelta& delta) const;
+
+    /// Updates a RunAheadRamDelta's hardware write-protection FaultView to the current page table.
+    void UpdateRunAheadFaultView(Core::RunAheadRamDelta& delta) const;
+
+    /// Records a host/HLE/GPU write into guest RAM during Run-Ahead speculation (no-op when off).
+    void RecordRunAheadWritePtr(const void* ptr, std::size_t size) const;
+    void RecordRunAheadWritePAddr(PAddr addr, u32 size) const;
+
+    /// Enables lightweight Run-Ahead checkpoint mode for Boost.Serialization: skips the 134-266 MiB
+    /// guest RAM blobs (handled by RunAheadRamDelta) and serializes PageTable shared_ptrs as
+    /// 4-byte indices into the live page_table_list (avoiding 33 MiB PageTable allocations).
+    void SetRunAheadCheckpointMode(bool active);
+    [[nodiscard]] bool IsRunAheadCheckpointMode() const;
+    [[nodiscard]] u32 GetPreservedPageTableIndex(const std::shared_ptr<PageTable>& pt) const;
+    [[nodiscard]] std::shared_ptr<PageTable> GetPreservedPageTable(u32 index) const;
+
+    /// Thread-local active checkpoint helpers for serializers without a MemorySystem& reference.
+    [[nodiscard]] static bool ActiveRunAheadCheckpointMode();
+    [[nodiscard]] static u32 ActivePreservedPageTableIndex(const std::shared_ptr<PageTable>& pt);
+    [[nodiscard]] static std::shared_ptr<PageTable> ActivePreservedPageTable(u32 index);
 
     /// For a rasterizer-accessible PAddr, gets a list of all possible VAddr
     std::vector<VAddr> PhysicalToVirtualAddressForRasterizer(PAddr addr);

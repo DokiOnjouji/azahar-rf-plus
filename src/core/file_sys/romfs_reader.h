@@ -5,6 +5,7 @@
 #pragma once
 
 #include <array>
+#include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <boost/serialization/array.hpp>
@@ -34,6 +35,12 @@ public:
     virtual std::size_t ReadFile(std::size_t offset, std::size_t length, u8* buffer) = 0;
     virtual bool AllowsCachedReads() const = 0;
     virtual bool CacheReady(std::size_t file_offset, std::size_t length) = 0;
+
+    /// Preserves read-only RomFSReader instances (and their open OS/SAF file descriptors and
+    /// warm LRU caches) across in-place Run-Ahead rollbacks.
+    static u32 PreserveForRunAhead(const std::shared_ptr<RomFSReader>& reader);
+    static std::shared_ptr<RomFSReader> LookupPreservedForRunAhead(u32 id);
+    static void ClearPreservedForRunAhead();
 
 private:
     template <class Archive>

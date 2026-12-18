@@ -538,8 +538,14 @@ private:
     friend class boost::serialization::access;
     template <class Archive>
     void serialize(Archive& ar, const u32 file_version) {
-        ar & regs_lcd;
-        ar & regs.reg_array;
+        if (Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+            ar& boost::serialization::make_binary_object(&regs_lcd, sizeof(regs_lcd));
+            ar& boost::serialization::make_binary_object(regs.reg_array.data(),
+                                                         sizeof(regs.reg_array));
+        } else {
+            ar & regs_lcd;
+            ar & regs.reg_array;
+        }
         ar & gs_unit;
         ar & vs_setup;
         ar & gs_setup;

@@ -28,6 +28,7 @@
 #include "core/hle/service/fs/archive.h"
 #include "core/hle/service/http/http_c.h"
 #include "core/hw/aes/key.h"
+#include "core/memory.h"
 
 SERIALIZE_EXPORT_IMPL(Service::HTTP::HTTP_C)
 SERIALIZE_EXPORT_IMPL(Service::HTTP::SessionData)
@@ -2378,6 +2379,9 @@ void HTTP_C::DecryptClCertA() {
 }
 
 URLReplacer::URLReplacer() {
+    if (Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+        return;
+    }
     const std::string path{fmt::format("{}/http_hle_replace_rules.txt",
                                        FileUtil::GetUserPath(FileUtil::UserPath::SysDataDir))};
 

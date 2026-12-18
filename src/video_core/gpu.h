@@ -13,6 +13,7 @@
 #include "core/hle/result.h"
 #include "core/hle/service/gsp/gsp_interrupt.h"
 #include "core/memory/gpu_wait_reason.h"
+#include "core/run_ahead_ram.h"
 #include "video_core/heuristics/pacing_policy.h"
 
 namespace Service::GSP {
@@ -181,11 +182,25 @@ public:
 
     /// Detaches GSP interrupt callbacks, unschedules VBlank timing, and clears transient decoder
     /// queue state before reusing GPU (Vulkan + shader/pipeline cache) across a save-state load.
-    void PrepareForStateLoad();
+    /// When `for_run_ahead` is true, preserves learned early-completion tables (`early_known`,
+    /// `early_at`), list scan state, and display refresh counters across rollbacks.
+    void PrepareForStateLoad(bool for_run_ahead = false);
 
     /// Re-registers GPU::VBlankCallback after Core::Timing has been reset and re-enables GPU
     /// reference tracking in MemorySystem.
     void RebindTiming();
+
+    /// Recomputes `next_vblank_ticks` from the deserialized Core::Timing clock after a Run-Ahead
+    /// rollback so `PaceCompletion()` paces interrupts on the very first canonical command list.
+    void SyncNextVBlankTicks();
+
+    /// Suppresses display presentation and frame-limiter waits during Run-Ahead canonical frames.
+    void SetRunAheadSuppressPresent(bool suppress);
+    [[nodiscard]] bool IsRunAheadSuppressPresent() const;
+
+    /// Invalidates only the GPU-visible RAM/VRAM pages rolled back by RunAheadRamDelta (preserving
+    /// all untouched textures, pipelines, and render targets in RasterizerCache).
+    void InvalidateRunAheadPages(std::span<const Core::RunAheadRamDelta::RestoredPage> pages);
 
 private:
     void DecoderLoop();

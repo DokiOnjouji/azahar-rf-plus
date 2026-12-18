@@ -1544,6 +1544,18 @@ class SettingsFragmentPresenter(
                     IntSetting.LATENCY_MODE.defaultValue
                 )
             )
+            add(
+                SingleChoiceSetting(
+                    editingSettings,
+                    IntSetting.RUN_AHEAD_FRAMES,
+                    R.string.run_ahead_frames,
+                    R.string.run_ahead_frames_description,
+                    R.array.runAheadFramesNames,
+                    R.array.runAheadFramesValues,
+                    IntSetting.RUN_AHEAD_FRAMES.key,
+                    IntSetting.RUN_AHEAD_FRAMES.defaultValue
+                )
+            )
 
             // Disabled until custom texture implementation gets rewrite, current one overloads RAM
             // and crashes Citra.

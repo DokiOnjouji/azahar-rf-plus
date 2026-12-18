@@ -103,7 +103,7 @@ void FS_USER::OpenFile(Kernel::HLERequestContext& ctx) {
     async_data->pre_timer = std::chrono::steady_clock::now();
 
     ctx.RunOnThreadWorker(
-        fs_async_worker,
+        GetAsyncWorker(),
         [this, async_data](Kernel::HLERequestContext& ctx) {
             async_data->file =
                 archives.OpenFileFromArchive(async_data->archive_handle, async_data->file_path,
@@ -210,7 +210,7 @@ void FS_USER::OpenFileDirectly(Kernel::HLERequestContext& ctx) {
     async_data->pre_timer = std::chrono::steady_clock::now();
 
     ctx.RunOnThreadWorker(
-        fs_async_worker,
+        GetAsyncWorker(),
         [this, async_data](Kernel::HLERequestContext& ctx) {
             async_data->archive_handle = archives.OpenArchive(
                 async_data->archive_id, async_data->archive_path, async_data->program_id);
@@ -286,7 +286,7 @@ void FS_USER::DeleteFile(Kernel::HLERequestContext& ctx) {
     async_data->file_path = file_path;
 
     ctx.RunOnThreadWorker(
-        fs_async_worker,
+        GetAsyncWorker(),
         [this, async_data](Kernel::HLERequestContext& ctx) {
             async_data->res =
                 archives.DeleteFileFromArchive(async_data->archive_handle, async_data->file_path);
@@ -345,7 +345,7 @@ void FS_USER::RenameFile(Kernel::HLERequestContext& ctx) {
     async_data->dest_file_path = dest_file_path;
 
     ctx.RunOnThreadWorker(
-        fs_async_worker,
+        GetAsyncWorker(),
         [this, async_data](Kernel::HLERequestContext& ctx) {
             async_data->res = archives.RenameFileBetweenArchives(
                 async_data->src_archive_handle, async_data->src_file_path,
@@ -391,7 +391,7 @@ void FS_USER::DeleteDirectory(Kernel::HLERequestContext& ctx) {
     async_data->dir_path = dir_path;
 
     ctx.RunOnThreadWorker(
-        fs_async_worker,
+        GetAsyncWorker(),
         [this, async_data](Kernel::HLERequestContext& ctx) {
             async_data->res = archives.DeleteDirectoryFromArchive(async_data->archive_handle,
                                                                   async_data->dir_path);
@@ -436,7 +436,7 @@ void FS_USER::DeleteDirectoryRecursively(Kernel::HLERequestContext& ctx) {
     async_data->dir_path = dir_path;
 
     ctx.RunOnThreadWorker(
-        fs_async_worker,
+        GetAsyncWorker(),
         [this, async_data](Kernel::HLERequestContext& ctx) {
             async_data->res = archives.DeleteDirectoryRecursivelyFromArchive(
                 async_data->archive_handle, async_data->dir_path);
@@ -487,7 +487,7 @@ void FS_USER::CreateFile(Kernel::HLERequestContext& ctx) {
     async_data->attributes = attributes;
 
     ctx.RunOnThreadWorker(
-        fs_async_worker,
+        GetAsyncWorker(),
         [this, async_data](Kernel::HLERequestContext& ctx) {
             async_data->res =
                 archives.CreateFileInArchive(async_data->archive_handle, async_data->file_path,
@@ -534,7 +534,7 @@ void FS_USER::CreateDirectory(Kernel::HLERequestContext& ctx) {
     async_data->attributes = attributes;
 
     ctx.RunOnThreadWorker(
-        fs_async_worker,
+        GetAsyncWorker(),
         [this, async_data](Kernel::HLERequestContext& ctx) {
             async_data->res = archives.CreateDirectoryFromArchive(
                 async_data->archive_handle, async_data->dir_path, async_data->attributes);
@@ -592,7 +592,7 @@ void FS_USER::RenameDirectory(Kernel::HLERequestContext& ctx) {
     async_data->dest_dir_path = dest_dir_path;
 
     ctx.RunOnThreadWorker(
-        fs_async_worker,
+        GetAsyncWorker(),
         [this, async_data](Kernel::HLERequestContext& ctx) {
             async_data->res = archives.RenameDirectoryBetweenArchives(
                 async_data->src_archive_handle, async_data->src_dir_path,
@@ -648,7 +648,7 @@ void FS_USER::OpenDirectory(Kernel::HLERequestContext& ctx) {
     async_data->dir_path = dir_path;
 
     ctx.RunOnThreadWorker(
-        fs_async_worker,
+        GetAsyncWorker(),
         [this, async_data](Kernel::HLERequestContext& ctx) {
             async_data->dir_res =
                 archives.OpenDirectoryFromArchive(async_data->archive_handle, async_data->dir_path);
@@ -718,7 +718,7 @@ void FS_USER::OpenArchive(Kernel::HLERequestContext& ctx) {
     async_data->program_id = program_id;
 
     ctx.RunOnThreadWorker(
-        fs_async_worker,
+        GetAsyncWorker(),
         [this, async_data](Kernel::HLERequestContext& ctx) {
             async_data->handle = archives.OpenArchive(
                 async_data->archive_id, async_data->archive_path, async_data->program_id);
@@ -786,7 +786,7 @@ void FS_USER::ControlArchive(Kernel::HLERequestContext& ctx) {
     async_data->out_buffer = &rp.PopMappedBuffer();
 
     ctx.RunOnThreadWorker(
-        fs_async_worker,
+        GetAsyncWorker(),
         [this, async_data](Kernel::HLERequestContext& ctx) {
             std::vector<u8> in_data(async_data->in_size);
             async_data->in_buffer->Read(in_data.data(), 0, in_data.size());
@@ -827,7 +827,7 @@ void FS_USER::CloseArchive(Kernel::HLERequestContext& ctx) {
     async_data->handle = archive_handle;
 
     ctx.RunOnThreadWorker(
-        fs_async_worker,
+        GetAsyncWorker(),
         [this, async_data](Kernel::HLERequestContext& ctx) {
             async_data->res = archives.CloseArchive(async_data->handle);
             return 0;
@@ -1438,7 +1438,7 @@ void FS_USER::ObsoletedSetSaveDataSecureValue(Kernel::HLERequestContext& ctx) {
     async_data->title_variation = title_variation;
 
     ctx.RunOnThreadWorker(
-        fs_async_worker,
+        GetAsyncWorker(),
         [this, async_data](Kernel::HLERequestContext& ctx) {
             async_data->res = secure_value_backend->ObsoletedSetSaveDataSecureValue(
                 async_data->unique_id, async_data->title_variation, async_data->secure_value_slot,
@@ -1486,7 +1486,7 @@ void FS_USER::ObsoletedGetSaveDataSecureValue(Kernel::HLERequestContext& ctx) {
     async_data->title_variation = title_variation;
 
     ctx.RunOnThreadWorker(
-        fs_async_worker,
+        GetAsyncWorker(),
         [this, async_data](Kernel::HLERequestContext& ctx) {
             async_data->res = secure_value_backend->ObsoletedGetSaveDataSecureValue(
                 async_data->unique_id, async_data->title_variation, async_data->secure_value_slot);
@@ -1551,7 +1551,7 @@ void FS_USER::SetThisSaveDataSecureValue(Kernel::HLERequestContext& ctx) {
     async_data->secure_value_slot = secure_value_slot;
 
     ctx.RunOnThreadWorker(
-        fs_async_worker,
+        GetAsyncWorker(),
         [this, async_data](Kernel::HLERequestContext& ctx) {
             async_data->res = secure_value_backend->SetThisSaveDataSecureValue(
                 async_data->secure_value_slot, async_data->value);
@@ -1594,7 +1594,7 @@ void FS_USER::GetThisSaveDataSecureValue(Kernel::HLERequestContext& ctx) {
     async_data->secure_value_slot = secure_value_slot;
 
     ctx.RunOnThreadWorker(
-        fs_async_worker,
+        GetAsyncWorker(),
         [this, async_data](Kernel::HLERequestContext& ctx) {
             async_data->res =
                 secure_value_backend->GetThisSaveDataSecureValue(async_data->secure_value_slot);
@@ -1646,7 +1646,7 @@ void FS_USER::SetSaveDataSecureValue(Kernel::HLERequestContext& ctx) {
     async_data->flush = flush;
 
     ctx.RunOnThreadWorker(
-        fs_async_worker,
+        GetAsyncWorker(),
         [this, async_data](Kernel::HLERequestContext& ctx) {
             async_data->res = archives.SetSaveDataSecureValue(async_data->archive_handle,
                                                               async_data->secure_value_slot,
@@ -1692,7 +1692,7 @@ void FS_USER::GetSaveDataSecureValue(Kernel::HLERequestContext& ctx) {
     async_data->secure_value_slot = secure_value_slot;
 
     ctx.RunOnThreadWorker(
-        fs_async_worker,
+        GetAsyncWorker(),
         [this, async_data](Kernel::HLERequestContext& ctx) {
             async_data->res = archives.GetSaveDataSecureValue(async_data->archive_handle,
                                                               async_data->secure_value_slot);
@@ -1927,8 +1927,8 @@ FS_USER::FS_USER(Core::System& system)
 template <class Archive>
 void Service::FS::FS_USER::serialize(Archive& ar, const unsigned int) {
     DEBUG_SERIALIZATION_POINT;
-    if (!Archive::is_loading::value) {
-        fs_async_worker.WaitForRequests();
+    if (!Archive::is_loading::value && fs_async_worker) {
+        fs_async_worker->WaitForRequests();
     }
     ar& boost::serialization::base_object<Kernel::SessionRequestHandler>(*this);
     ar & priority;

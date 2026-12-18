@@ -63,6 +63,7 @@ import org.citra.citra_emu.NativeLibrary
 import org.citra.citra_emu.R
 import org.citra.citra_emu.activities.EmulationActivity
 import org.citra.citra_emu.databinding.DialogCheckboxBinding
+import org.citra.citra_emu.databinding.DialogLatencySettingsBinding
 import org.citra.citra_emu.databinding.DialogScreenUpscalingBinding
 import org.citra.citra_emu.databinding.DialogSliderBinding
 import org.citra.citra_emu.databinding.FragmentEmulationBinding
@@ -365,6 +366,11 @@ class EmulationFragment :
 
                 R.id.menu_screen_upscaling -> {
                     showScreenUpscalingDialog()
+                    true
+                }
+
+                R.id.menu_latency_settings -> {
+                    showLatencySettingsDialog()
                     true
                 }
 
@@ -1239,6 +1245,87 @@ class EmulationFragment :
             .setOnDismissListener {
                 if (changed) {
                     screenAdjustmentUtil.saveScreenUpscaling()
+                }
+            }
+            .create()
+            .apply {
+                window?.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+                window?.setGravity(Gravity.BOTTOM or Gravity.START)
+                show()
+            }
+    }
+
+    /**
+     * Quick runtime selector for Latency Mode and Run-Ahead (capped at 2 frames), shown in a
+     * corner without dimming so changes can be felt immediately while playing.
+     */
+    private fun showLatencySettingsDialog() {
+        val dialogBinding = DialogLatencySettingsBinding.inflate(layoutInflater)
+        val latencyNames = resources.getStringArray(R.array.latencyModeShortNames)
+        val latencyValues = resources.getIntArray(R.array.latencyModeValues)
+        val runAheadNames = resources.getStringArray(R.array.runAheadFramesNames)
+        val runAheadValues = resources.getIntArray(R.array.runAheadFramesValues)
+        var latencyMode = activeSettings.get(IntSetting.LATENCY_MODE)
+            .coerceIn(latencyValues.first(), latencyValues.last())
+        var runAhead = activeSettings.get(IntSetting.RUN_AHEAD_FRAMES)
+            .coerceIn(runAheadValues.first(), runAheadValues.last())
+        var changed = false
+
+        dialogBinding.apply {
+            fun applyChoice() {
+                changed = true
+                screenAdjustmentUtil.changeLatencySettings(latencyMode, runAhead)
+            }
+
+            latencyNames.forEachIndexed { index, name ->
+                val button = MaterialRadioButton(latencyModes.context).apply {
+                    id = View.generateViewId()
+                    text = name
+                    isChecked = latencyValues[index] == latencyMode
+                }
+                latencyModes.addView(
+                    button,
+                    RadioGroup.LayoutParams(
+                        RadioGroup.LayoutParams.WRAP_CONTENT,
+                        RadioGroup.LayoutParams.WRAP_CONTENT,
+                        1f
+                    )
+                )
+            }
+
+            runAheadNames.forEachIndexed { index, name ->
+                val button = MaterialRadioButton(runAheadFrames.context).apply {
+                    id = View.generateViewId()
+                    text = name
+                    isChecked = runAheadValues[index] == runAhead
+                }
+                runAheadFrames.addView(
+                    button,
+                    RadioGroup.LayoutParams(
+                        RadioGroup.LayoutParams.WRAP_CONTENT,
+                        RadioGroup.LayoutParams.WRAP_CONTENT,
+                        1f
+                    )
+                )
+            }
+
+            latencyModes.setOnCheckedChangeListener { group, checkedId ->
+                latencyMode = latencyValues[group.indexOfChild(group.findViewById(checkedId))]
+                applyChoice()
+            }
+            runAheadFrames.setOnCheckedChangeListener { group, checkedId ->
+                runAhead = runAheadValues[group.indexOfChild(group.findViewById(checkedId))]
+                applyChoice()
+            }
+        }
+
+        binding.drawerLayout.close()
+        MaterialAlertDialogBuilder(requireContext())
+            .setView(dialogBinding.root)
+            .setPositiveButton(R.string.emulation_done, null)
+            .setOnDismissListener {
+                if (changed) {
+                    screenAdjustmentUtil.saveLatencySettings()
                 }
             }
             .create()
