@@ -202,6 +202,11 @@ public:
     /// all untouched textures, pipelines, and render targets in RasterizerCache).
     void InvalidateRunAheadPages(std::span<const Core::RunAheadRamDelta::RestoredPage> pages);
 
+    /// Waits for the GPU decoder thread to become idle and delivers any pending late interrupts,
+    /// returning true if one or more late interrupts were delivered (indicating GSP/Timing state
+    /// changed after the last command hand-over).
+    [[nodiscard]] bool WaitIdleAndNoteDeliveries();
+
 private:
     void DecoderLoop();
     void StopDecoder();

@@ -48,16 +48,17 @@ public:
         /// held-touch stability so micro-jitter under a resting stylus does not roll back.
         static constexpr std::int32_t TOUCH_DELTA_TOLERANCE = 2;
 
-        /// Numerator of the frame-budget ceiling (85%) above which a frame is counted as
-        /// overloaded; reserves 15% headroom so occasional rollback frames stay on budget.
-        static constexpr std::int64_t OVERLOAD_BUDGET_NUM = 85;
+        /// Numerator of the frame-budget ceiling (96%, ~16.0 ms at 60 Hz) above which a frame is
+        /// counted as overloaded; allows 1f rollbacks completing within the 60 Hz budget (14-16 ms)
+        /// to stay engaged without flapping 1f <-> 0f while still catching sustained frame overruns.
+        static constexpr std::int64_t OVERLOAD_BUDGET_NUM = 96;
 
         /// Denominator for OVERLOAD_BUDGET_NUM.
         static constexpr std::int64_t OVERLOAD_BUDGET_DEN = 100;
 
         /// Consecutive overloaded frames required before auto-disengaging Run-Ahead so
-        /// transient shader/scene spikes do not flap speculation off unnecessarily.
-        static constexpr std::uint32_t OVERLOAD_STREAK_LIMIT = 4;
+        /// transient shader/scene spikes or brief rollback bursts do not flap speculation off.
+        static constexpr std::uint32_t OVERLOAD_STREAK_LIMIT = 6;
 
         /// Minimum frames to remain disengaged after CPU overload before re-probing,
         /// avoiding rapid oscillation in sustained heavy scenes.
@@ -80,8 +81,9 @@ public:
         static constexpr std::uint32_t HOT_PROMOTE_STREAK = 1;
 
         /// Consecutive clean frames before a hot-set page is demoted back to cold
-        /// write-protected tracking so the hot set stays compact across scene changes.
-        static constexpr std::uint32_t HOT_DEMOTE_IDLE = 16;
+        /// write-protected tracking; 64 (~1.0 s at 60 FPS) keeps rotating 20-60 frame scratch
+        /// buffers in the zero-fault hot set while still shedding stale scene pages quickly.
+        static constexpr std::uint32_t HOT_DEMOTE_IDLE = 64;
 
         /// Period (in committed speculative frames) between hot-set memcmp demotion scans;
         /// checking every 4th commit cuts steady-state Commit() memory bandwidth by 75% while

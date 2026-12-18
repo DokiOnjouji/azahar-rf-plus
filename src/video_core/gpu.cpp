@@ -1036,6 +1036,35 @@ GPU::IdleToken GPU::WaitIdle(WaitReason reason) {
     return IdleToken{};
 }
 
+bool GPU::WaitIdleAndNoteDeliveries() {
+    if (!impl->decoder.joinable() || std::this_thread::get_id() == impl->decoder_id.load()) {
+        const bool had_held = render_pace.HasHeld();
+        if (had_held) {
+            FinishHeldTransfer(IdleToken{});
+        }
+        return had_held;
+    }
+    if (impl->has_pending.load()) {
+        const auto start = std::chrono::steady_clock::now();
+        const auto until = start + HANDOFF_SPIN;
+        while (impl->has_pending.load(std::memory_order_relaxed) &&
+               std::chrono::steady_clock::now() < until) {
+            SpinPause();
+        }
+        if (impl->has_pending.load()) {
+            std::unique_lock lock{impl->decoder_mutex};
+            impl->decoder_idle.wait(lock, [this] { return impl->pending == 0; });
+        }
+    }
+    const bool had_late = impl->has_raised.load(std::memory_order_acquire);
+    DeliverInterrupts();
+    const bool had_held = render_pace.HasHeld();
+    if (had_held) {
+        FinishHeldTransfer(IdleToken{});
+    }
+    return had_late || had_held;
+}
+
 void GPU::ResetHeuristics(ResetReason reason, IdleToken) {
     impl->pica.ResetHeuristics(reason == ResetReason::TitleSwitch);
     if (impl->rasterizer != nullptr) {

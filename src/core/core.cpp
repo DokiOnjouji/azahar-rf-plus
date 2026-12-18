@@ -54,6 +54,7 @@
 #include "core/core_timing.h"
 #include "core/dumping/backend.h"
 #include "core/file_sys/bundled_mods.h"
+#include "core/file_sys/disk_archive.h"
 #include "core/file_sys/ncch_container.h"
 #include "core/file_sys/romfs_reader.h"
 #include "core/frontend/image_interface.h"
@@ -367,8 +368,9 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
         kernel.get()) {
         if (kernel->AreAsyncOperationsPending()) {
             // Async completions are Core::Timing events that need RunLoop to keep ticking;
-            // disengage cleanly until the async operation finishes.
-            DisengageRunAhead();
+            // disengage cleanly until the async operation finishes while keeping the audio margin.
+            DisengageRunAhead(/*keep_audio_margin=*/Settings::values.run_ahead_frames.GetValue() >
+                              0);
         } else {
             StepRunAheadAtBoundary();
         }
@@ -1234,6 +1236,7 @@ void System::Shutdown(bool is_deserializing) {
     run_ahead_policy.Reset();
     run_ahead_ram_configured = false;
     FileSys::RomFSReader::ClearPreservedForRunAhead();
+    FileSys::DiskFile::ClearPreservedForRunAhead();
 
 #ifdef ENABLE_SCRIPTING
     // Stop the RPC server before anything its requests may touch is torn down
@@ -1560,9 +1563,12 @@ bool System::IsRunAheadEligible() const {
     return Service::HID::GetModule(const_cast<System&>(*this)) != nullptr;
 }
 
-void System::DisengageRunAhead() {
+void System::DisengageRunAhead(bool keep_audio_margin) {
     if (run_ahead_phase == RunAheadPhase::Idle && !run_ahead_ram.IsTracking() &&
         run_ahead_ckpt_ring_count == 0) {
+        if (!keep_audio_margin && dsp_core) {
+            dsp_core->SetRunAheadAudioMode(0);
+        }
         run_ahead_boundary_pending = false;
         run_ahead_speculation_aborted.store(false, std::memory_order_relaxed);
         return;
@@ -1572,7 +1578,9 @@ void System::DisengageRunAhead() {
             dsp_core->CommitSpeculativeAudio();
         }
         dsp_core->SetSpeculativeAudioCapture(false);
-        dsp_core->SetRunAheadAudioMode(0);
+        if (!keep_audio_margin) {
+            dsp_core->SetRunAheadAudioMode(0);
+        }
     }
     if (gpu) {
         gpu->SetRunAheadSuppressPresent(false);
@@ -1610,11 +1618,6 @@ bool System::CaptureRunAheadCheckpoint() {
             std::chrono::duration_cast<std::chrono::microseconds>(b - a).count());
     };
 
-    // Ensure all queued GPU work completes and held transfers settle before capturing registers.
-    gpu->WaitIdle();
-    gpu->FinishHeldTransfer();
-    const auto t_wait = std::chrono::steady_clock::now();
-
     if (!run_ahead_ram_configured) {
         memory->ConfigureRunAheadRamDelta(run_ahead_ram);
         run_ahead_ram_configured = true;
@@ -1624,14 +1627,9 @@ bool System::CaptureRunAheadCheckpoint() {
     const u32 slot_idx =
         (run_ahead_ckpt_ring_head + run_ahead_ckpt_ring_count) % RunAheadRamDelta::MAX_SLOTS;
     auto& ckpt_buf = run_ahead_checkpoint_ring[slot_idx];
-    ckpt_buf.clear();
     if (ckpt_buf.capacity() < 512 * 1024) {
         ckpt_buf.reserve(512 * 1024);
     }
-
-    std::array<u64, 6> part_bytes{};
-    std::array<u64, 8> part_us{};
-    part_us[0] = us_since(t0, t_wait);
 
     try {
         memory->SetRunAheadCheckpointMode(true);
@@ -1641,51 +1639,41 @@ bool System::CaptureRunAheadCheckpoint() {
             memory->SetRunAheadCheckpointMode(false);
         });
 
-        VectorOutBuf out_buf(ckpt_buf);
-        std::ostream os(&out_buf);
-        oarchive ar(os, boost::archive::no_header | boost::archive::no_codecvt);
+        // Overlap CPU-side serialization (timing, cpu_cores, service_manager, archive_manager,
+        // dsp_hle, memory, kernel) with the GPU decoder thread finishing the just-ended frame.
+        // Wait for GPU idle right before serializing GPU registers & capturing RAM; if WaitIdle
+        // delivers a rare late GPU interrupt or held transfer (mutating GSP/Timing), retry once.
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            ckpt_buf.clear();
+            VectorOutBuf out_buf(ckpt_buf);
+            std::ostream os(&out_buf);
+            oarchive ar(os, boost::archive::no_header | boost::archive::no_codecvt);
 
-        const auto ts0 = std::chrono::steady_clock::now();
-        const std::size_t b0 = out_buf.WrittenSize();
-        const u32 num_cores = GetNumCores();
-        ar&* timing.get();
-        for (u32 i = 0; i < num_cores; ++i) {
-            ar&* cpu_cores[i].get();
+            const u32 num_cores = GetNumCores();
+            ar&* timing.get();
+            for (u32 i = 0; i < num_cores; ++i) {
+                ar&* cpu_cores[i].get();
+            }
+            ar&* service_manager.get();
+            ar&* archive_manager.get();
+            ar&* dsp_hle;
+            ar&* memory.get();
+            ar&* kernel.get();
+
+            if (gpu->WaitIdleAndNoteDeliveries() && attempt == 0) {
+                continue;
+            }
+
+            ar&* gpu.get();
+            ar & movie;
+            out_buf.Finalize();
+            break;
         }
-        const auto ts1 = std::chrono::steady_clock::now();
-        const std::size_t b1 = out_buf.WrittenSize();
-        ar&* service_manager.get();
-        const auto ts2 = std::chrono::steady_clock::now();
-        const std::size_t b2 = out_buf.WrittenSize();
-        ar&* archive_manager.get();
-        const auto ts3 = std::chrono::steady_clock::now();
-        const std::size_t b3 = out_buf.WrittenSize();
-        ar&* dsp_hle;
-        const auto ts4 = std::chrono::steady_clock::now();
-        const std::size_t b4 = out_buf.WrittenSize();
-        ar&* memory.get();
-        ar&* kernel.get();
-        const auto ts5 = std::chrono::steady_clock::now();
-        const std::size_t b5 = out_buf.WrittenSize();
-        ar&* gpu.get();
-        ar & movie;
-        const auto ts6 = std::chrono::steady_clock::now();
-        const std::size_t b6 = out_buf.WrittenSize();
-        out_buf.Finalize();
-
-        part_us[1] = us_since(ts0, ts1);
-        part_us[2] = us_since(ts1, ts2);
-        part_us[3] = us_since(ts2, ts3);
-        part_us[4] = us_since(ts3, ts4);
-        part_us[5] = us_since(ts4, ts5);
-        part_us[6] = us_since(ts5, ts6);
-        part_bytes = {b1 - b0, b2 - b1, b3 - b2, b4 - b3, b5 - b4, b6 - b5};
     } catch (const std::exception& e) {
         LOG_ERROR(Core, "[RUNAHEAD] Checkpoint capture failed: {}", e.what());
         return false;
     }
 
-    const auto t_ram0 = std::chrono::steady_clock::now();
     ++run_ahead_ckpt_ring_count;
     run_ahead_last_ckpt_bytes = ckpt_buf.size();
     memory->SetRunAheadRamDelta(&run_ahead_ram);
@@ -1693,13 +1681,6 @@ bool System::CaptureRunAheadCheckpoint() {
     run_ahead_speculation_aborted.store(false, std::memory_order_relaxed);
 
     const auto t1 = std::chrono::steady_clock::now();
-    part_us[7] = us_since(t_ram0, t1);
-    for (std::size_t i = 0; i < 8; ++i) {
-        run_ahead_ckpt_parts_us[i] += part_us[i];
-    }
-    for (std::size_t i = 0; i < 6; ++i) {
-        run_ahead_ckpt_parts_bytes[i] += part_bytes[i];
-    }
     run_ahead_last_ckpt_us = us_since(t0, t1);
     run_ahead_ckpt_us_sum += run_ahead_last_ckpt_us;
     ++run_ahead_ckpt_count;
@@ -1724,16 +1705,13 @@ bool System::RestoreRunAheadCheckpoint() {
 
     dsp_core->DiscardSpeculativeAudio();
     gpu->WaitIdle();
-    const auto tr_wait = std::chrono::steady_clock::now();
 
     run_ahead_restored_pages.clear();
     run_ahead_ram.Rollback(&run_ahead_restored_pages, /*keep_armed=*/true);
     memory->SetRunAheadRamDelta(nullptr);
-    const auto tr1 = std::chrono::steady_clock::now();
 
     // Targeted RasterizerCache invalidation for GPU-visible pages restored by the undo log.
     gpu->InvalidateRunAheadPages(run_ahead_restored_pages);
-    const auto tr2 = std::chrono::steady_clock::now();
 
     const auto prev_am = Service::AM::GetModule(*this);
     const auto prev_hid = Service::HID::GetModule(*this);
@@ -1783,43 +1761,25 @@ bool System::RestoreRunAheadCheckpoint() {
     }
     dsp_hle->RebindTiming();
     gpu->RebindTiming();
-    const auto tr3 = std::chrono::steady_clock::now();
-
-    std::array<u64, 8> rb_us{};
-    rb_us[0] = us_since(tr_wait, tr1);
-    rb_us[1] = us_since(t0, tr_wait);
-    rb_us[2] = us_since(tr2, tr3);
 
     try {
         VectorInBuf in_buf(oldest_ckpt_buf);
         std::istream is(&in_buf);
         iarchive ar(is, boost::archive::no_header | boost::archive::no_codecvt);
 
-        const auto td0 = std::chrono::steady_clock::now();
         ar&* timing.get();
         for (u32 i = 0; i < num_cores; ++i) {
             ar&* cpu_cores[i].get();
         }
-        const auto td1 = std::chrono::steady_clock::now();
         ar&* service_manager.get();
-        const auto td2 = std::chrono::steady_clock::now();
         ar&* archive_manager.get();
-        const auto td3 = std::chrono::steady_clock::now();
         ar&* dsp_hle;
-        const auto td4 = std::chrono::steady_clock::now();
         ar&* memory.get();
         dsp_hle->FinishStateLoad();
         ar&* kernel.get();
         ar&* gpu.get();
         gpu->SyncNextVBlankTicks();
         ar & movie;
-        const auto td5 = std::chrono::steady_clock::now();
-
-        rb_us[3] = us_since(td0, td1);
-        rb_us[4] = us_since(td1, td2);
-        rb_us[5] = us_since(td2, td3);
-        rb_us[6] = us_since(td3, td4);
-        rb_us[7] = us_since(td4, td5);
     } catch (const std::exception& e) {
         LOG_ERROR(Core, "[RUNAHEAD] Checkpoint restore failed: {}", e.what());
         return false;
@@ -1907,9 +1867,6 @@ bool System::RestoreRunAheadCheckpoint() {
     run_ahead_ckpt_ring_count = 0;
 
     const auto t1 = std::chrono::steady_clock::now();
-    for (std::size_t i = 0; i < 8; ++i) {
-        run_ahead_rb_parts_us[i] += rb_us[i];
-    }
     run_ahead_last_rb_us = us_since(t0, t1);
     run_ahead_rb_us_sum += run_ahead_last_rb_us;
     ++run_ahead_rb_count;
@@ -1936,7 +1893,8 @@ void System::StepRunAheadAtBoundary() {
             run_ahead_speculation_aborted.exchange(false, std::memory_order_acq_rel) ||
             run_ahead_ram.Overflowed();
         if (aborted || run_ahead_remaining_prime == 0 || !IsRunAheadEligible()) {
-            DisengageRunAhead();
+            DisengageRunAhead(/*keep_audio_margin=*/Settings::values.run_ahead_frames.GetValue() >
+                              0);
             return;
         }
         run_ahead_ram.SealActiveSlot();
@@ -1947,7 +1905,8 @@ void System::StepRunAheadAtBoundary() {
             run_ahead_phase = suppress_next ? RunAheadPhase::PrimingSpeculative
                                             : RunAheadPhase::RunningSpeculative;
         } else {
-            DisengageRunAhead();
+            DisengageRunAhead(/*keep_audio_margin=*/Settings::values.run_ahead_frames.GetValue() >
+                              0);
         }
         return;
     }
@@ -1961,7 +1920,7 @@ void System::StepRunAheadAtBoundary() {
         const u32 depth = std::min(requested, run_ahead_target_depth);
         auto hid = Service::HID::GetModule(*this);
         if (depth == 0 || !IsRunAheadEligible() || !hid) {
-            DisengageRunAhead();
+            DisengageRunAhead(/*keep_audio_margin=*/requested > 0);
             return;
         }
         const auto fresh_input = hid->SampleLiveHostInput();
@@ -1979,7 +1938,7 @@ void System::StepRunAheadAtBoundary() {
             run_ahead_phase = suppress_next ? RunAheadPhase::PrimingSpeculative
                                             : RunAheadPhase::RunningSpeculative;
         } else {
-            DisengageRunAhead();
+            DisengageRunAhead(/*keep_audio_margin=*/requested > 0);
         }
         return;
     }
@@ -2009,7 +1968,7 @@ void System::StepRunAheadAtBoundary() {
     switch (decision.action) {
     case RunAheadPolicy::Action::Bypass:
     case RunAheadPolicy::Action::DisengageAndBypass:
-        DisengageRunAhead();
+        DisengageRunAhead(/*keep_audio_margin=*/inputs.configured_frames > 0);
         if (inputs.configured_frames == 0) {
             for (auto& core : cpu_cores) {
                 core->SyncRunAheadJitMode(false);
@@ -2032,7 +1991,7 @@ void System::StepRunAheadAtBoundary() {
             run_ahead_phase = suppress_next ? RunAheadPhase::PrimingSpeculative
                                             : RunAheadPhase::RunningSpeculative;
         } else {
-            DisengageRunAhead();
+            DisengageRunAhead(/*keep_audio_margin=*/inputs.configured_frames > 0);
         }
         break;
     }
@@ -2068,7 +2027,7 @@ void System::StepRunAheadAtBoundary() {
             run_ahead_phase = suppress_next ? RunAheadPhase::PrimingSpeculative
                                             : RunAheadPhase::RunningSpeculative;
         } else {
-            DisengageRunAhead();
+            DisengageRunAhead(/*keep_audio_margin=*/inputs.configured_frames > 0);
         }
         break;
     }
@@ -2088,7 +2047,7 @@ void System::StepRunAheadAtBoundary() {
             gpu->SetRunAheadSuppressPresent(true);
             run_ahead_phase = RunAheadPhase::RunningCanonicalThenSpec;
         } else {
-            DisengageRunAhead();
+            DisengageRunAhead(/*keep_audio_margin=*/inputs.configured_frames > 0);
         }
         break;
     }
@@ -2136,30 +2095,6 @@ void System::LogRunAheadTelemetryIfDue() {
              stats.overload_disengages, stats.depth_step_downs, avg_ckpt_us,
              static_cast<double>(run_ahead_last_ckpt_bytes) / 1024.0, avg_rb_us, avg_dirty,
              run_ahead_ram.HotPageCount(), avg_faults);
-    if (run_ahead_ckpt_count > 0) {
-        const auto cu = [&](std::size_t i) {
-            return static_cast<double>(run_ahead_ckpt_parts_us[i]) / run_ahead_ckpt_count;
-        };
-        const auto cb = [&](std::size_t i) {
-            return static_cast<double>(run_ahead_ckpt_parts_bytes[i]) /
-                   (1024.0 * run_ahead_ckpt_count);
-        };
-        LOG_INFO(Core,
-                 "[RUNAHEAD-PROF] ckpt_us: wait={:.0f} tcpu={:.0f}({:.1f}K) sm={:.0f}({:.1f}K) "
-                 "am={:.0f}({:.1f}K) dsp={:.0f}({:.1f}K) kern={:.0f}({:.1f}K) "
-                 "gpu={:.0f}({:.1f}K) ram={:.0f}",
-                 cu(0), cu(1), cb(0), cu(2), cb(1), cu(3), cb(2), cu(4), cb(3), cu(5), cb(4),
-                 cu(6), cb(5), cu(7));
-    }
-    if (run_ahead_rb_count > 0) {
-        const auto ru = [&](std::size_t i) {
-            return static_cast<double>(run_ahead_rb_parts_us[i]) / run_ahead_rb_count;
-        };
-        LOG_INFO(Core,
-                 "[RUNAHEAD-PROF] rb_us: ram={:.0f} wait={:.0f} prep={:.0f} tcpu={:.0f} "
-                 "sm={:.0f} am={:.0f} dsp={:.0f} mkg={:.0f}",
-                 ru(0), ru(1), ru(2), ru(3), ru(4), ru(5), ru(6), ru(7));
-    }
 
     run_ahead_telemetry_frames = 0;
     run_ahead_ckpt_us_sum = 0;
@@ -2169,9 +2104,6 @@ void System::LogRunAheadTelemetryIfDue() {
     run_ahead_dirty_pages_sum = 0;
     run_ahead_faults_sum = 0;
     run_ahead_telemetry_active_steps = 0;
-    run_ahead_ckpt_parts_us = {};
-    run_ahead_ckpt_parts_bytes = {};
-    run_ahead_rb_parts_us = {};
 }
 
 template <class Archive>

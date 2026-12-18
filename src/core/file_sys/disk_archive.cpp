@@ -6,11 +6,14 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <mutex>
+#include <unordered_map>
 #include "common/archives.h"
 #include "common/common_types.h"
 #include "common/file_util.h"
 #include "common/logging/log.h"
 #include "common/string_util.h"
+#include "core/core.h"
 #include "core/file_sys/disk_archive.h"
 #include "core/file_sys/errors.h"
 
@@ -18,6 +21,54 @@ SERIALIZE_EXPORT_IMPL(FileSys::DiskFile)
 SERIALIZE_EXPORT_IMPL(FileSys::DiskDirectory)
 
 namespace FileSys {
+
+namespace {
+std::mutex g_preserved_disk_files_mutex;
+std::unordered_map<u32, std::unique_ptr<FileUtil::IOFile>> g_preserved_disk_files;
+u32 g_next_disk_file_preserve_id = 1;
+} // namespace
+
+DiskFile::~DiskFile() {
+    if (run_ahead_preserve_id != 0 && file && Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+        StashForRunAhead(run_ahead_preserve_id, std::move(file));
+    }
+}
+
+u32 DiskFile::AllocateRunAheadPreserveId() {
+    std::scoped_lock lock{g_preserved_disk_files_mutex};
+    const u32 id = g_next_disk_file_preserve_id++;
+    if (g_next_disk_file_preserve_id == 0) {
+        g_next_disk_file_preserve_id = 1;
+    }
+    return id;
+}
+
+void DiskFile::StashForRunAhead(u32 id, std::unique_ptr<FileUtil::IOFile> io_file) {
+    if (id == 0 || !io_file) {
+        return;
+    }
+    std::scoped_lock lock{g_preserved_disk_files_mutex};
+    g_preserved_disk_files[id] = std::move(io_file);
+}
+
+std::unique_ptr<FileUtil::IOFile> DiskFile::TakePreservedForRunAhead(u32 id) {
+    if (id == 0) {
+        return nullptr;
+    }
+    std::scoped_lock lock{g_preserved_disk_files_mutex};
+    auto it = g_preserved_disk_files.find(id);
+    if (it == g_preserved_disk_files.end()) {
+        return nullptr;
+    }
+    auto res = std::move(it->second);
+    g_preserved_disk_files.erase(it);
+    return res;
+}
+
+void DiskFile::ClearPreservedForRunAhead() {
+    std::scoped_lock lock{g_preserved_disk_files_mutex};
+    g_preserved_disk_files.clear();
+}
 
 ResultVal<std::size_t> DiskFile::Read(const u64 offset, const std::size_t length,
                                       u8* buffer) const {
@@ -38,6 +89,9 @@ ResultVal<std::size_t> DiskFile::Write(const u64 offset, const std::size_t lengt
                                        const bool update_timestamp, const u8* buffer) {
     if (!mode.write_flag)
         return ResultInvalidOpenFlags;
+    if (Core::System::GetInstance().IsRunAheadSpeculating()) {
+        Core::System::GetInstance().NoteRunAheadSpeculationAbort();
+    }
 
     if (!file->Seek(static_cast<s64>(offset), SEEK_SET)) {
         LOG_ERROR(Service_FS, "Seek failed writing {} at offset 0x{:x}", file->Filename(), offset);
@@ -67,6 +121,9 @@ bool DiskFile::SetSize(const u64 size) const {
     if (!mode.write_flag || file->GetSize() == size) {
         return true;
     }
+    if (Core::System::GetInstance().IsRunAheadSpeculating()) {
+        Core::System::GetInstance().NoteRunAheadSpeculationAbort();
+    }
     if (!file->Resize(size) || !file->Flush()) {
         LOG_ERROR(Service_FS, "SetSize({}) failed on {}", size, file->Filename());
         return false;
@@ -75,6 +132,9 @@ bool DiskFile::SetSize(const u64 size) const {
 }
 
 bool DiskFile::Close() {
+    if (run_ahead_preserve_id != 0 && Core::System::GetInstance().IsRunAheadSpeculating()) {
+        Core::System::GetInstance().NoteRunAheadSpeculationAbort();
+    }
     return file->Close();
 }
 

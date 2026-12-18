@@ -675,7 +675,7 @@ private:
     bool BeginRunAheadSpeculativeStep(bool suppress_present);
     bool CaptureRunAheadCheckpoint();
     bool RestoreRunAheadCheckpoint();
-    void DisengageRunAhead();
+    void DisengageRunAhead(bool keep_audio_margin = false);
     void LogRunAheadTelemetryIfDue();
 
     RunAheadPolicy run_ahead_policy;
@@ -702,12 +702,6 @@ private:
     u64 run_ahead_faults_sum{0};
     u64 run_ahead_telemetry_active_steps{0};
     u64 run_ahead_telemetry_frames{0};
-    // Per-phase Run-Ahead profiling sums:
-    // ckpt: [0]=gpu_wait [1]=timing_cpu [2]=sm [3]=am [4]=dsp [5]=mem_kern [6]=gpu [7]=ram_begin
-    // rb:   [0]=ram_rb [1]=gpu_inv [2]=prep [3]=timing_cpu [4]=sm [5]=am [6]=dsp [7]=mem_kern_gpu
-    std::array<u64, 8> run_ahead_ckpt_parts_us{};
-    std::array<u64, 6> run_ahead_ckpt_parts_bytes{};
-    std::array<u64, 8> run_ahead_rb_parts_us{};
 
     friend class boost::serialization::access;
     template <typename Archive>

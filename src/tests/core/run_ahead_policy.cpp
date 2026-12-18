@@ -104,8 +104,8 @@ TEST_CASE("RunAheadPolicy: abort, safety opt-out, overload disengage, and Reset"
     REQUIRE(policy.GetStats().frames_aborted == 1);
     in.speculation_aborted = false;
 
-    // Sustained CPU overload (> 85% of budget for OVERLOAD_STREAK_LIMIT frames) auto-disengages.
-    in.last_work_us = 15500;
+    // Sustained CPU overload (> 96% of budget for OVERLOAD_STREAK_LIMIT frames) auto-disengages.
+    in.last_work_us = 16200;
     for (std::uint32_t i = 0; i < RunAheadPolicy::Thresholds::OVERLOAD_STREAK_LIMIT - 1; ++i) {
         REQUIRE(policy.DecideFrame(in).action == RunAheadPolicy::Action::CommitAndStep);
     }
@@ -267,8 +267,8 @@ TEST_CASE("RunAheadPolicy: 2f overload steps down gracefully to 1f and recovers 
     REQUIRE(policy.DecideFrame(in).action == RunAheadPolicy::Action::Prime);
     REQUIRE(policy.ActiveDepth() == 2);
 
-    // Sustained 2f rollback overload steps down to 1f instead of hard-disengaging to 0f.
-    in.last_work_us = 15500;
+    // Sustained 2f rollback overload (> 96% of budget) steps down to 1f instead of hard-disengaging.
+    in.last_work_us = 16200;
     for (std::uint32_t i = 0; i < RunAheadPolicy::Thresholds::OVERLOAD_STREAK_LIMIT - 1; ++i) {
         in.current_input.buttons ^= 1u;
         auto d = policy.DecideFrame(in);
