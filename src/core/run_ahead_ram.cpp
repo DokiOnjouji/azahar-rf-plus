@@ -100,8 +100,10 @@ void RunAheadRamDelta::Configure(std::span<const Region> new_regions,
     is_hot.assign(total_pages, 0);
     dirty_streak.assign(total_pages, 0);
     clean_streak.assign(total_pages, 0);
+    page_view_ptr.assign(total_pages, nullptr);
     hot_pages.clear();
     hot_pages.reserve(max_hot_pages);
+    hot_pages_sorted = true;
 }
 
 void RunAheadRamDelta::SetFaultView(const FaultView& view) {
@@ -113,6 +115,7 @@ void RunAheadRamDelta::SetFaultView(const FaultView& view) {
         DisarmColdProtection();
     }
     fault_view = view;
+    std::fill(page_view_ptr.begin(), page_view_ptr.end(), nullptr);
     RebuildMappedRuns();
     if (fault_view.view_base != nullptr && fault_view.page_ptrs != nullptr) {
         InstallSignalHandlerIfNeeded();
@@ -126,6 +129,7 @@ void RunAheadRamDelta::InvalidateFaultView() {
     passthrough_unprotect.store(false, std::memory_order_release);
     fault_view = {};
     mapped_runs.clear();
+    std::fill(page_view_ptr.begin(), page_view_ptr.end(), nullptr);
 }
 
 void RunAheadRamDelta::RebuildMappedRuns() {
@@ -316,36 +320,65 @@ void RunAheadRamDelta::BeginSpeculation() {
     }
 
     // 2. Pre-capture learned hot-set pages (zero mprotect, zero SIGSEGV, uncontended copy).
-    for (std::uint32_t gp : hot_pages) {
-        if (gp >= total_pages || dirty_flags[gp].load(std::memory_order_relaxed) != 0) {
+    // Keep hot_pages sorted ascending so contiguous pages coalesce into bulk memcpy runs with
+    // sequential prefetcher behavior across both BeginSpeculation and Rollback.
+    if (!hot_pages_sorted && hot_pages.size() > 1) {
+        std::sort(hot_pages.begin(), hot_pages.end());
+        hot_pages_sorted = true;
+    }
+    std::size_t reg_idx = 0;
+    for (std::size_t h = 0; h < hot_pages.size();) {
+        const std::uint32_t gp0 = hot_pages[h];
+        if (gp0 >= total_pages || dirty_flags[gp0].load(std::memory_order_relaxed) != 0) {
+            ++h;
             continue;
         }
         if (pos >= max_undo_pages) {
             overflowed.store(true, std::memory_order_relaxed);
             break;
         }
-        for (std::size_t i = 0; i < regions.size(); ++i) {
-            const std::uint32_t start = region_page_offsets[i];
-            const std::uint32_t count = static_cast<std::uint32_t>(regions[i].size >> PAGE_BITS);
-            if (gp >= start && gp < start + count) {
-                const std::size_t off = static_cast<std::size_t>(gp - start) << PAGE_BITS;
-                u8* const bp = regions[i].base + off;
-                dirty_flags[gp].store(2, std::memory_order_relaxed);
-                active_entries_ptr[pos] = UndoEntry{
-                    .global_page = gp,
-                    .backing_ptr = bp,
-                    .paddr = regions[i].gpu_visible ? (regions[i].paddr_base + static_cast<u32>(off))
-                                                    : 0u,
-                    .gpu_visible = regions[i].gpu_visible,
-                    .always_hot = false,
-                    .from_fault = false,
-                };
-                std::memcpy(active_slab_ptr + static_cast<std::size_t>(pos) * PAGE_SIZE, bp,
-                            PAGE_SIZE);
-                ++pos;
+        while (reg_idx < regions.size() &&
+               gp0 >= region_page_offsets[reg_idx] +
+                          static_cast<std::uint32_t>(regions[reg_idx].size >> PAGE_BITS)) {
+            ++reg_idx;
+        }
+        if (reg_idx >= regions.size()) {
+            break;
+        }
+        const auto& reg = regions[reg_idx];
+        const std::uint32_t reg_start = region_page_offsets[reg_idx];
+        const std::uint32_t reg_end = reg_start + static_cast<std::uint32_t>(reg.size >> PAGE_BITS);
+        if (gp0 < reg_start) {
+            ++h;
+            continue;
+        }
+        // Coalesce contiguous clean hot pages within the same backing region.
+        std::uint32_t run_len = 1;
+        while (h + run_len < hot_pages.size() && pos + run_len < max_undo_pages) {
+            const std::uint32_t gp_next = hot_pages[h + run_len];
+            if (gp_next != gp0 + run_len || gp_next >= reg_end ||
+                dirty_flags[gp_next].load(std::memory_order_relaxed) != 0) {
                 break;
             }
+            ++run_len;
         }
+        const std::size_t base_off = static_cast<std::size_t>(gp0 - reg_start) << PAGE_BITS;
+        std::memcpy(active_slab_ptr + static_cast<std::size_t>(pos) * PAGE_SIZE,
+                    reg.base + base_off, static_cast<std::size_t>(run_len) * PAGE_SIZE);
+        for (std::uint32_t k = 0; k < run_len; ++k) {
+            const std::uint32_t gp = gp0 + k;
+            const std::size_t off = base_off + (static_cast<std::size_t>(k) << PAGE_BITS);
+            dirty_flags[gp].store(2, std::memory_order_relaxed);
+            active_entries_ptr[pos++] = UndoEntry{
+                .global_page = gp,
+                .backing_ptr = reg.base + off,
+                .paddr = reg.gpu_visible ? (reg.paddr_base + static_cast<u32>(off)) : 0u,
+                .gpu_visible = reg.gpu_visible,
+                .always_hot = false,
+                .from_fault = false,
+            };
+        }
+        h += run_len;
     }
     undo_count.store(pos, std::memory_order_release);
     pre_captured_count = pos;
@@ -430,6 +463,8 @@ bool RunAheadRamDelta::HandleFault(void* fault_addr) {
         // Unmapped or rasterizer-cached page: let Dynarmic's fastmem handler deal with it.
         return false;
     }
+    void* const view_page_ptr =
+        reinterpret_cast<void*>(base_u + (vpage << PAGE_BITS));
     if (is_tracking) {
         std::uint32_t gp{};
         u8* backing_page{};
@@ -438,13 +473,14 @@ bool RunAheadRamDelta::HandleFault(void* fault_addr) {
         if (!FindGlobalPageByPtr(backing_ptr, gp, backing_page, paddr, gpu_vis)) {
             return false;
         }
+        if (gp < page_view_ptr.size()) {
+            page_view_ptr[gp] = view_page_ptr;
+        }
         // Capture original bytes before allowing the store to proceed.
         CapturePage(gp, backing_page, paddr, gpu_vis, /*always_hot=*/false, /*from_fault=*/true);
     }
 
     // Unprotect this view page so the faulting store retries cleanly with zero Dynarmic deopt.
-    void* const view_page_ptr =
-        reinterpret_cast<void*>(base_u + (vpage << PAGE_BITS));
     if (mprotect(view_page_ptr, PAGE_SIZE, PROT_READ | PROT_WRITE) != 0) {
         return false;
     }
@@ -755,6 +791,7 @@ void RunAheadRamDelta::UpdateHotSet(const UndoSlot& slot) {
             hot_pages.size() < max_hot_pages) {
             is_hot[e.global_page] = 1;
             hot_pages.push_back(e.global_page);
+            hot_pages_sorted = false;
         }
     }
 
@@ -786,23 +823,35 @@ void RunAheadRamDelta::UpdateHotSet(const UndoSlot& slot) {
         }
     }
 
-    // Compact hot_pages by removing demoted pages.
-    bool any_demoted = false;
+    // Compact hot_pages by removing demoted pages and queue ONLY those specific view pages for
+    // re-protection in RearmUnprotectedPages() instead of forcing a full ArmColdProtection() scan.
+    bool need_full_rearm = false;
     hot_pages.erase(
         std::remove_if(hot_pages.begin(), hot_pages.end(),
-                       [this, &any_demoted](std::uint32_t gp) {
+                       [this, &need_full_rearm](std::uint32_t gp) {
                            if (clean_streak[gp] >= DEMOTE_CHECKS) {
                                is_hot[gp] = 0;
                                clean_streak[gp] = 0;
                                dirty_streak[gp] = 0;
-                               any_demoted = true;
+                               void* const vp_ptr =
+                                   (gp < page_view_ptr.size()) ? page_view_ptr[gp] : nullptr;
+                               if (vp_ptr != nullptr) {
+                                   const std::uint32_t u_idx = unprotected_view_count.fetch_add(
+                                       1, std::memory_order_acq_rel);
+                                   if (u_idx < unprotected_view_pages.size()) {
+                                       unprotected_view_pages[u_idx] = vp_ptr;
+                                   } else {
+                                       need_full_rearm = true;
+                                   }
+                               } else if (fault_view.view_base != nullptr) {
+                                   need_full_rearm = true;
+                               }
                                return true;
                            }
                            return false;
                        }),
         hot_pages.end());
-    if (any_demoted) {
-        // Force one full cold-run re-arm on next BeginSpeculation so demoted pages become PROT_READ.
+    if (need_full_rearm) {
         view_armed = false;
     }
 }
@@ -890,7 +939,13 @@ void RunAheadRamDelta::Rollback(std::vector<RestoredPage>* out_restored, bool ke
             }
             dirty_flags[e.global_page].store(1, std::memory_order_relaxed);
             const u8* saved = slot.slab.data() + static_cast<std::size_t>(i) * PAGE_SIZE;
-            if (std::memcmp(e.backing_ptr, saved, PAGE_SIZE) != 0) {
+#if defined(__GNUC__) || defined(__clang__)
+            if (i + 2 < slot.count) {
+                __builtin_prefetch(slot.entries[i + 2].backing_ptr, 0, 0);
+                __builtin_prefetch(saved + 2 * PAGE_SIZE, 0, 0);
+            }
+#endif
+            if (e.from_fault || std::memcmp(e.backing_ptr, saved, PAGE_SIZE) != 0) {
                 std::memcpy(e.backing_ptr, saved, PAGE_SIZE);
                 if (out_restored != nullptr && e.gpu_visible) {
                     out_restored->push_back(RestoredPage{
@@ -954,7 +1009,9 @@ void RunAheadRamDelta::Reset() {
     std::fill(is_hot.begin(), is_hot.end(), 0);
     std::fill(dirty_streak.begin(), dirty_streak.end(), 0);
     std::fill(clean_streak.begin(), clean_streak.end(), 0);
+    std::fill(page_view_ptr.begin(), page_view_ptr.end(), nullptr);
     hot_pages.clear();
+    hot_pages_sorted = true;
     undo_count.store(0, std::memory_order_relaxed);
     pre_captured_count = 0;
     commit_count = 0;

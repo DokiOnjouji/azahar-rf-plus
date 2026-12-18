@@ -2286,6 +2286,25 @@ void GPU::PrepareForStateLoad(bool for_run_ahead) {
     FinishHeldTransfer(idle);
 }
 
+void GPU::PrepareForRunAheadAfterTimingRestore() {
+    const IdleToken idle = WaitIdle();
+    (void)idle;
+    impl->signal_interrupt = nullptr;
+    impl->deliver_interrupt = nullptr;
+    impl->pica.SetInterruptHandler(impl->signal_interrupt);
+    impl->presents_queued = 0;
+    impl->presents_done.store(0);
+    impl->frame_ordinal = 0;
+    {
+        std::scoped_lock lock{impl->decoder_mutex};
+        impl->raised.clear();
+        impl->has_raised.store(false);
+        impl->working_raised.clear();
+    }
+    render_pace.ReleaseHeld();
+    render_pace.ClearFilled();
+}
+
 void GPU::RebindTiming() {
     impl->vblank_event = impl->timing.RegisterEvent(
         "GPU::VBlankCallback",

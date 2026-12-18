@@ -210,6 +210,10 @@ private:
     std::vector<u8> dirty_streak;
     std::vector<u8> clean_streak;
     std::vector<std::uint32_t> hot_pages;
+    bool hot_pages_sorted{true};
+    /// Last faulted view page pointer for each global page so demotion can re-arm just that
+    /// page via RearmUnprotectedPages() without triggering a full ArmColdProtection() scan.
+    std::vector<void*> page_view_ptr;
 
     /// View pages temporarily un-protected during the current frame (for O(dirty) re-arm).
     std::vector<void*> unprotected_view_pages;

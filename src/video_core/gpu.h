@@ -186,6 +186,11 @@ public:
     /// `early_at`), list scan state, and display refresh counters across rollbacks.
     void PrepareForStateLoad(bool for_run_ahead = false);
 
+    /// Run-Ahead fast path called after `Core::Timing` has already been reset (`keep_event_types`)
+    /// and deserialized in parallel with the GPU decoder thread: waits for decoder idle and clears
+    /// transient interrupt/present/pace queues without unscheduling the restored VBlank event.
+    void PrepareForRunAheadAfterTimingRestore();
+
     /// Re-registers GPU::VBlankCallback after Core::Timing has been reset and re-enables GPU
     /// reference tracking in MemorySystem.
     void RebindTiming();
