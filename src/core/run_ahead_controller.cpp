@@ -168,6 +168,7 @@ void RunAheadController::Reset() {
     policy.Reset();
     async_disengages = 0;
     active_depth.store(0, std::memory_order_relaxed);
+    adpf_work_floor_us.store(0, std::memory_order_relaxed);
 }
 
 void RunAheadController::ReleaseDynamicBuffers() {
@@ -273,6 +274,7 @@ void RunAheadController::Disengage(bool keep_audio_margin) {
     vma_mutated.store(false, std::memory_order_relaxed);
     policy.ForceDisengage();
     active_depth.store(0, std::memory_order_relaxed);
+    adpf_work_floor_us.store(0, std::memory_order_relaxed);
     if (!keep_audio_margin) {
         // Preserve the wake-up / handover-alignment budget across transient async/abort pauses
         // when Run-Ahead remains enabled so the next calm Bypass frame does not hand over early.
@@ -308,6 +310,7 @@ void RunAheadController::RollbackAndDisengage(bool keep_audio_margin) {
             vma_mutated.store(false, std::memory_order_relaxed);
             policy.ForceDisengage();
             active_depth.store(0, std::memory_order_relaxed);
+            adpf_work_floor_us.store(0, std::memory_order_relaxed);
             if (!keep_audio_margin) {
                 system.frame_limiter.SetRunAheadWorkBudget(std::chrono::microseconds::zero());
             }
@@ -796,6 +799,8 @@ void RunAheadController::StepAtBoundary() {
 
     active_depth.store(policy.IsSpeculating() ? policy.ActiveDepth() : 0u,
                        std::memory_order_relaxed);
+    adpf_work_floor_us.store(policy.RecommendedAdpfWorkFloorUs(inputs.frame_budget_us),
+                             std::memory_order_relaxed);
     system.frame_limiter.SetRunAheadWorkBudget(
         std::chrono::microseconds{policy.RecommendedWorkBudgetUs(inputs.frame_budget_us)});
 

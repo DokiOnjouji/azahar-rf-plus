@@ -123,6 +123,38 @@ public:
         /// rollback overload before probing 2f again, preventing 2f <-> 0f overload flapping.
         static constexpr std::uint32_t STEP_DOWN_COOLDOWN_FRAMES = 180;
 
+        /// Maximum exponential backoff shift applied to STEP_DOWN_COOLDOWN_FRAMES on repeated
+        /// 2f -> 1f step-downs (3 s -> 6 s -> 12 s -> 24 s) so borderline scenes settle at 1f
+        /// instead of oscillating 2f <-> 1f every few seconds.
+        static constexpr std::uint32_t STEP_DOWN_MAX_BACKOFF_LEVEL = 3;
+
+        /// Consecutive frames (10 s at 60 Hz) held stably at full configured depth without a
+        /// step-down before resetting exponential step-down backoff back to 0.
+        static constexpr std::uint32_t STEP_DOWN_BACKOFF_RESET_FRAMES = 600;
+
+        /// Numerator of the maximum observed 1f rollback work fraction (75%, ~12.5 ms at 60 Hz)
+        /// allowed when probing 1f -> 2f recovery during active input; above this, adding a
+        /// second speculative frame would immediately re-trigger 2f overload.
+        static constexpr std::int64_t STEP_UP_ROLLBACK_BUDGET_NUM = 75;
+
+        /// Denominator for STEP_UP_ROLLBACK_BUDGET_NUM.
+        static constexpr std::int64_t STEP_UP_ROLLBACK_BUDGET_DEN = 100;
+
+        /// Frames (3 s at 60 Hz) after a rollback with configured depth >= 2 to maintain the
+        /// ADPF work floor across interleaved calm commit frames so the OS governor does not
+        /// downclock the prime core between stick/button bursts.
+        static constexpr std::uint32_t ADPF_BOOST_HOLD_FRAMES = 180;
+
+        /// Minimum observed rollback work share (% of frame budget, ~10.8 ms at 60 Hz) before
+        /// engaging the ADPF clock floor; light titles whose rollbacks already fit well below
+        /// budget incur zero extra clock boost.
+        static constexpr std::int64_t ADPF_BOOST_TRIGGER_PCT = 65;
+
+        /// Maximum frame-budget share (% at 60 Hz, ~13.0 ms vs ADPF's 8.33 ms target) reported
+        /// as the ADPF work floor during active heavy 2f rollbacks so Android keeps the prime
+        /// core boosted instead of parking it at mid-clock on calm frames.
+        static constexpr std::int64_t ADPF_HINT_FLOOR_MAX_PCT = 78;
+
         /// Consecutive input-change rollbacks at depth >= 2 before deferring the intermediate
         /// (Slot 1) checkpoint during continuous stick/touch bursts; skips ~2.3 ms of redundant
         /// serialization and hot-set backup every rollback frame while input keeps changing.
@@ -257,8 +289,28 @@ public:
                 const std::int64_t diff = observed_rollback_work_us - in.last_work_us;
                 observed_rollback_work_us -= diff >> Thresholds::ROLLBACK_BUDGET_DECAY_SHIFT;
             }
+            if (wanted >= 2) {
+                if (in.last_work_us >= adpf_boost_work_us) {
+                    adpf_boost_work_us = in.last_work_us;
+                } else {
+                    const std::int64_t diff = adpf_boost_work_us - in.last_work_us;
+                    adpf_boost_work_us -= diff >> Thresholds::ROLLBACK_BUDGET_DECAY_SHIFT;
+                }
+                adpf_boost_frames_remaining = Thresholds::ADPF_BOOST_HOLD_FRAMES;
+            }
         }
         last_decision_was_rollback = false;
+
+        configured_depth = wanted;
+        if (wanted < 2) {
+            adpf_boost_frames_remaining = 0;
+            adpf_boost_work_us = 0;
+        } else if (adpf_boost_frames_remaining > 0) {
+            --adpf_boost_frames_remaining;
+            if (adpf_boost_frames_remaining == 0) {
+                adpf_boost_work_us = 0;
+            }
+        }
 
         // Update overload / step-down / cooldown state when frame timing is valid.
         if (in.frame_budget_us > 0 && in.last_work_us > 0) {
@@ -280,8 +332,16 @@ public:
                     step_down_cooldown_remaining = 0;
                 } else {
                     --step_down_cooldown_remaining;
-                    if (step_down_cooldown_remaining == 0 && in.last_work_us > recovery_limit) {
-                        step_down_cooldown_remaining = Thresholds::STEP_DOWN_COOLDOWN_FRAMES / 2;
+                    if (step_down_cooldown_remaining == 0) {
+                        const std::int64_t step_up_rb_limit =
+                            (in.frame_budget_us * Thresholds::STEP_UP_ROLLBACK_BUDGET_NUM) /
+                            Thresholds::STEP_UP_ROLLBACK_BUDGET_DEN;
+                        const bool recent_rb_too_heavy =
+                            frames_since_last_rollback < Thresholds::STEP_DOWN_COOLDOWN_FRAMES &&
+                            observed_rollback_work_us > step_up_rb_limit;
+                        if (in.last_work_us > recovery_limit || recent_rb_too_heavy) {
+                            step_down_cooldown_remaining = Thresholds::STEP_DOWN_COOLDOWN_FRAMES / 2;
+                        }
                     }
                 }
                 if (speculating && in.last_work_us > overload_limit) {
@@ -298,8 +358,14 @@ public:
                 if (++overload_streak >= Thresholds::OVERLOAD_STREAK_LIMIT) {
                     overload_streak = 0;
                     if (active_depth > 1) {
-                        // Gracefully step down 2f -> 1f instead of hard-disengaging to 0f.
-                        step_down_cooldown_remaining = Thresholds::STEP_DOWN_COOLDOWN_FRAMES;
+                        // Gracefully step down 2f -> 1f with exponential backoff instead of
+                        // hard-disengaging to 0f or flapping 2f <-> 1f every 3 seconds.
+                        step_down_cooldown_remaining =
+                            Thresholds::STEP_DOWN_COOLDOWN_FRAMES << step_down_backoff_level;
+                        if (step_down_backoff_level < Thresholds::STEP_DOWN_MAX_BACKOFF_LEVEL) {
+                            ++step_down_backoff_level;
+                        }
+                        stable_full_depth_frames = 0;
                         ++stats.depth_step_downs;
                     } else {
                         cooldown_remaining = Thresholds::OVERLOAD_COOLDOWN_FRAMES;
@@ -313,6 +379,15 @@ public:
 
         if (wanted <= 1) {
             step_down_cooldown_remaining = 0;
+            step_down_backoff_level = 0;
+            stable_full_depth_frames = 0;
+        } else if (speculating && active_depth >= wanted && step_down_cooldown_remaining == 0) {
+            if (stable_full_depth_frames < Thresholds::STEP_DOWN_BACKOFF_RESET_FRAMES) {
+                ++stable_full_depth_frames;
+            }
+            if (stable_full_depth_frames >= Thresholds::STEP_DOWN_BACKOFF_RESET_FRAMES) {
+                step_down_backoff_level = 0;
+            }
         }
         const std::uint32_t effective_wanted =
             step_down_cooldown_remaining > 0 ? std::min(wanted, std::uint32_t{1}) : wanted;
@@ -332,6 +407,9 @@ public:
                 active_depth = 0;
                 rollback_streak = 0;
                 observed_rollback_work_us = 0;
+                adpf_boost_frames_remaining = 0;
+                adpf_boost_work_us = 0;
+                frames_since_last_rollback = Thresholds::STEP_DOWN_COOLDOWN_FRAMES;
                 return Decision{
                     .action = Action::DisengageAndBypass,
                     .input_changed = HasInputChanged(last_speculated_input, in.current_input),
@@ -367,6 +445,7 @@ public:
             // VBlank or creates an audio/FPS surplus; depth ramps 1 -> 2 on the next calm frame.
             active_depth = 1;
             rollback_streak = 0;
+            frames_since_last_rollback = Thresholds::STEP_DOWN_COOLDOWN_FRAMES;
             last_speculated_input = in.current_input;
             ++stats.frames_primed;
             return Decision{
@@ -391,6 +470,7 @@ public:
         if (in.speculation_aborted) {
             ++stats.frames_aborted;
             rollback_streak = 0;
+            frames_since_last_rollback = 0;
             last_decision_was_rollback = true;
             return Decision{
                 .action = Action::RollbackAndResim,
@@ -407,6 +487,7 @@ public:
                 // Continuous input burst ended: re-materialize the full 2-slot checkpoint ring
                 // once so subsequent calm frames resume O(1) CommitAndStep with zero audio gap.
                 ++stats.frames_rolled_back;
+                frames_since_last_rollback = 0;
                 last_decision_was_rollback = true;
                 return Decision{
                     .action = Action::RollbackAndResim,
@@ -416,9 +497,13 @@ public:
                     .defer_intermediate_checkpoint = false,
                 };
             }
+            if (frames_since_last_rollback < std::numeric_limits<std::uint32_t>::max()) {
+                ++frames_since_last_rollback;
+            }
             if (effective_wanted > active_depth) {
                 ++active_depth;
                 observed_rollback_work_us = 0;
+                stable_full_depth_frames = 0;
             }
             ++stats.frames_committed;
             return Decision{
@@ -430,6 +515,7 @@ public:
         }
 
         ++stats.frames_rolled_back;
+        frames_since_last_rollback = 0;
         if (rollback_streak < std::numeric_limits<std::uint32_t>::max()) {
             ++rollback_streak;
         }
@@ -466,6 +552,29 @@ public:
         return std::min(base + Thresholds::ROLLBACK_BUDGET_MARGIN_US, max_budget);
     }
 
+    /**
+     * Recommended ADPF work-duration floor (us) while configured at >= 2f and actively seeing
+     * heavy rollbacks. Prevents Android's ADPF PID controller from downclocking the prime core
+     * on interleaved calm commit frames (~6 ms) between stick/button bursts. Returns 0 when
+     * Run-Ahead is off, at 1f, idle, or when rollbacks already fit lightly below budget.
+     */
+    [[nodiscard]] std::int64_t RecommendedAdpfWorkFloorUs(std::int64_t frame_budget_us) const {
+        if (!speculating || configured_depth < 2 || adpf_boost_frames_remaining == 0 ||
+            frame_budget_us <= 0) {
+            return 0;
+        }
+        const std::int64_t trigger_us =
+            (frame_budget_us * Thresholds::ADPF_BOOST_TRIGGER_PCT) /
+            Thresholds::OVERLOAD_BUDGET_DEN;
+        if (adpf_boost_work_us <= trigger_us) {
+            return 0;
+        }
+        const std::int64_t max_floor_us =
+            (frame_budget_us * Thresholds::ADPF_HINT_FLOOR_MAX_PCT) /
+            Thresholds::OVERLOAD_BUDGET_DEN;
+        return std::min(adpf_boost_work_us, max_floor_us);
+    }
+
     /// Returns true when a read-only FS File::Read should complete synchronously with zero
     /// simulated delay while Run-Ahead is active, avoiding transient async disengagements on
     /// cached or small (<= SYNC_FILE_READ_MAX_BYTES) streaming audio/SFX reads.
@@ -500,6 +609,9 @@ public:
         prewarm_depth = 0;
         last_decision_was_rollback = false;
         observed_rollback_work_us = 0;
+        adpf_boost_frames_remaining = 0;
+        adpf_boost_work_us = 0;
+        frames_since_last_rollback = Thresholds::STEP_DOWN_COOLDOWN_FRAMES;
     }
 
     const Stats& GetStats() const {
@@ -513,14 +625,20 @@ public:
     void Reset() {
         speculating = false;
         active_depth = 0;
+        configured_depth = 0;
         overload_streak = 0;
         rollback_streak = 0;
         cooldown_remaining = 0;
         step_down_cooldown_remaining = 0;
+        step_down_backoff_level = 0;
+        stable_full_depth_frames = 0;
+        frames_since_last_rollback = Thresholds::STEP_DOWN_COOLDOWN_FRAMES;
+        adpf_boost_frames_remaining = 0;
         prewarm_frames = 0;
         prewarm_depth = 0;
         last_decision_was_rollback = false;
         observed_rollback_work_us = 0;
+        adpf_boost_work_us = 0;
         last_speculated_input = {};
         stats = {};
     }
@@ -528,14 +646,20 @@ public:
 private:
     bool speculating{};
     std::uint32_t active_depth{};
+    std::uint32_t configured_depth{};
     std::uint32_t overload_streak{};
     std::uint32_t rollback_streak{};
     std::uint32_t cooldown_remaining{};
     std::uint32_t step_down_cooldown_remaining{};
+    std::uint32_t step_down_backoff_level{};
+    std::uint32_t stable_full_depth_frames{};
+    std::uint32_t frames_since_last_rollback{Thresholds::STEP_DOWN_COOLDOWN_FRAMES};
+    std::uint32_t adpf_boost_frames_remaining{};
     std::uint32_t prewarm_frames{};
     std::uint32_t prewarm_depth{};
     bool last_decision_was_rollback{};
     std::int64_t observed_rollback_work_us{};
+    std::int64_t adpf_boost_work_us{};
     InputSnapshot last_speculated_input{};
     Stats stats{};
 };

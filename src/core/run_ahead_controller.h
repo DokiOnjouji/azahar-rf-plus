@@ -52,6 +52,11 @@ public:
         return active_depth.load(std::memory_order_relaxed);
     }
 
+    /// Recommended ADPF work-duration floor in microseconds (0 when inactive, at 1f, or idle).
+    [[nodiscard]] s64 AdpfWorkFloorUs() const noexcept {
+        return adpf_work_floor_us.load(std::memory_order_relaxed);
+    }
+
     /// Marks the active speculative frame as aborted so the boundary forces a clean rollback.
     void NoteSpeculationAbort();
 
@@ -120,6 +125,7 @@ private:
     u64 telemetry_frames{0};
     u64 async_disengages{0};
     std::atomic<u32> active_depth{0};
+    std::atomic<s64> adpf_work_floor_us{0};
 };
 
 } // namespace Core

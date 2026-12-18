@@ -522,4 +522,148 @@ TEST_CASE("RunAheadPolicy: sync file read helper avoids async disengages on smal
     REQUIRE_FALSE(RunAheadPolicy::ShouldCompleteReadSynchronously(true, false, CAP + 1));
 }
 
+TEST_CASE("RunAheadPolicy: step-down uses exponential backoff and rollback-headroom gate",
+          "[core][run_ahead]") {
+    RunAheadPolicy policy;
+    constexpr std::int64_t BUDGET_US = 16'667;
+    RunAheadPolicy::FrameInput in{};
+    in.configured_frames = 2;
+    in.eligible = true;
+    in.frame_budget_us = BUDGET_US;
+    in.last_work_us = 4'500;
+
+    auto prime_to_2f = [&]() {
+        for (std::uint32_t i = 0; i < RunAheadPolicy::Thresholds::PRIME_PREWARM_FRAMES; ++i) {
+            REQUIRE(policy.DecideFrame(in).action == RunAheadPolicy::Action::Bypass);
+        }
+        REQUIRE(policy.DecideFrame(in).action == RunAheadPolicy::Action::Prime);
+        REQUIRE(policy.DecideFrame(in).action == RunAheadPolicy::Action::CommitAndStep);
+        REQUIRE(policy.ActiveDepth() == 2);
+    };
+
+    auto trigger_2f_stepdown = [&]() {
+        in.last_work_us = 16'300;
+        for (std::uint32_t i = 0; i < RunAheadPolicy::Thresholds::OVERLOAD_STREAK_LIMIT; ++i) {
+            in.current_input.buttons ^= 1u;
+            (void)policy.DecideFrame(in);
+        }
+        REQUIRE(policy.ActiveDepth() == 1);
+    };
+
+    prime_to_2f();
+
+    // 1st step-down: base cooldown (180 frames).
+    trigger_2f_stepdown();
+    REQUIRE(policy.GetStats().depth_step_downs == 1);
+
+    // During cooldown, a heavy 1f rollback (13.5 ms > 75% = 12.5 ms) blocks immediate 1f -> 2f
+    // step-up even if the cooldown expires on a calm 5 ms commit frame.
+    in.last_work_us = 5'000;
+    for (std::uint32_t i = 0; i < RunAheadPolicy::Thresholds::STEP_DOWN_COOLDOWN_FRAMES - 10; ++i) {
+        REQUIRE(policy.DecideFrame(in).target_depth == 1);
+    }
+    in.current_input.buttons ^= 1u;
+    REQUIRE(policy.DecideFrame(in).action == RunAheadPolicy::Action::RollbackAndResim);
+    in.last_work_us = 13'500; // recorded as 1f rollback work
+    REQUIRE(policy.DecideFrame(in).target_depth == 1);
+    in.last_work_us = 5'000;
+    for (std::uint32_t i = 0; i < 8; ++i) {
+        REQUIRE(policy.DecideFrame(in).target_depth == 1);
+    }
+    // Cooldown boundary reached, but recent 1f rollback was 13.5 ms -> stays at 1f!
+    REQUIRE(policy.ActiveDepth() == 1);
+
+    // Once calm frames pass beyond STEP_DOWN_COOLDOWN_FRAMES without heavy rollbacks, recovers 2f.
+    for (std::uint32_t i = 0; i < RunAheadPolicy::Thresholds::STEP_DOWN_COOLDOWN_FRAMES * 2; ++i) {
+        (void)policy.DecideFrame(in);
+    }
+    REQUIRE(policy.ActiveDepth() == 2);
+
+    // 2nd step-down before STEP_DOWN_BACKOFF_RESET_FRAMES doubles cooldown to 2x (360 frames).
+    trigger_2f_stepdown();
+    REQUIRE(policy.GetStats().depth_step_downs == 2);
+    in.last_work_us = 5'000;
+    for (std::uint32_t i = 0; i < (RunAheadPolicy::Thresholds::STEP_DOWN_COOLDOWN_FRAMES * 2) - 1;
+         ++i) {
+        REQUIRE(policy.DecideFrame(in).target_depth == 1);
+    }
+    REQUIRE(policy.DecideFrame(in).target_depth == 2);
+    REQUIRE(policy.ActiveDepth() == 2);
+
+    // Holding 2f stably for STEP_DOWN_BACKOFF_RESET_FRAMES resets backoff back to 1x (180 frames).
+    for (std::uint32_t i = 0; i < RunAheadPolicy::Thresholds::STEP_DOWN_BACKOFF_RESET_FRAMES; ++i) {
+        REQUIRE(policy.DecideFrame(in).target_depth == 2);
+    }
+    trigger_2f_stepdown();
+    REQUIRE(policy.GetStats().depth_step_downs == 3);
+    in.last_work_us = 5'000;
+    for (std::uint32_t i = 0; i < RunAheadPolicy::Thresholds::STEP_DOWN_COOLDOWN_FRAMES - 1; ++i) {
+        REQUIRE(policy.DecideFrame(in).target_depth == 1);
+    }
+    REQUIRE(policy.DecideFrame(in).target_depth == 2);
+}
+
+TEST_CASE("RunAheadPolicy: ADPF work floor boosts only on heavy >=2f rollbacks and decays cleanly",
+          "[core][run_ahead]") {
+    RunAheadPolicy policy;
+    constexpr std::int64_t BUDGET_US = 16'667;
+    const std::int64_t max_floor =
+        (BUDGET_US * RunAheadPolicy::Thresholds::ADPF_HINT_FLOOR_MAX_PCT) / 100;
+
+    // Off -> strictly 0.
+    REQUIRE(policy.RecommendedAdpfWorkFloorUs(BUDGET_US) == 0);
+
+    RunAheadPolicy::FrameInput in{};
+    in.configured_frames = 1;
+    in.eligible = true;
+    in.frame_budget_us = BUDGET_US;
+    in.last_work_us = 5'000;
+
+    // 1f never requests an ADPF boost even on heavy rollbacks.
+    for (std::uint32_t i = 0; i < RunAheadPolicy::Thresholds::PRIME_PREWARM_FRAMES; ++i) {
+        (void)policy.DecideFrame(in);
+    }
+    (void)policy.DecideFrame(in); // Prime 1f
+    in.current_input.buttons = 1;
+    (void)policy.DecideFrame(in); // Rollback
+    in.last_work_us = 15'000;
+    (void)policy.DecideFrame(in);
+    REQUIRE(policy.RecommendedAdpfWorkFloorUs(BUDGET_US) == 0);
+
+    // Switch to 2f: light rollbacks (<= 65% = 10.8 ms) stay at 0.
+    in.configured_frames = 2;
+    in.last_work_us = 5'000;
+    (void)policy.DecideFrame(in); // ramp 1f -> 2f
+    REQUIRE(policy.ActiveDepth() == 2);
+    in.current_input.buttons = 2;
+    (void)policy.DecideFrame(in); // Rollback
+    in.last_work_us = 9'500;
+    (void)policy.DecideFrame(in);
+    REQUIRE(policy.RecommendedAdpfWorkFloorUs(BUDGET_US) == 0);
+
+    // Heavy 2f rollback (16.5 ms) engages ADPF floor clamped to ADPF_HINT_FLOOR_MAX_PCT (13 ms),
+    // and holds across interleaved calm commit frames.
+    in.current_input.buttons = 3;
+    (void)policy.DecideFrame(in); // Rollback
+    in.last_work_us = 16'500;
+    (void)policy.DecideFrame(in); // Calm commit observing 16.5 ms rollback work
+    REQUIRE(policy.RecommendedAdpfWorkFloorUs(BUDGET_US) == max_floor);
+
+    // Decays cleanly back to 0 after ADPF_BOOST_HOLD_FRAMES calm frames.
+    in.last_work_us = 5'000;
+    for (std::uint32_t i = 0; i < RunAheadPolicy::Thresholds::ADPF_BOOST_HOLD_FRAMES; ++i) {
+        (void)policy.DecideFrame(in);
+    }
+    REQUIRE(policy.RecommendedAdpfWorkFloorUs(BUDGET_US) == 0);
+
+    // Disengage / Reset clears floor immediately.
+    in.current_input.buttons = 4;
+    (void)policy.DecideFrame(in);
+    in.last_work_us = 16'500;
+    (void)policy.DecideFrame(in);
+    REQUIRE(policy.RecommendedAdpfWorkFloorUs(BUDGET_US) == max_floor);
+    policy.Reset();
+    REQUIRE(policy.RecommendedAdpfWorkFloorUs(BUDGET_US) == 0);
+}
+
 } // namespace Core

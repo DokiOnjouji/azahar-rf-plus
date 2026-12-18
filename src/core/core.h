@@ -534,6 +534,11 @@ public:
         run_ahead.NoteVmaMutation();
     }
 
+    /// Recommended ADPF work-duration floor in microseconds for Run-Ahead >= 2f (0 when off/idle).
+    [[nodiscard]] s64 GetRunAheadAdpfWorkFloorUs() const noexcept {
+        return run_ahead.AdpfWorkFloorUs();
+    }
+
 private:
     /**
      * Initialize the emulated system.
