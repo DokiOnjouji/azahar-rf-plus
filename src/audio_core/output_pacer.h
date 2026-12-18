@@ -94,7 +94,8 @@ private:
 
     /// Takes the next frame of the queue into the resampling filter. False if there is none.
     bool TakeInputFrame();
-    void UpdateRate(std::size_t waiting, std::size_t num_frames, double production_speed);
+    void UpdateRate(std::size_t waiting, std::size_t num_frames, double production_speed,
+                    u32 run_ahead_depth);
     void UpdateMargin(std::size_t left, std::size_t num_frames, u32 run_ahead_depth);
 
     State state = State::Waiting;

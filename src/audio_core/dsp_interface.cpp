@@ -476,8 +476,16 @@ void DspInterface::OutputCallback(s16* buffer, std::size_t num_frames) {
                 run_ahead_depth == 0 && ahead_allowed.load(std::memory_order_relaxed) &&
                 Settings::GetFrameLimit() == 100.0 &&
                 (Common::TraceMarkers::Experiments2() & Common::TraceMarkers::NoAudioAhead) == 0;
-            const double production_speed =
-                steady ? system.frame_limiter.GetPacingScale() : system.GetAudioProductionSpeed();
+            const double production_speed = [&]() {
+                if (steady) {
+                    return system.frame_limiter.GetPacingScale();
+                }
+                const double measured = system.GetAudioProductionSpeed();
+                if (run_ahead_depth > 0 && Settings::GetFrameLimit() == 100.0 && measured >= 0.97) {
+                    return system.frame_limiter.GetPacingScale();
+                }
+                return measured;
+            }();
             constexpr auto queue_frame = [](void* self) {
                 return static_cast<DspInterface*>(self)->QueueFrameAhead();
             };

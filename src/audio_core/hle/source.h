@@ -123,12 +123,9 @@ public:
     void MixInto(QuadFrame32& dest, std::size_t intermediate_mix_id);
 
     void SaveRunAhead(Core::RunAheadWriter& w) const {
-        const bool idle = !state.enabled && state.input_queue.empty() &&
-                          state.current_buffer.empty();
-        w.WritePod(idle);
-        if (idle) {
-            return;
-        }
+        // Always persist all voice configuration and live DSP state (~280 B/source) even when
+        // idle so rolling back a speculatively-activated voice never wipes pre-configured
+        // adpcm_coeffs, gain, filters, format, or rate_multiplier.
         w.WritePod(state.enabled);
         w.WritePod(state.sync_count);
         w.WritePod(state.gain);
@@ -160,29 +157,22 @@ public:
             std::copy(state.current_buffer.begin(), state.current_buffer.end(), dst);
         }
         w.WritePod(state.buffer_update);
+        w.WritePod(state.last_buffer_id);
         w.WritePod(state.current_buffer_id);
         w.WritePod(state.adpcm_coeffs);
+        w.WritePod(state.adpcm_state);
         w.WritePod(state.rate_multiplier);
         w.WritePod(state.interpolation_mode);
-        if (state.enabled) {
+        w.WritePod(state.interp_state);
+        state.filters.SaveRunAhead(w);
+        w.WritePod(frames_to_wait);
+        w.WritePod(waiting);
+        if (state.enabled || waiting) {
             w.WritePod(current_frame);
         }
     }
 
     bool LoadRunAhead(Core::RunAheadReader& r) {
-        const bool was_idle = !state.enabled && state.input_queue.empty() &&
-                              state.current_buffer.empty();
-        bool idle = false;
-        if (!r.ReadPod(idle)) {
-            return false;
-        }
-        if (idle) {
-            if (!was_idle) {
-                state = SourceState{};
-            }
-            current_frame = {};
-            return true;
-        }
         if (!r.ReadPod(state.enabled) || !r.ReadPod(state.sync_count) ||
             !r.ReadPod(state.gain) || !r.ReadPod(state.gain_ramp_start) ||
             !r.ReadPod(state.gain_ramp_active)) {
@@ -219,12 +209,14 @@ public:
         } else {
             state.current_buffer.clear();
         }
-        if (!r.ReadPod(state.buffer_update) || !r.ReadPod(state.current_buffer_id) ||
-            !r.ReadPod(state.adpcm_coeffs) || !r.ReadPod(state.rate_multiplier) ||
-            !r.ReadPod(state.interpolation_mode)) {
+        if (!r.ReadPod(state.buffer_update) || !r.ReadPod(state.last_buffer_id) ||
+            !r.ReadPod(state.current_buffer_id) || !r.ReadPod(state.adpcm_coeffs) ||
+            !r.ReadPod(state.adpcm_state) || !r.ReadPod(state.rate_multiplier) ||
+            !r.ReadPod(state.interpolation_mode) || !r.ReadPod(state.interp_state) ||
+            !state.filters.LoadRunAhead(r) || !r.ReadPod(frames_to_wait) || !r.ReadPod(waiting)) {
             return false;
         }
-        if (state.enabled) {
+        if (state.enabled || waiting) {
             return r.ReadPod(current_frame);
         }
         current_frame = {};

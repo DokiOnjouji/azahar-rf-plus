@@ -58,7 +58,7 @@ public:
     void DumpRecompiledCode(std::FILE* out) const override;
     void ClearExclusiveState() override;
     void SetPageTable(const std::shared_ptr<Memory::PageTable>& page_table) override;
-    void SyncRunAheadJitMode(bool enable) override;
+    bool SyncRunAheadJitMode(bool enable) override;
 
     bool HasSingleInstructionBreakAccuracy() override {
         return false;

@@ -753,13 +753,13 @@ void ARM_Dynarmic::SetPageTable(const std::shared_ptr<Memory::PageTable>& page_t
     jits.emplace(current_page_table, std::move(new_jit));
 }
 
-void ARM_Dynarmic::SyncRunAheadJitMode(bool enable) {
+bool ARM_Dynarmic::SyncRunAheadJitMode(bool enable) {
     if (jit_built_for_run_ahead == enable) {
-        return;
+        return false;
     }
     jit_built_for_run_ahead = enable;
     if (jits.empty()) {
-        return;
+        return false;
     }
     ThreadContext ctx{};
     const bool had_active_jit = (jit != nullptr);
@@ -774,6 +774,7 @@ void ARM_Dynarmic::SyncRunAheadJitMode(bool enable) {
         LoadContext(ctx);
         jits.emplace(current_page_table, std::move(new_jit));
     }
+    return true;
 }
 
 void ARM_Dynarmic::ServeBreak([[maybe_unused]] int signal) {

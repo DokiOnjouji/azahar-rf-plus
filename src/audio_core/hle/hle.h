@@ -47,7 +47,8 @@ public:
 
     /// Silences audio mixing and detaches timing/service callbacks before reusing DspHle across a
     /// save-state load (avoids tearing down and reopening the host Cubeb audio stream).
-    void PrepareForStateLoad();
+    /// Pass `reset_aac = false` for Run-Ahead rollbacks so FAAD2 keeps its MDCT overlap-add state.
+    void PrepareForStateLoad(bool reset_aac = true);
     /// Re-registers the DSP audio tick callback after Core::Timing has been reset.
     void RebindTiming();
     /// Re-enables audio mixing after both DspHle and MemorySystem state have been restored.

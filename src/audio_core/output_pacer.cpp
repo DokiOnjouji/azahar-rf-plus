@@ -113,6 +113,18 @@ constexpr double STEADY_STEP = 0.0002;
 /// reported, down to this much over it
 constexpr double STEADY_SPARE_FROM = FramesIn(30.0);
 constexpr double STEADY_SPARE_KEEP = FramesIn(8.0);
+/// Gentle pitch-correction cap (+/-0.4%, below human pitch-discrimination threshold) used while
+/// Run-Ahead is active at full speed so 0f<->1f<->2f depth/margin transitions settle silently over
+/// a few seconds instead of bending pitch by 2-6%.
+constexpr double RUN_AHEAD_GENTLE_MOST = 0.004;
+/// Minimum recent queue fill (3 ms) required to stay in gentle Run-Ahead pacing before falling
+/// back to emergency empty-slowdown protection.
+constexpr double RUN_AHEAD_GENTLE_LOW_FLOOR = FramesIn(3.0);
+/// Maximum excess queue fill above margin (50 ms) handled by gentle Run-Ahead pacing before
+/// falling back to faster catch-up.
+constexpr double RUN_AHEAD_GENTLE_HIGH_CAP = FramesIn(50.0);
+/// Minimum smoothed emulation speed (97%) for gentle Run-Ahead pacing.
+constexpr double RUN_AHEAD_GENTLE_MIN_SPEED = 0.97;
 
 /// Frames over which the sound is faded out and in
 constexpr std::size_t FADE_FRAMES = 96;
@@ -188,7 +200,8 @@ bool OutputPacer::TakeInputFrame() {
     return true;
 }
 
-void OutputPacer::UpdateRate(std::size_t waiting, std::size_t num_frames, double measured) {
+void OutputPacer::UpdateRate(std::size_t waiting, std::size_t num_frames, double measured,
+                             u32 run_ahead_depth) {
     // The speed sound is produced at, followed smoothly
     const double difference = (measured - speed) / CLEARLY_ANOTHER_SPEED;
     const double clearly = std::min(1.0, difference * difference);
@@ -223,6 +236,25 @@ void OutputPacer::UpdateRate(std::size_t waiting, std::size_t num_frames, double
         CITRA_TRACE_SET_COUNTER("azahar.audio_rate_e5", static_cast<s64>(rate_target * 1e5));
         CITRA_TRACE_SET_COUNTER("azahar.audio_lowest_us",
                                 static_cast<s64>(lowest * 1e6 / native_sample_rate));
+        return;
+    }
+
+    if (run_ahead_depth > 0 && speed >= RUN_AHEAD_GENTLE_MIN_SPEED &&
+        lowest_now >= RUN_AHEAD_GENTLE_LOW_FLOOR && off <= RUN_AHEAD_GENTLE_HIGH_CAP) {
+        // Full-speed Run-Ahead: settle 0f<->1f<->2f depth/margin transitions at an inaudible
+        // +/-0.4% with steady-mode slew instead of engaging aggressive level/empty gains that
+        // audibly bend pitch when switching Run-Ahead modes live.
+        speed = measured;
+        trim = 0.0;
+        const double correction =
+            std::clamp(STEADY_GAIN * off, -RUN_AHEAD_GENTLE_MOST, RUN_AHEAD_GENTLE_MOST);
+        rate_target =
+            std::clamp(measured * (1.0 + correction), rate - STEADY_STEP, rate + STEADY_STEP);
+        CITRA_TRACE_SET_COUNTER("azahar.audio_rate_e5", static_cast<s64>(rate_target * 1e5));
+        CITRA_TRACE_SET_COUNTER("azahar.audio_lowest_us",
+                                static_cast<s64>(lowest * 1e6 / native_sample_rate));
+        CITRA_TRACE_SET_COUNTER("azahar.audio_margin_us",
+                                static_cast<s64>(margin * 1e6 / native_sample_rate));
         return;
     }
 
@@ -297,6 +329,10 @@ OutputPacer::Result OutputPacer::Render(OutputFifo& fifo, s16* buffer, std::size
         steady = static_cast<bool>(refill);
         if (steady) {
             margin = STEADY_TARGET;
+            // Reset stale high recent_left entries from Run-Ahead's larger margin so exiting
+            // 1f/2f -> 0f does not immediately drop 30-50 ms of audio via spare_frames.
+            recent_left.fill(static_cast<std::size_t>(STEADY_TARGET));
+            lowest_lately = STEADY_TARGET;
         }
     }
     if (!steady && run_ahead_depth > 0) {
@@ -377,7 +413,7 @@ OutputPacer::Result OutputPacer::Render(OutputFifo& fifo, s16* buffer, std::size
         state = State::Playing;
     }
 
-    UpdateRate(waiting, num_frames, production_speed);
+    UpdateRate(waiting, num_frames, production_speed, run_ahead_depth);
 
     // More than enough at its lowest: the emulation caught up after a hold-up that was covered
     // by frames mixed ahead, or made more sound than time passed. Rather than play it down

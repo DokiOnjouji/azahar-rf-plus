@@ -127,6 +127,10 @@ public:
     /// Controls Run-Ahead audio pacing mode (0 = off, 1..2 = active depth): suspends audio-thread
     /// MixFrameAhead and scales OutputPacer's margin floor to absorb frame-commit bursts cleanly.
     void SetRunAheadAudioMode(u32 depth);
+    /// True while Run-Ahead audio mode is engaged (depth > 0).
+    [[nodiscard]] bool IsRunAheadAudioActive() const noexcept {
+        return run_ahead_audio_depth.load(std::memory_order_relaxed) > 0;
+    }
 
     /**
      * Adds one frame of CSND output. On hardware CSND and the DSP reach the codec chip on separate

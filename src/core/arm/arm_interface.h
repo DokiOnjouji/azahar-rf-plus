@@ -120,7 +120,10 @@ public:
 
     /// Rebuilds JIT state if Run-Ahead was toggled on/off live while a game is already running so
     /// fastmem fallback blocks never bypass AddressSpaceView write protection.
-    virtual void SyncRunAheadJitMode(bool /*enable*/) {}
+    /// Returns true if an active JIT instance was rebuilt and needs a warm-up frame.
+    virtual bool SyncRunAheadJitMode(bool /*enable*/) {
+        return false;
+    }
 
     /**
      * Set the Program Counter to an address

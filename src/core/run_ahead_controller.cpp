@@ -510,7 +510,8 @@ bool RunAheadController::RestoreCheckpoint(bool keep_ram_armed) {
         // finishing composition of the just-presented frame. Keep RunAheadRamDelta armed until
         // after `PrepareForRunAheadAfterTimingRestore()` (`WaitIdle`) so any trailing decoder
         // writes to guest RAM are still captured and cleanly rolled back.
-        dsp_hle->PrepareForStateLoad();
+        // Pass reset_aac=false so FAAD2 keeps its live MDCT overlap-add state across rollbacks.
+        dsp_hle->PrepareForStateLoad(/*reset_aac=*/false);
         system.service_manager->PrepareForRunAheadRestore(ckpt_ring_head);
         system.kernel->PrepareForRunAheadRestore();
 
@@ -780,13 +781,27 @@ void RunAheadController::StepAtBoundary() {
                 // disabled live.
                 ReleaseDynamicBuffers();
             }
+        } else if (decision.action == RunAheadPolicy::Action::Bypass && inputs.eligible) {
+            // If Run-Ahead was just toggled ON live from the runtime drawer, rebuild the JIT
+            // during the pre-warm Bypass frame while MixFrameAhead is still active so the one-time
+            // block recompile never drains the audio FIFO or causes a pitch-drop glitch.
+            for (auto& core : system.cpu_cores) {
+                core->SyncRunAheadJitMode(true);
+            }
         }
         break;
     case RunAheadPolicy::Action::Prime: {
         // Ensure JIT blocks were compiled without config.page_table/code_cache/translated_ahead
-        // if the user toggled Run-Ahead on live mid-game from the runtime drawer.
+        // if the user toggled Run-Ahead on live mid-game from the runtime drawer. If any core had
+        // to flush its JIT right now, let this one frame warm up canonically with MixFrameAhead
+        // active instead of entering speculative audio capture on a cold JIT cache.
+        bool jit_rebuilt = false;
         for (auto& core : system.cpu_cores) {
-            core->SyncRunAheadJitMode(true);
+            jit_rebuilt |= core->SyncRunAheadJitMode(true);
+        }
+        if (jit_rebuilt) {
+            policy.ForceDisengage();
+            break;
         }
         system.dsp_core->SetRunAheadAudioMode(decision.target_depth);
         target_depth = decision.target_depth;
@@ -807,9 +822,21 @@ void RunAheadController::StepAtBoundary() {
         target_depth = decision.target_depth;
         defer_intermediate_ckpt = false;
         system.dsp_core->SetRunAheadAudioMode(decision.target_depth);
+        const bool was_coalesced = ring_coalesced;
         const bool ramping_up =
-            decision.target_depth > ckpt_ring_count && ckpt_ring_count > 0 && !ring_coalesced;
-        if (ramping_up) {
+            decision.target_depth > ckpt_ring_count && ckpt_ring_count > 0 && !was_coalesced;
+        if (was_coalesced) {
+            // Slot 0 covers both coalesced speculative frames (2 audio buckets): commit both
+            // buckets and clear the coalesced slot cleanly, then prime 1 frame so the next calm
+            // frame ramps 1f -> 2f with exact 1.000x audio conservation and zero leaked buckets.
+            system.dsp_core->CommitSpeculativeAudio();
+            ram.Commit(/*keep_armed=*/true);
+            if (ckpt_ring_count > 0) {
+                ckpt_ring_head = (ckpt_ring_head + 1) % RunAheadRamDelta::MAX_SLOTS;
+                --ckpt_ring_count;
+            }
+            ring_coalesced = false;
+        } else if (ramping_up) {
             // Grow the checkpoint ring by +1 slot in 1 host VBlank (1f -> 2f) without popping
             // Slot 0 or committing speculative audio, keeping 60 Hz pacing and audio buffer
             // depth strictly conserved across gradual priming and step-down recovery.
@@ -834,8 +861,11 @@ void RunAheadController::StepAtBoundary() {
         frozen_input = inputs.current_input;
         hid->SetRunAheadFrozenInput(inputs.current_input);
         const u32 needed =
-            decision.target_depth > ckpt_ring_count ? (decision.target_depth - ckpt_ring_count)
-                                                    : 1u;
+            was_coalesced
+                ? 1u
+                : (decision.target_depth > ckpt_ring_count
+                       ? (decision.target_depth - ckpt_ring_count)
+                       : 1u);
         const bool suppress_next = (needed > 1);
         remaining_prime = needed - 1;
         if (BeginSpeculativeStep(suppress_next)) {
