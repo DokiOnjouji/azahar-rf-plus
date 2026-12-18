@@ -119,6 +119,15 @@ void RunAheadRamDelta::SetFaultView(const FaultView& view) {
     }
 }
 
+void RunAheadRamDelta::InvalidateFaultView() {
+    if (view_armed) {
+        DisarmColdProtection();
+    }
+    passthrough_unprotect.store(false, std::memory_order_release);
+    fault_view = {};
+    mapped_runs.clear();
+}
+
 void RunAheadRamDelta::RebuildMappedRuns() {
     mapped_runs.clear();
     if (fault_view.view_base == nullptr || fault_view.page_ptrs == nullptr) {
@@ -442,8 +451,8 @@ bool RunAheadRamDelta::HandleFault(void* fault_addr) {
     const std::uint32_t u_idx = unprotected_view_count.fetch_add(1, std::memory_order_acq_rel);
     if (u_idx < unprotected_view_pages.size()) {
         unprotected_view_pages[u_idx] = view_page_ptr;
-    } else if (is_passthrough) {
-        // Unprotected tracking buffer saturated during canonical frame; fall back to full re-arm.
+    } else {
+        // Unprotected tracking buffer saturated; fall back to full cold-run re-arm next frame.
         view_armed = false;
     }
     if (is_tracking) {

@@ -403,4 +403,34 @@ TEST_CASE("RunAheadPolicy rollback work budget tracks observed rollback spikes a
     REQUIRE(policy.RecommendedWorkBudgetUs(BUDGET_US) == 0);
 }
 
+TEST_CASE("RunAheadRamDelta InvalidateFaultView cleanly resets view after VMA rollback",
+          "[core][run_ahead]") {
+    std::vector<u8> fcram(4 * 4096, 0x33);
+    RunAheadRamDelta delta;
+    std::array<RunAheadRamDelta::Region, 1> regions = {{
+        {fcram.data(), fcram.size(), 0x20000000u, true, false},
+    }};
+    delta.Configure(regions, 32, 16);
+
+    delta.BeginSpeculation();
+    delta.RecordWritePtr(fcram.data() + 4096, 16);
+    fcram[4096] = 0x77;
+
+    std::vector<RunAheadRamDelta::RestoredPage> restored;
+    delta.Rollback(&restored, /*keep_armed=*/true);
+    REQUIRE(fcram[4096] == 0x33);
+    REQUIRE(restored.size() == 1);
+
+    // Simulating a VMA mutation rollback: invalidating the fault view must leave delta ready for
+    // subsequent speculation without leaking stale view or passthrough state.
+    delta.InvalidateFaultView();
+    delta.BeginSpeculation();
+    delta.RecordWritePtr(fcram.data() + 2 * 4096, 8);
+    fcram[2 * 4096] = 0x88;
+    delta.Rollback(&restored, /*keep_armed=*/false);
+    REQUIRE(fcram[2 * 4096] == 0x33);
+    REQUIRE(restored.size() == 1);
+    REQUIRE(restored[0].paddr == 0x20000000u + 2 * 4096u);
+}
+
 } // namespace Core

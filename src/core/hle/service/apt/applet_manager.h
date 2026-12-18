@@ -444,6 +444,19 @@ public:
     TargetPlatform GetTargetPlatform();
     ApplicationRunningMode GetApplicationRunningMode();
 
+    /// True while any HLE or LLE library/system applet is loaded or active (HLE applets hold
+    /// non-serializable frontend dialog state and weak_ptr<AppletManager> references).
+    [[nodiscard]] bool HasActiveOrLoadedApplet() const {
+        for (const auto& [id, applet] : hle_applets) {
+            if (applet != nullptr) {
+                return true;
+            }
+        }
+        return applet_slots[static_cast<std::size_t>(AppletSlot::LibraryApplet)].registered ||
+               applet_slots[static_cast<std::size_t>(AppletSlot::SystemApplet)].registered ||
+               (active_slot != AppletSlot::Application && active_slot != AppletSlot::Error);
+    }
+
 private:
     /// APT lock retrieved via GetLockHandle.
     std::shared_ptr<Kernel::Mutex> lock;

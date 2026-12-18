@@ -69,7 +69,8 @@ void FS_USER::OpenFile(Kernel::HLERequestContext& ctx) {
 
     LOG_DEBUG(Service_FS, "path={}, mode={} attrs={}", file_path.DebugStr(), mode.hex, attributes);
 
-    if (!archives.ArchiveIsSlow(archive_handle) && !Settings::values.async_fs_operations) {
+    if ((!archives.ArchiveIsSlow(archive_handle) && !Settings::values.async_fs_operations) ||
+        system.IsRunAheadSpeculating()) {
         const auto [file_res, open_timeout_ns] =
             archives.OpenFileFromArchive(archive_handle, file_path, mode, attributes);
         IPC::RequestBuilder rb = rp.MakeBuilder(1, 2);
@@ -157,7 +158,8 @@ void FS_USER::OpenFileDirectly(Kernel::HLERequestContext& ctx) {
 
     u64 program_id = GetSessionData(ctx.Session())->program_id;
 
-    if (!archives.ArchiveIsSlow(archive_id) && !Settings::values.async_fs_operations) {
+    if ((!archives.ArchiveIsSlow(archive_id) && !Settings::values.async_fs_operations) ||
+        system.IsRunAheadSpeculating()) {
         IPC::RequestBuilder rb = rp.MakeBuilder(1, 2);
 
         ResultVal<ArchiveHandle> archive_handle =
@@ -269,7 +271,8 @@ void FS_USER::DeleteFile(Kernel::HLERequestContext& ctx) {
     LOG_DEBUG(Service_FS, "type={} size={} data={}", filename_type, filename_size,
               file_path.DebugStr());
 
-    if (!archives.ArchiveIsSlow(archive_handle) && !Settings::values.async_fs_operations) {
+    if ((!archives.ArchiveIsSlow(archive_handle) && !Settings::values.async_fs_operations) ||
+        system.IsRunAheadSpeculating()) {
         IPC::RequestBuilder rb = rp.MakeBuilder(1, 0);
         rb.Push(archives.DeleteFileFromArchive(archive_handle, file_path));
         return;
@@ -374,7 +377,8 @@ void FS_USER::DeleteDirectory(Kernel::HLERequestContext& ctx) {
     LOG_DEBUG(Service_FS, "type={} size={} data={}", dirname_type, dirname_size,
               dir_path.DebugStr());
 
-    if (!archives.ArchiveIsSlow(archive_handle) && !Settings::values.async_fs_operations) {
+    if ((!archives.ArchiveIsSlow(archive_handle) && !Settings::values.async_fs_operations) ||
+        system.IsRunAheadSpeculating()) {
         IPC::RequestBuilder rb = rp.MakeBuilder(1, 0);
         rb.Push(archives.DeleteDirectoryFromArchive(archive_handle, dir_path));
         return;
@@ -419,7 +423,8 @@ void FS_USER::DeleteDirectoryRecursively(Kernel::HLERequestContext& ctx) {
     LOG_DEBUG(Service_FS, "type={} size={} data={}", dirname_type, dirname_size,
               dir_path.DebugStr());
 
-    if (!archives.ArchiveIsSlow(archive_handle) && !Settings::values.async_fs_operations) {
+    if ((!archives.ArchiveIsSlow(archive_handle) && !Settings::values.async_fs_operations) ||
+        system.IsRunAheadSpeculating()) {
         IPC::RequestBuilder rb = rp.MakeBuilder(1, 0);
         rb.Push(archives.DeleteDirectoryRecursivelyFromArchive(archive_handle, dir_path));
         return;
@@ -466,7 +471,8 @@ void FS_USER::CreateFile(Kernel::HLERequestContext& ctx) {
     LOG_DEBUG(Service_FS, "type={} attributes={} size={:x} data={}", filename_type, attributes,
               file_size, file_path.DebugStr());
 
-    if (!archives.ArchiveIsSlow(archive_handle) && !Settings::values.async_fs_operations) {
+    if ((!archives.ArchiveIsSlow(archive_handle) && !Settings::values.async_fs_operations) ||
+        system.IsRunAheadSpeculating()) {
         IPC::RequestBuilder rb = rp.MakeBuilder(1, 0);
         rb.Push(archives.CreateFileInArchive(archive_handle, file_path, file_size, attributes));
         return;
@@ -515,7 +521,8 @@ void FS_USER::CreateDirectory(Kernel::HLERequestContext& ctx) {
     LOG_DEBUG(Service_FS, "type={} size={} data={}", dirname_type, dirname_size,
               dir_path.DebugStr());
 
-    if (!archives.ArchiveIsSlow(archive_handle) && !Settings::values.async_fs_operations) {
+    if ((!archives.ArchiveIsSlow(archive_handle) && !Settings::values.async_fs_operations) ||
+        system.IsRunAheadSpeculating()) {
         IPC::RequestBuilder rb = rp.MakeBuilder(1, 0);
         rb.Push(archives.CreateDirectoryFromArchive(archive_handle, dir_path, attributes));
         return;
@@ -687,7 +694,8 @@ void FS_USER::OpenArchive(Kernel::HLERequestContext& ctx) {
     u64 program_id = slot->program_id;
 
     // Conventional opening
-    if (!archives.ArchiveIsSlow(archive_id) && !Settings::values.async_fs_operations) {
+    if ((!archives.ArchiveIsSlow(archive_id) && !Settings::values.async_fs_operations) ||
+        system.IsRunAheadSpeculating()) {
         IPC::RequestBuilder rb = rp.MakeBuilder(3, 0);
         const ResultVal<ArchiveHandle> handle =
             archives.OpenArchive(archive_id, archive_path, program_id);
@@ -746,7 +754,8 @@ void FS_USER::ControlArchive(Kernel::HLERequestContext& ctx) {
     const auto input_size = rp.Pop<u32>();
     const auto output_size = rp.Pop<u32>();
 
-    if (!archives.ArchiveIsSlow(archive_handle) && !Settings::values.async_fs_operations) {
+    if ((!archives.ArchiveIsSlow(archive_handle) && !Settings::values.async_fs_operations) ||
+        system.IsRunAheadSpeculating()) {
         auto input = rp.PopMappedBuffer();
         auto output = rp.PopMappedBuffer();
         std::vector<u8> in_data(input_size);
@@ -812,7 +821,8 @@ void FS_USER::CloseArchive(Kernel::HLERequestContext& ctx) {
     IPC::RequestParser rp(ctx);
     const auto archive_handle = rp.PopRaw<ArchiveHandle>();
 
-    if (!archives.ArchiveIsSlow(archive_handle) && !Settings::values.async_fs_operations) {
+    if ((!archives.ArchiveIsSlow(archive_handle) && !Settings::values.async_fs_operations) ||
+        system.IsRunAheadSpeculating()) {
         IPC::RequestBuilder rb = rp.MakeBuilder(1, 0);
         rb.Push(archives.CloseArchive(archive_handle));
         return;
@@ -1624,7 +1634,8 @@ void FS_USER::SetSaveDataSecureValue(Kernel::HLERequestContext& ctx) {
     const u64 value = rp.Pop<u64>();
     const bool flush = rp.Pop<bool>();
 
-    if (!archives.ArchiveIsSlow(archive_handle) && !Settings::values.async_fs_operations) {
+    if ((!archives.ArchiveIsSlow(archive_handle) && !Settings::values.async_fs_operations) ||
+        system.IsRunAheadSpeculating()) {
         IPC::RequestBuilder rb = rp.MakeBuilder(1, 0);
 
         rb.Push(archives.SetSaveDataSecureValue(archive_handle, secure_value_slot, value, flush));
@@ -1665,7 +1676,8 @@ void FS_USER::GetSaveDataSecureValue(Kernel::HLERequestContext& ctx) {
     const auto archive_handle = rp.PopRaw<ArchiveHandle>();
     const u32 secure_value_slot = rp.Pop<u32>();
 
-    if (!archives.ArchiveIsSlow(archive_handle) && !Settings::values.async_fs_operations) {
+    if ((!archives.ArchiveIsSlow(archive_handle) && !Settings::values.async_fs_operations) ||
+        system.IsRunAheadSpeculating()) {
         auto res = archives.GetSaveDataSecureValue(archive_handle, secure_value_slot);
         if (res.Failed()) {
             IPC::RequestBuilder rb = rp.MakeBuilder(1, 0);

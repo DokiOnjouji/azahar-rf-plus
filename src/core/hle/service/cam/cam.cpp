@@ -209,7 +209,9 @@ void Module::CancelReceiving(int port_id) {
     if (!ports[port_id].is_receiving)
         return;
     LOG_WARNING(Service_CAM, "tries to cancel an ongoing receiving process.");
-    system.CoreTiming().UnscheduleEvent(completion_event_callback, port_id);
+    if (!system.Memory().IsRunAheadCheckpointMode()) {
+        system.CoreTiming().UnscheduleEvent(completion_event_callback, port_id);
+    }
     ports[port_id].capture_result.wait();
     ports[port_id].is_receiving = false;
 }

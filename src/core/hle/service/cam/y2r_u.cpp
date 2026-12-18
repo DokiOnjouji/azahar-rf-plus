@@ -29,6 +29,9 @@ void Y2R_U::serialize(Archive& ar, const unsigned int) {
     ar & temporal_dithering_enabled;
     ar & transfer_end_interrupt_enabled;
     ar & spacial_dithering_enabled;
+    if (Memory::MemorySystem::ActiveRunAheadCheckpointMode()) {
+        ar & is_busy_conversion;
+    }
 }
 
 constexpr std::array<CoefficientSet, 4> standard_coefficients{{

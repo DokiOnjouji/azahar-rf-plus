@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <array>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -68,14 +69,23 @@ public:
         return registered_services;
     }
 
-    /// Prepares ServiceManager for an in-place Run-Ahead rollback: preserves all idle services
-    /// that were omitted from the Run-Ahead checkpoint and drops only the active services that
-    /// will be deserialized immediately afterwards.
-    void PrepareForRunAheadRestore() {
+    static constexpr u32 MAX_RUN_AHEAD_SLOTS = 4;
+
+    /// Selects which checkpoint ring slot `save()` records its serialized service set into.
+    void SetRunAheadCheckpointSlot(u32 slot_idx) const {
+        run_ahead_checkpoint_slot = slot_idx % MAX_RUN_AHEAD_SLOTS;
+    }
+
+    /// Prepares ServiceManager for an in-place Run-Ahead rollback to `slot_idx`: preserves all
+    /// idle services that were omitted from that slot's checkpoint and drops only the active
+    /// services that will be deserialized from that slot immediately afterwards.
+    void PrepareForRunAheadRestore(u32 slot_idx) {
+        const auto& serialized_services =
+            run_ahead_serialized_slots[slot_idx % MAX_RUN_AHEAD_SLOTS];
         preserved_idle_services.clear();
         preserved_idle_services.reserve(registered_services.size());
         for (auto& [name, port] : registered_services) {
-            if (run_ahead_serialized_services.find(name) == run_ahead_serialized_services.end()) {
+            if (serialized_services.find(name) == serialized_services.end()) {
                 preserved_idle_services.emplace(name, std::move(port));
             }
         }
@@ -110,8 +120,10 @@ private:
     /// client port Object id -> service name
     std::unordered_map<u32, std::string> registered_services_inverse;
 
-    /// Names of active services included in the most recent Run-Ahead checkpoint.
-    mutable std::unordered_set<std::string> run_ahead_serialized_services;
+    /// Names of active services included in each Run-Ahead checkpoint ring slot.
+    mutable std::array<std::unordered_set<std::string>, MAX_RUN_AHEAD_SLOTS>
+        run_ahead_serialized_slots;
+    mutable u32 run_ahead_checkpoint_slot = 0;
     /// Idle services preserved in place across an in-place Run-Ahead rollback.
     std::unordered_map<std::string, std::shared_ptr<Kernel::ClientPort>> preserved_idle_services;
 
@@ -157,18 +169,18 @@ private:
                     active_families.insert(fam);
                 }
             }
-            run_ahead_serialized_services.clear();
+            auto& serialized_services = run_ahead_serialized_slots[run_ahead_checkpoint_slot];
+            serialized_services.clear();
             u32 active_count = 0;
             for (const auto& [name, port] : registered_services) {
                 if (active_families.find(ServiceFamily(name)) != active_families.end()) {
-                    run_ahead_serialized_services.insert(name);
+                    serialized_services.insert(name);
                     ++active_count;
                 }
             }
             ar << active_count;
             for (const auto& [name, port] : registered_services) {
-                if (run_ahead_serialized_services.find(name) !=
-                    run_ahead_serialized_services.end()) {
+                if (serialized_services.find(name) != serialized_services.end()) {
                     ar << name;
                     ar << port;
                 }

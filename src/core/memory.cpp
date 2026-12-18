@@ -1595,7 +1595,9 @@ void MemorySystem::MapPages(PageTable& page_table, u32 base, u32 size, MemoryRef
         // marks pages in them
         impl->system.GPU().WaitIdle(VideoCore::GPU::WaitReason::MapPages);
         RasterizerFlushVirtualRegion(base << CITRA_PAGE_BITS, size * CITRA_PAGE_SIZE,
-                                     FlushMode::FlushAndInvalidate);
+                                     impl->run_ahead_checkpoint_mode
+                                         ? FlushMode::Invalidate
+                                         : FlushMode::FlushAndInvalidate);
     }
 
     // The host's view of the address space follows in runs of pages, not page by page

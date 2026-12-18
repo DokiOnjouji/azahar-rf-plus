@@ -117,6 +117,12 @@ ArchiveManager::OpenFileFromArchive(ArchiveHandle archive_handle, const FileSys:
     }
 
     const std::chrono::nanoseconds open_timeout_ns{archive->GetOpenDelayNs()};
+    if (mode.create_flag && system.IsRunAheadSpeculating()) {
+        // Never create files on host storage speculatively: abort speculation so the
+        // engine rolls back and creates/opens the file cleanly on the canonical frame.
+        system.NoteRunAheadSpeculationAbort();
+        return std::make_pair(FileSys::ResultFileNotFound, open_timeout_ns);
+    }
     auto backend = archive->OpenFile(path, mode, attributes);
     if (backend.Failed()) {
         return std::make_pair(backend.Code(), open_timeout_ns);
@@ -260,6 +266,10 @@ Result ArchiveManager::FormatArchive(ArchiveIdCode id_code,
                                      const FileSys::ArchiveFormatInfo& format_info,
                                      const FileSys::Path& path, u64 program_id,
                                      u32 directory_buckets, u32 file_buckets) {
+    if (system.IsRunAheadSpeculating()) {
+        system.NoteRunAheadSpeculationAbort();
+        return ResultSuccess;
+    }
     auto archive_itr = id_code_map.find(id_code);
     if (archive_itr == id_code_map.end()) {
         return UnimplementedFunction(ErrorModule::FS); // TODO(Subv): Find the right error
@@ -283,6 +293,10 @@ Result ArchiveManager::CreateExtSaveData(MediaType media_type, u8 unknown, u32 h
                                          std::span<const u8> smdh_icon,
                                          const FileSys::ArchiveFormatInfo& format_info,
                                          u64 program_id, u64 total_size) {
+    if (system.IsRunAheadSpeculating()) {
+        system.NoteRunAheadSpeculationAbort();
+        return ResultSuccess;
+    }
     // Construct the binary path to the archive first
     FileSys::Path path =
         FileSys::ConstructExtDataBinaryPath(static_cast<u32>(media_type), high, low);
@@ -306,6 +320,10 @@ Result ArchiveManager::CreateExtSaveData(MediaType media_type, u8 unknown, u32 h
 }
 
 Result ArchiveManager::DeleteExtSaveData(MediaType media_type, u8 unknown, u32 high, u32 low) {
+    if (system.IsRunAheadSpeculating()) {
+        system.NoteRunAheadSpeculationAbort();
+        return ResultSuccess;
+    }
     auto archive = id_code_map.find(media_type == MediaType::NAND ? ArchiveIdCode::SharedExtSaveData
                                                                   : ArchiveIdCode::ExtSaveData);
 
@@ -319,6 +337,10 @@ Result ArchiveManager::DeleteExtSaveData(MediaType media_type, u8 unknown, u32 h
 }
 
 Result ArchiveManager::DeleteSystemSaveData(u32 high, u32 low) {
+    if (system.IsRunAheadSpeculating()) {
+        system.NoteRunAheadSpeculationAbort();
+        return ResultSuccess;
+    }
     // Construct the binary path to the archive first
     const FileSys::Path path = FileSys::ConstructSystemSaveDataBinaryPath(high, low);
 
@@ -336,6 +358,10 @@ Result ArchiveManager::CreateSystemSaveData(u32 high, u32 low, u32 total_size, u
                                             u32 number_directories, u32 number_files,
                                             u32 number_directory_buckets, u32 number_file_buckets,
                                             u8 duplicate_data) {
+    if (system.IsRunAheadSpeculating()) {
+        system.NoteRunAheadSpeculationAbort();
+        return ResultSuccess;
+    }
 
     auto archive = id_code_map.find(ArchiveIdCode::SystemSaveData);
 
@@ -362,6 +388,10 @@ ResultVal<ArchiveResource> ArchiveManager::GetArchiveResource(MediaType media_ty
 
 Result ArchiveManager::SetSaveDataSecureValue(ArchiveHandle archive_handle, u32 secure_value_slot,
                                               u64 secure_value, bool flush) {
+    if (system.IsRunAheadSpeculating()) {
+        system.NoteRunAheadSpeculationAbort();
+        return ResultSuccess;
+    }
     ArchiveBackend* archive = GetArchive(archive_handle);
     if (archive == nullptr) {
         return FileSys::ResultInvalidArchiveHandle;

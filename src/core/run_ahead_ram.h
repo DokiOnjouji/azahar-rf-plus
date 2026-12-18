@@ -72,6 +72,10 @@ public:
     /// Pass empty FaultView to disable hardware write-protection (software RecordWrite only).
     void SetFaultView(const FaultView& view);
 
+    /// Disarms cold-page protection and invalidates the cached FaultView so the next
+    /// SetFaultView() call rebuilds `mapped_runs` (required after a VMA rollback).
+    void InvalidateFaultView();
+
     /// Begins a new speculative frame slot in the N-slot ring: lazily allocates the slot slab,
     /// backs up always-hot regions + hot-set pages, and arms cold-page write protection.
     void BeginSpeculation();

@@ -93,6 +93,18 @@
 
 namespace Core {
 
+struct System::RunAheadVmaSnapshots {
+    std::array<std::unordered_map<u32, std::map<VAddr, Kernel::VirtualMemoryArea>>,
+               RunAheadRamDelta::MAX_SLOTS>
+        slots;
+
+    void Clear() {
+        for (auto& snap : slots) {
+            snap.clear();
+        }
+    }
+};
+
 /*static*/ System System::s_instance;
 
 template <>
@@ -1482,7 +1494,7 @@ protected:
         }
         const std::size_t avail = static_cast<std::size_t>(epptr() - pptr());
         if (static_cast<std::size_t>(n) > avail) {
-            Grow(static_cast<std::size_t>(n) - avail);
+            Grow(static_cast<std::size_t>(n));
         }
         std::memcpy(pptr(), s, static_cast<std::size_t>(n));
         pbump(static_cast<int>(n));
@@ -1490,9 +1502,9 @@ protected:
     }
 
 private:
-    void Grow(std::size_t extra) {
+    void Grow(std::size_t needed) {
         const std::size_t used = WrittenSize();
-        const std::size_t new_size = std::max(buf.size() * 2, used + extra + 64 * 1024);
+        const std::size_t new_size = std::max(buf.size() * 2, used + needed + 64 * 1024);
         buf.resize(new_size);
         char* const base = reinterpret_cast<char*>(buf.data());
         setp(base, base + buf.size());
@@ -1531,6 +1543,13 @@ void System::NoteRunAheadSpeculationAbort() {
     }
 }
 
+void System::NoteRunAheadVmaMutation() {
+    if (IsRunAheadSpeculating()) {
+        run_ahead_vma_mutated.store(true, std::memory_order_release);
+        run_ahead_speculation_aborted.store(true, std::memory_order_release);
+    }
+}
+
 bool System::IsRunAheadEligible() const {
     if (!is_powered_on || !memory || !timing || !gpu || !dsp_core || !kernel ||
         !service_manager || !archive_manager || cpu_cores.empty()) {
@@ -1559,6 +1578,11 @@ bool System::IsRunAheadEligible() const {
     }
     if (kernel->AreAsyncOperationsPending() || save_state_request_status != SaveStateStatus::NONE) {
         return false;
+    }
+    if (const auto apt = Service::APT::GetModule(const_cast<System&>(*this))) {
+        if (const auto& mgr = apt->GetAppletManager(); mgr && mgr->HasActiveOrLoadedApplet()) {
+            return false;
+        }
     }
     return Service::HID::GetModule(const_cast<System&>(*this)) != nullptr;
 }
@@ -1594,6 +1618,9 @@ void System::DisengageRunAhead(bool keep_audio_margin) {
         memory->SetRunAheadRamDelta(nullptr);
     }
     run_ahead_ram.Commit(/*keep_armed=*/false);
+    if (run_ahead_vma_snapshots) {
+        run_ahead_vma_snapshots->Clear();
+    }
     run_ahead_ckpt_ring_head = 0;
     run_ahead_ckpt_ring_count = 0;
     run_ahead_target_depth = 0;
@@ -1601,8 +1628,43 @@ void System::DisengageRunAhead(bool keep_audio_margin) {
     run_ahead_phase = RunAheadPhase::Idle;
     run_ahead_boundary_pending = false;
     run_ahead_speculation_aborted.store(false, std::memory_order_relaxed);
+    run_ahead_vma_mutated.store(false, std::memory_order_relaxed);
     run_ahead_policy.ForceDisengage();
     frame_limiter.SetRunAheadWorkBudget(std::chrono::microseconds::zero());
+}
+
+void System::RollbackAndDisengageRunAhead(bool keep_audio_margin) {
+    if (!kernel || !kernel->AreAsyncOperationsPending()) {
+        if (RestoreRunAheadCheckpoint(/*keep_ram_armed=*/false)) {
+            if (dsp_core) {
+                dsp_core->SetSpeculativeAudioCapture(false);
+                if (!keep_audio_margin) {
+                    dsp_core->SetRunAheadAudioMode(0);
+                }
+            }
+            if (gpu) {
+                gpu->SetRunAheadSuppressPresent(false);
+            }
+            if (service_manager) {
+                if (auto hid = Service::HID::GetModule(*this)) {
+                    hid->SetRunAheadFrozenInput(std::nullopt);
+                }
+            }
+            if (timing) {
+                frame_limiter.SyncEmulatedTime(timing->GetGlobalTimeUs());
+            }
+            run_ahead_target_depth = 0;
+            run_ahead_remaining_prime = 0;
+            run_ahead_phase = RunAheadPhase::Idle;
+            run_ahead_boundary_pending = false;
+            run_ahead_speculation_aborted.store(false, std::memory_order_relaxed);
+            run_ahead_vma_mutated.store(false, std::memory_order_relaxed);
+            run_ahead_policy.ForceDisengage();
+            frame_limiter.SetRunAheadWorkBudget(std::chrono::microseconds::zero());
+            return;
+        }
+    }
+    DisengageRunAhead(keep_audio_margin);
 }
 
 bool System::CaptureRunAheadCheckpoint() {
@@ -1626,6 +1688,19 @@ bool System::CaptureRunAheadCheckpoint() {
 
     const u32 slot_idx =
         (run_ahead_ckpt_ring_head + run_ahead_ckpt_ring_count) % RunAheadRamDelta::MAX_SLOTS;
+    if (!run_ahead_vma_snapshots) {
+        run_ahead_vma_snapshots = std::make_unique<RunAheadVmaSnapshots>();
+    }
+    auto& vma_snap = run_ahead_vma_snapshots->slots[slot_idx];
+    vma_snap.clear();
+    for (const auto& proc : kernel->GetProcessList()) {
+        if (proc && !proc->vm_manager.vma_map.empty()) {
+            vma_snap.emplace(proc->process_id, proc->vm_manager.vma_map);
+        }
+    }
+    if (run_ahead_ckpt_ring_count == 0) {
+        run_ahead_vma_mutated.store(false, std::memory_order_relaxed);
+    }
     auto& ckpt_buf = run_ahead_checkpoint_ring[slot_idx];
     if (ckpt_buf.capacity() < 512 * 1024) {
         ckpt_buf.reserve(512 * 1024);
@@ -1654,6 +1729,7 @@ bool System::CaptureRunAheadCheckpoint() {
             for (u32 i = 0; i < num_cores; ++i) {
                 ar&* cpu_cores[i].get();
             }
+            service_manager->SetRunAheadCheckpointSlot(slot_idx);
             ar&* service_manager.get();
             ar&* archive_manager.get();
             ar&* dsp_hle;
@@ -1687,7 +1763,7 @@ bool System::CaptureRunAheadCheckpoint() {
     return true;
 }
 
-bool System::RestoreRunAheadCheckpoint() {
+bool System::RestoreRunAheadCheckpoint(bool keep_ram_armed) {
     auto* const dsp_hle = dynamic_cast<AudioCore::DspHle*>(dsp_core.get());
     if (!dsp_hle || !memory || !timing || !gpu || !kernel || run_ahead_ckpt_ring_count == 0) {
         return false;
@@ -1707,40 +1783,20 @@ bool System::RestoreRunAheadCheckpoint() {
     gpu->WaitIdle();
 
     run_ahead_restored_pages.clear();
-    run_ahead_ram.Rollback(&run_ahead_restored_pages, /*keep_armed=*/true);
+    run_ahead_ram.Rollback(&run_ahead_restored_pages, /*keep_armed=*/keep_ram_armed);
     memory->SetRunAheadRamDelta(nullptr);
 
     // Targeted RasterizerCache invalidation for GPU-visible pages restored by the undo log.
     gpu->InvalidateRunAheadPages(run_ahead_restored_pages);
 
-    const auto prev_am = Service::AM::GetModule(*this);
-    const auto prev_hid = Service::HID::GetModule(*this);
-    const auto prev_cfg = Service::CFG::GetModule(*this);
-    const auto prev_apt = Service::APT::GetModule(*this);
-    const auto prev_cam = Service::CAM::GetModule(*this);
-    const auto prev_ir_rst = service_manager->GetService<Service::IR::IR_RST>("ir:rst");
-    const auto prev_mic = service_manager->GetService<Service::MIC::MIC_U>("mic:u");
-    const auto prev_fs = service_manager->GetService<Service::FS::FS_USER>("fs:USER");
-    std::unordered_map<u32, std::vector<u8>> saved_codeset_memories;
-    std::unordered_map<u32, std::map<VAddr, Kernel::VirtualMemoryArea>> saved_vma_maps;
-    for (const auto& proc : kernel->GetProcessList()) {
-        if (!proc) {
-            continue;
-        }
-        if (proc->codeset && !proc->codeset->memory.empty()) {
-            saved_codeset_memories.emplace(proc->process_id, std::move(proc->codeset->memory));
-        }
-        if (!proc->vm_manager.vma_map.empty()) {
-            saved_vma_maps.emplace(proc->process_id, std::move(proc->vm_manager.vma_map));
-        }
-    }
     const u32 num_cores = GetNumCores();
 
     // Prepare in-place reload: preserve Vulkan, Cubeb, SharedBacking, PageTables, cpu_cores,
     // Dynarmic JIT code caches, exclusive_monitor, ArchiveManager factories, and CustomTexManager.
-    // Keep RunAheadCheckpointMode active across teardown + construction + deserialization so
-    // old Process::~Process() does not wipe/unregister preserved PageTables and newly deserialized
-    // Processes do not allocate/register throwaway 33 MiB PageTables.
+    // Keep RunAheadCheckpointMode active across teardown + construction + deserialization AND
+    // destruction of `prev_*` service handles so old destructors (~Process, ~SharedMemory,
+    // ~AppletManager, ~CAM::Module, GSP_GPU::ClientDisconnected) do not wipe live FCRAM,
+    // preserved PageTables, or newly restored Core::Timing events.
     memory->SetRunAheadCheckpointMode(true);
     save_state_status = SaveStateStatus::LOADING;
     SCOPE_EXIT({
@@ -1748,104 +1804,148 @@ bool System::RestoreRunAheadCheckpoint() {
         memory->SetRunAheadCheckpointMode(false);
     });
 
-    gpu->PrepareForStateLoad(/*for_run_ahead=*/true);
-    dsp_hle->PrepareForStateLoad();
-    service_manager->PrepareForRunAheadRestore();
-    kernel->PrepareForRunAheadRestore();
-
-    timing->Reset(num_cores, Settings::values.cpu_clock_percentage.GetValue(),
-                  movie.GetOverrideBaseTicks(), /*keep_event_types=*/true);
-    kernel->SetRunningCPU(cpu_cores[0].get());
-    for (auto& core : cpu_cores) {
-        core->ClearExclusiveState();
-    }
-    dsp_hle->RebindTiming();
-    gpu->RebindTiming();
-
-    try {
-        VectorInBuf in_buf(oldest_ckpt_buf);
-        std::istream is(&in_buf);
-        iarchive ar(is, boost::archive::no_header | boost::archive::no_codecvt);
-
-        ar&* timing.get();
-        for (u32 i = 0; i < num_cores; ++i) {
-            ar&* cpu_cores[i].get();
-        }
-        ar&* service_manager.get();
-        ar&* archive_manager.get();
-        ar&* dsp_hle;
-        ar&* memory.get();
-        dsp_hle->FinishStateLoad();
-        ar&* kernel.get();
-        ar&* gpu.get();
-        gpu->SyncNextVBlankTicks();
-        ar & movie;
-    } catch (const std::exception& e) {
-        LOG_ERROR(Core, "[RUNAHEAD] Checkpoint restore failed: {}", e.what());
-        return false;
-    }
-
-    timing->UnlockEventQueue();
-    running_core = cpu_cores[0].get();
-    kernel->SetRunningCPU(running_core);
-    curr_core_reschedule_pending = false;
-
-    if (prev_am) {
-        if (auto new_am = Service::AM::GetModule(*this); new_am && new_am != prev_am) {
-            new_am->CopyTitleCachesFrom(*prev_am);
-        }
-    }
-    if (prev_hid) {
-        if (auto new_hid = Service::HID::GetModule(*this); new_hid && new_hid != prev_hid) {
-            new_hid->MoveInputDevicesFrom(*prev_hid);
-        }
-    }
-    if (prev_cfg) {
-        if (auto new_cfg = Service::CFG::GetModule(*this); new_cfg && new_cfg != prev_cfg) {
-            new_cfg->MoveConfigStateFrom(*prev_cfg);
-        }
-    }
-    if (prev_apt && prev_apt->GetAppletManager()) {
-        if (auto new_apt = Service::APT::GetModule(*this);
-            new_apt && new_apt != prev_apt && new_apt->GetAppletManager()) {
-            new_apt->GetAppletManager()->MoveInputDevicesFrom(*prev_apt->GetAppletManager());
-        }
-    }
-    if (prev_ir_rst) {
-        if (auto new_ir = service_manager->GetService<Service::IR::IR_RST>("ir:rst");
-            new_ir && new_ir != prev_ir_rst) {
-            new_ir->MoveInputDevicesFrom(*prev_ir_rst);
-        }
-    }
-    if (prev_mic) {
-        if (auto new_mic = service_manager->GetService<Service::MIC::MIC_U>("mic:u");
-            new_mic && new_mic != prev_mic) {
-            new_mic->MoveMicFrom(*prev_mic);
-        }
-    }
-    if (prev_cam) {
-        if (auto new_cam = Service::CAM::GetModule(*this); new_cam && new_cam != prev_cam) {
-            new_cam->MoveCamerasFrom(*prev_cam);
-        }
-    }
-    if (prev_fs) {
-        if (auto new_fs = service_manager->GetService<Service::FS::FS_USER>("fs:USER");
-            new_fs && new_fs != prev_fs) {
-            new_fs->MoveAsyncWorkerFrom(*prev_fs);
-        }
-    }
-    for (const auto& proc : kernel->GetProcessList()) {
-        if (!proc) {
-            continue;
-        }
-        if (proc->codeset) {
-            if (auto it = saved_codeset_memories.find(proc->process_id);
-                it != saved_codeset_memories.end()) {
-                proc->codeset->memory = std::move(it->second);
+    {
+        const auto prev_am = Service::AM::GetModule(*this);
+        const auto prev_hid = Service::HID::GetModule(*this);
+        const auto prev_cfg = Service::CFG::GetModule(*this);
+        const auto prev_apt = Service::APT::GetModule(*this);
+        const auto prev_cam = Service::CAM::GetModule(*this);
+        const auto prev_ir_rst = service_manager->GetService<Service::IR::IR_RST>("ir:rst");
+        const auto prev_mic = service_manager->GetService<Service::MIC::MIC_U>("mic:u");
+        const auto prev_fs = service_manager->GetService<Service::FS::FS_USER>("fs:USER");
+        std::unordered_map<u32, std::vector<u8>> saved_codeset_memories;
+        std::unordered_map<u32, std::map<VAddr, Kernel::VirtualMemoryArea>> saved_vma_maps;
+        for (const auto& proc : kernel->GetProcessList()) {
+            if (!proc) {
+                continue;
+            }
+            if (proc->codeset && !proc->codeset->memory.empty()) {
+                saved_codeset_memories.emplace(proc->process_id, std::move(proc->codeset->memory));
+            }
+            if (!proc->vm_manager.vma_map.empty()) {
+                saved_vma_maps.emplace(proc->process_id, std::move(proc->vm_manager.vma_map));
             }
         }
-        if (auto it = saved_vma_maps.find(proc->process_id); it != saved_vma_maps.end()) {
-            proc->vm_manager.vma_map = std::move(it->second);
+
+        gpu->PrepareForStateLoad(/*for_run_ahead=*/true);
+        dsp_hle->PrepareForStateLoad();
+        service_manager->PrepareForRunAheadRestore(run_ahead_ckpt_ring_head);
+        kernel->PrepareForRunAheadRestore();
+
+        timing->Reset(num_cores, Settings::values.cpu_clock_percentage.GetValue(),
+                      movie.GetOverrideBaseTicks(), /*keep_event_types=*/true);
+        kernel->SetRunningCPU(cpu_cores[0].get());
+        for (auto& core : cpu_cores) {
+            core->ClearExclusiveState();
+        }
+        dsp_hle->RebindTiming();
+        gpu->RebindTiming();
+
+        try {
+            VectorInBuf in_buf(oldest_ckpt_buf);
+            std::istream is(&in_buf);
+            iarchive ar(is, boost::archive::no_header | boost::archive::no_codecvt);
+
+            ar&* timing.get();
+            for (u32 i = 0; i < num_cores; ++i) {
+                ar&* cpu_cores[i].get();
+            }
+            ar&* service_manager.get();
+            ar&* archive_manager.get();
+            ar&* dsp_hle;
+            ar&* memory.get();
+            dsp_hle->FinishStateLoad();
+            ar&* kernel.get();
+            ar&* gpu.get();
+            gpu->SyncNextVBlankTicks();
+            ar & movie;
+        } catch (const std::exception& e) {
+            LOG_ERROR(Core, "[RUNAHEAD] Checkpoint restore failed: {}", e.what());
+            return false;
+        }
+
+        timing->UnlockEventQueue();
+        running_core = cpu_cores[0].get();
+        kernel->SetRunningCPU(running_core);
+        curr_core_reschedule_pending = false;
+
+        if (prev_am) {
+            if (auto new_am = Service::AM::GetModule(*this); new_am && new_am != prev_am) {
+                new_am->CopyTitleCachesFrom(*prev_am);
+            }
+        }
+        if (prev_hid) {
+            if (auto new_hid = Service::HID::GetModule(*this); new_hid && new_hid != prev_hid) {
+                new_hid->MoveInputDevicesFrom(*prev_hid);
+            }
+        }
+        if (prev_cfg) {
+            if (auto new_cfg = Service::CFG::GetModule(*this); new_cfg && new_cfg != prev_cfg) {
+                new_cfg->MoveConfigStateFrom(*prev_cfg);
+            }
+        }
+        if (prev_apt && prev_apt->GetAppletManager()) {
+            if (auto new_apt = Service::APT::GetModule(*this);
+                new_apt && new_apt != prev_apt && new_apt->GetAppletManager()) {
+                new_apt->GetAppletManager()->MoveInputDevicesFrom(*prev_apt->GetAppletManager());
+            }
+        }
+        if (prev_ir_rst) {
+            if (auto new_ir = service_manager->GetService<Service::IR::IR_RST>("ir:rst");
+                new_ir && new_ir != prev_ir_rst) {
+                new_ir->MoveInputDevicesFrom(*prev_ir_rst);
+            }
+        }
+        if (prev_mic) {
+            if (auto new_mic = service_manager->GetService<Service::MIC::MIC_U>("mic:u");
+                new_mic && new_mic != prev_mic) {
+                new_mic->MoveMicFrom(*prev_mic);
+            }
+        }
+        if (prev_cam) {
+            if (auto new_cam = Service::CAM::GetModule(*this); new_cam && new_cam != prev_cam) {
+                new_cam->MoveCamerasFrom(*prev_cam);
+            }
+        }
+        if (prev_fs) {
+            if (auto new_fs = service_manager->GetService<Service::FS::FS_USER>("fs:USER");
+                new_fs && new_fs != prev_fs) {
+                new_fs->MoveAsyncWorkerFrom(*prev_fs);
+            }
+        }
+        const bool vma_mutated = run_ahead_vma_mutated.exchange(false, std::memory_order_acq_rel);
+        if (vma_mutated) {
+            run_ahead_ram.InvalidateFaultView();
+        }
+        for (const auto& proc : kernel->GetProcessList()) {
+            if (!proc) {
+                continue;
+            }
+            if (proc->codeset) {
+                if (auto it = saved_codeset_memories.find(proc->process_id);
+                    it != saved_codeset_memories.end()) {
+                    proc->codeset->memory = std::move(it->second);
+                }
+            }
+            if (vma_mutated && run_ahead_vma_snapshots) {
+                auto& ckpt_vmas = run_ahead_vma_snapshots->slots[run_ahead_ckpt_ring_head];
+                auto ckpt_it = ckpt_vmas.find(proc->process_id);
+                auto prev_it = saved_vma_maps.find(proc->process_id);
+                if (ckpt_it != ckpt_vmas.end()) {
+                    static const std::map<VAddr, Kernel::VirtualMemoryArea> empty_vma_map;
+                    proc->vm_manager.RestoreVMAMapForRunAhead(
+                        std::move(ckpt_it->second),
+                        prev_it != saved_vma_maps.end() ? prev_it->second : empty_vma_map);
+                } else if (prev_it != saved_vma_maps.end()) {
+                    proc->vm_manager.vma_map = std::move(prev_it->second);
+                }
+            } else if (auto it = saved_vma_maps.find(proc->process_id);
+                       it != saved_vma_maps.end()) {
+                proc->vm_manager.vma_map = std::move(it->second);
+            }
+        }
+        if (run_ahead_vma_snapshots) {
+            run_ahead_vma_snapshots->Clear();
         }
     }
 
@@ -1892,9 +1992,15 @@ void System::StepRunAheadAtBoundary() {
         const bool aborted =
             run_ahead_speculation_aborted.exchange(false, std::memory_order_acq_rel) ||
             run_ahead_ram.Overflowed();
-        if (aborted || run_ahead_remaining_prime == 0 || !IsRunAheadEligible()) {
-            DisengageRunAhead(/*keep_audio_margin=*/Settings::values.run_ahead_frames.GetValue() >
-                              0);
+        const bool keep_margin = Settings::values.run_ahead_frames.GetValue() > 0;
+        if (aborted) {
+            // Never commit an aborted priming frame (whose FS writes / VMA remaps / VRAM backups
+            // were skipped or mutated): roll back to the checkpoint and execute canonically.
+            RollbackAndDisengageRunAhead(keep_margin);
+            return;
+        }
+        if (run_ahead_remaining_prime == 0 || !IsRunAheadEligible()) {
+            DisengageRunAhead(keep_margin);
             return;
         }
         run_ahead_ram.SealActiveSlot();
@@ -1968,7 +2074,12 @@ void System::StepRunAheadAtBoundary() {
     switch (decision.action) {
     case RunAheadPolicy::Action::Bypass:
     case RunAheadPolicy::Action::DisengageAndBypass:
-        DisengageRunAhead(/*keep_audio_margin=*/inputs.configured_frames > 0);
+        if (decision.action == RunAheadPolicy::Action::DisengageAndBypass &&
+            inputs.speculation_aborted) {
+            RollbackAndDisengageRunAhead(/*keep_audio_margin=*/inputs.configured_frames > 0);
+        } else {
+            DisengageRunAhead(/*keep_audio_margin=*/inputs.configured_frames > 0);
+        }
         if (inputs.configured_frames == 0) {
             for (auto& core : cpu_cores) {
                 core->SyncRunAheadJitMode(false);

@@ -139,6 +139,10 @@ bool GSP_GPU::HasGpuRight(Kernel::HLERequestContext& ctx) {
 }
 
 void GSP_GPU::ClientDisconnected(std::shared_ptr<Kernel::ServerSession> server_session) {
+    if (system.Memory().IsRunAheadCheckpointMode()) {
+        SessionRequestHandler::ClientDisconnected(server_session);
+        return;
+    }
     SessionData* session_data = GetSessionData(server_session);
     session_data->interrupt_event = nullptr;
     session_data->registered = false;

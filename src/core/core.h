@@ -518,6 +518,10 @@ public:
     /// clean rollback and canonical re-execution.
     void NoteRunAheadSpeculationAbort();
 
+    /// Signals that a process VMA / page table was mutated during a Run-Ahead speculative frame,
+    /// requesting both speculation abort and full VMA + page-table restoration on rollback.
+    void NoteRunAheadVmaMutation();
+
 private:
     /**
      * Initialize the emulated system.
@@ -674,8 +678,9 @@ private:
     void StepRunAheadAtBoundary();
     bool BeginRunAheadSpeculativeStep(bool suppress_present);
     bool CaptureRunAheadCheckpoint();
-    bool RestoreRunAheadCheckpoint();
+    bool RestoreRunAheadCheckpoint(bool keep_ram_armed = true);
     void DisengageRunAhead(bool keep_audio_margin = false);
+    void RollbackAndDisengageRunAhead(bool keep_audio_margin = false);
     void LogRunAheadTelemetryIfDue();
 
     RunAheadPolicy run_ahead_policy;
@@ -684,13 +689,16 @@ private:
     u32 run_ahead_target_depth{0};
     u32 run_ahead_remaining_prime{0};
     RunAheadPolicy::InputSnapshot run_ahead_frozen_input{};
+    struct RunAheadVmaSnapshots;
     std::array<std::vector<u8>, RunAheadRamDelta::MAX_SLOTS> run_ahead_checkpoint_ring;
+    std::unique_ptr<RunAheadVmaSnapshots> run_ahead_vma_snapshots;
     u32 run_ahead_ckpt_ring_head{0};
     u32 run_ahead_ckpt_ring_count{0};
     std::size_t run_ahead_last_ckpt_bytes{0};
     std::vector<RunAheadRamDelta::RestoredPage> run_ahead_restored_pages;
     bool run_ahead_boundary_pending{false};
     std::atomic<bool> run_ahead_speculation_aborted{false};
+    std::atomic<bool> run_ahead_vma_mutated{false};
     bool run_ahead_ram_configured{false};
     u64 run_ahead_last_ckpt_us{0};
     u64 run_ahead_last_rb_us{0};
