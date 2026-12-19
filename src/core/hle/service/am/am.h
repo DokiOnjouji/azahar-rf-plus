@@ -133,14 +133,18 @@ public:
     NCCHCryptoFile(const std::string& out_file, bool encrypted_content);
 
     void Write(const u8* buffer, std::size_t length);
-    bool IsError() {
+    bool IsError() const {
         return is_error;
+    }
+    bool IsEncryptedError() const {
+        return is_encrypted_error;
     }
 
 private:
     friend class CIAFile;
     std::unique_ptr<FileUtil::IOFileBase> file;
     bool is_error = false;
+    bool is_encrypted_error = false;
     bool is_not_ncch = false;
     bool decryption_authorized = false;
 
