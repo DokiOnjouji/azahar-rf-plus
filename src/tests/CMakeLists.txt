@@ -5,6 +5,7 @@ add_executable(tests
     common/slot_vector.cpp
     common/zstd_compression.cpp
     core/core_timing.cpp
+    core/file_sys/bundled_mods.cpp
     core/file_sys/path_parser.cpp
     core/hle/kernel/hle_ipc.cpp
     core/memory/gpu_guard.cpp
