@@ -878,9 +878,17 @@ jobjectArray Java_org_citra_citra_1emu_NativeLibrary_getInstalledGamePathsImpl(
                                                          const std::string& virtual_name) {
         std::string path = directory + virtual_name;
         if (FileUtil::IsDirectory(path)) {
+            // Save data directories under title/<high>/<low>/data never contain installed titles.
+            if (virtual_name == "data") {
+                return true;
+            }
             path += '/';
             FileUtil::ForeachDirectoryEntry(nullptr, path, ScanDir);
         } else {
+            // Installed titles are always .app contents; skip .tmd/.cmd/save files without probing.
+            if (!virtual_name.ends_with(".app") && !virtual_name.ends_with(".APP")) {
+                return true;
+            }
             if (!FileUtil::Exists(path))
                 return false;
             auto loader = Loader::GetLoader(path);

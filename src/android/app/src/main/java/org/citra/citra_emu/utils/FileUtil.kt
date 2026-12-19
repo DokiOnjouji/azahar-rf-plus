@@ -129,7 +129,9 @@ object FileUtil {
         val columns = arrayOf(
             DocumentsContract.Document.COLUMN_DOCUMENT_ID,
             DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-            DocumentsContract.Document.COLUMN_MIME_TYPE
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+            DocumentsContract.Document.COLUMN_SIZE,
+            DocumentsContract.Document.COLUMN_LAST_MODIFIED
         )
         var c: Cursor? = null
         val results: MutableList<CheapDocument> = ArrayList()
@@ -144,10 +146,18 @@ object FileUtil {
             c = context.contentResolver.query(childrenUri, columns, null, null, null)
             while (c!!.moveToNext()) {
                 val documentId = c.getString(0)
-                val documentName = c.getString(1)
-                val documentMimeType = c.getString(2)
+                val documentName = c.getString(1) ?: ""
+                val documentMimeType = c.getString(2) ?: ""
+                val documentSize = if (c.isNull(3)) -1L else c.getLong(3)
+                val documentLastModified = if (c.isNull(4)) -1L else c.getLong(4)
                 val documentUri = DocumentsContract.buildDocumentUriUsingTree(uri, documentId)
-                val document = CheapDocument(documentName, documentMimeType, documentUri)
+                val document = CheapDocument(
+                    documentName,
+                    documentMimeType,
+                    documentUri,
+                    documentSize,
+                    documentLastModified
+                )
                 results.add(document)
             }
         } catch (e: Exception) {
