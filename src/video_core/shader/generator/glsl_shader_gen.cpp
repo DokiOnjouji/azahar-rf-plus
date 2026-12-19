@@ -80,6 +80,9 @@ constexpr std::string_view WideFunction = R"(
 vec4 ApplyWide(vec4 clip_pos) {
     if (abs(clip_pos.w - 1.0) < 0.0001) {
         clip_pos.y *= wide.z;
+        if (wide.w > 0.0) {
+            clip_pos.y = floor(clip_pos.y * wide.w + 0.5) / wide.w;
+        }
     } else {
         clip_pos.xy *= wide.xy;
     }

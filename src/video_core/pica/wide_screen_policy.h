@@ -25,6 +25,10 @@ struct WideScales {
     f32 x{1.f};
     f32 y{1.f};
     f32 flat{1.f};
+    /// True when flat (w == 1) 2D vertices squeezed by `flat != 1.0` should snap along the
+    /// squeezed axis to exact host pixel boundaries so integer guest quad edges cannot land on
+    /// Vulkan half-integer pixel centers (`N + 0.5`) and sample out-of-tile transparent texels.
+    bool snap_flat{};
     bool operator==(const WideScales&) const = default;
 };
 
@@ -138,13 +142,41 @@ public:
     [[nodiscard]] static s8 FindProjectionAxis(const Uniforms& uniforms,
                                                const std::array<f32, 4>& ratios);
 
+    /// Returns the host half-viewport height (`viewport_height * 0.5`) used to snap squeezed
+    /// flat-2D Y coordinates to exact host pixel boundaries (`floor(y * half_h + 0.5) / half_h`),
+    /// preventing integer guest quad edges from landing on Vulkan half-integer pixel centers
+    /// (`N + 0.5`) where the top-left fill rule evaluates exact boundary UVs and nearest filtering
+    /// samples adjacent out-of-tile transparent atlas texels (e.g. Fire Emblem: Awakening dialogue
+    /// boxes in 16:9). Returns 0 when snapping is inactive or the viewport is not aligned to whole
+    /// host pixels.
+    [[nodiscard]] static f32 FlatSnapHalfHeight(const WideScales& scales, f32 viewport_y,
+                                                f32 viewport_height) noexcept {
+        if (!scales.snap_flat || scales.flat == 1.f) {
+            return 0.f;
+        }
+        if (!std::isfinite(viewport_y) || !std::isfinite(viewport_height) ||
+            viewport_height <= 0.f) {
+            return 0.f;
+        }
+        const f32 half_height = viewport_height * 0.5f;
+        if (viewport_y != std::floor(viewport_y) || half_height != std::floor(half_height)) {
+            return 0.f;
+        }
+        return half_height;
+    }
+
     /// Applies clip-space scaling to a CPU-shaded vertex (mirrors ApplyWide in host shaders).
-    static void WidenVertex(const WideScales& scales, OutputVertex& vertex) noexcept {
+    static void WidenVertex(const WideScales& scales, OutputVertex& vertex,
+                            f32 flat_snap_half_height = 0.f) noexcept {
         if (scales == WideScales{}) {
             return;
         }
         if (std::abs(vertex.pos.w.ToFloat32() - 1.f) < Thresholds::FLAT_W_TOLERANCE) {
-            vertex.pos.y = f24::FromFloat32(vertex.pos.y.ToFloat32() * scales.flat);
+            f32 y = vertex.pos.y.ToFloat32() * scales.flat;
+            if (flat_snap_half_height > 0.f) {
+                y = std::floor(y * flat_snap_half_height + 0.5f) / flat_snap_half_height;
+            }
+            vertex.pos.y = f24::FromFloat32(y);
         } else {
             vertex.pos.x = f24::FromFloat32(vertex.pos.x.ToFloat32() * scales.x);
             vertex.pos.y = f24::FromFloat32(vertex.pos.y.ToFloat32() * scales.y);
@@ -449,9 +481,13 @@ public:
                 NoteFullScreenFlat();
             }
         }
+        const bool lit_3d_mesh = IsLitPerspectiveMesh(regs);
         if (out.x == 1.f && out.y != 1.f && out.flat != out.y && !full_screen_flat_verified &&
-            IsLitPerspectiveMesh(regs)) {
+            lit_3d_mesh) {
             out.flat = out.y;
+        }
+        if (whole_top_screen && out.flat != 1.f && !lit_3d_mesh) {
+            out.snap_flat = true;
         }
         NoteDecision(current_factor, out);
         return out;

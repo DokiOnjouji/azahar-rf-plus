@@ -1658,6 +1658,16 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed, const VideoCore::D
         }
     }
 
+    // Snap squeezed 16:9 flat-2D Y coordinates to whole host pixel boundaries so integer guest
+    // quad edges cannot land on Vulkan half-integer pixel centers (N + 0.5).
+    const auto draw_viewport = fb_helper.Viewport();
+    const f32 flat_snap = Pica::WideScreenPolicy::FlatSnapHalfHeight(
+        pica.GetWideScales(), draw_viewport.y, draw_viewport.height);
+    if (vs_data.wide.w != flat_snap) {
+        vs_data.wide.w = flat_snap;
+        vs_data_dirty = true;
+    }
+
     // Sync the LUTs within the texture buffer
     SyncAndUploadLUTs();
     UploadUniforms(accelerate);

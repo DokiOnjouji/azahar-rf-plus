@@ -1907,9 +1907,18 @@ private:
                 const Id new_x = OpSelect(
                     f32_id, is_flat, cx,
                     OpFMul(f32_id, cx, OpCompositeExtract(f32_id, wide_vec, 0u)));
+                const Id flat_y = OpFMul(f32_id, cy, OpCompositeExtract(f32_id, wide_vec, 2u));
+                const Id snap_h = OpCompositeExtract(f32_id, wide_vec, 3u);
+                const Id do_snap = OpFOrdGreaterThan(bool_id, snap_h, ConstF32(0.f));
+                const Id safe_h = OpSelect(f32_id, do_snap, snap_h, ConstF32(1.f));
+                const Id snapped_flat_y = OpFDiv(
+                    f32_id,
+                    OpFloor(f32_id,
+                            OpFAdd(f32_id, OpFMul(f32_id, flat_y, safe_h), ConstF32(0.5f))),
+                    safe_h);
+                const Id final_flat_y = OpSelect(f32_id, do_snap, snapped_flat_y, flat_y);
                 const Id new_y = OpSelect(
-                    f32_id, is_flat,
-                    OpFMul(f32_id, cy, OpCompositeExtract(f32_id, wide_vec, 2u)),
+                    f32_id, is_flat, final_flat_y,
                     OpFMul(f32_id, cy, OpCompositeExtract(f32_id, wide_vec, 1u)));
                 clip_pos = OpCompositeInsert(vec4_id, new_x, clip_pos, 0u);
                 clip_pos = OpCompositeInsert(vec4_id, new_y, clip_pos, 1u);
@@ -2289,9 +2298,17 @@ protected:
                 bool_id, OpFAbs(f32_id, OpFSub(f32_id, cw, ConstF32(1.f))), ConstF32(0.0001f));
             const Id new_x = OpSelect(f32_id, is_flat, cx,
                                       OpFMul(f32_id, cx, OpCompositeExtract(f32_id, wide_vec, 0u)));
+            const Id flat_y = OpFMul(f32_id, cy, OpCompositeExtract(f32_id, wide_vec, 2u));
+            const Id snap_h = OpCompositeExtract(f32_id, wide_vec, 3u);
+            const Id do_snap = OpFOrdGreaterThan(bool_id, snap_h, ConstF32(0.f));
+            const Id safe_h = OpSelect(f32_id, do_snap, snap_h, ConstF32(1.f));
+            const Id snapped_flat_y = OpFDiv(
+                f32_id,
+                OpFloor(f32_id, OpFAdd(f32_id, OpFMul(f32_id, flat_y, safe_h), ConstF32(0.5f))),
+                safe_h);
+            const Id final_flat_y = OpSelect(f32_id, do_snap, snapped_flat_y, flat_y);
             const Id new_y =
-                OpSelect(f32_id, is_flat,
-                         OpFMul(f32_id, cy, OpCompositeExtract(f32_id, wide_vec, 2u)),
+                OpSelect(f32_id, is_flat, final_flat_y,
                          OpFMul(f32_id, cy, OpCompositeExtract(f32_id, wide_vec, 1u)));
             clip_pos = OpCompositeInsert(vec4_id, new_x, clip_pos, 0u);
             clip_pos = OpCompositeInsert(vec4_id, new_y, clip_pos, 1u);

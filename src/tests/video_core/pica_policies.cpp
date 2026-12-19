@@ -631,6 +631,143 @@ TEST_CASE("WideScreenPolicy projection detection, config parsing, and draw decis
             CHECK_FALSE(c.CoversViewport());
         }
     }
+
+    SECTION("Flat-2D host-pixel snapping prevents 16:9 half-pixel atlas seams") {
+        WideScreenPolicy policy;
+        RegsInternal regs{};
+        ShaderSetup vs_setup{};
+        vs_setup.uniforms = MakeProjectionUniforms(0, 0.f, 2.0f, 1.2f, 0.f, -1.f);
+        vs_setup.uniforms_epoch = 1;
+
+        regs.rasterizer.viewport_size_x.Assign(ToF24Raw(120.f));
+        regs.rasterizer.viewport_size_y.Assign(ToF24Raw(200.f));
+        regs.rasterizer.viewport_corner.x.Assign(0);
+        regs.rasterizer.viewport_corner.y.Assign(0);
+        regs.pipeline.num_vertices = 24;
+        regs.lighting.disable.Assign(1);
+
+        constexpr f32 factor = 15.f / 16.f;
+        policy.SetFactor(factor);
+
+        // Positive: squeezed flat HUD draw on whole top screen enables snap_flat.
+        const WideScales hud =
+            policy.Decide(regs, vs_setup, [] { return false; }, [](DrawBox&) { return false; });
+        CHECK(hud.flat == factor);
+        CHECK(hud.snap_flat);
+
+        // Rejection guards for snap_flat:
+        // 1. GPU-produced texture post-process filter leaves flat == 1.0 -> snap_flat = false.
+        const WideScales gpu_tex =
+            policy.Decide(regs, vs_setup, [] { return true; }, [](DrawBox&) { return false; });
+        CHECK(gpu_tex.flat == 1.f);
+        CHECK_FALSE(gpu_tex.snap_flat);
+
+        // 2. Full-screen flat overlay -> snap_flat = false.
+        regs.pipeline.num_vertices = 6;
+        const WideScales full_flat = policy.Decide(
+            regs, vs_setup, [] { return false; },
+            [](DrawBox& box) {
+                box = {-1.f, 1.f, -1.f, 1.f, 1.f, 1.f, 1.f, 0.f, 0.f};
+                return true;
+            });
+        CHECK(full_flat.flat == 1.f);
+        CHECK_FALSE(full_flat.snap_flat);
+
+        // 3. Lit depth-tested 3D mesh on whole top screen -> snap_flat = false (avoid snapping 3D
+        // vertices crossing w == 1.0).
+        {
+            RegsInternal lit_regs = regs;
+            lit_regs.pipeline.num_vertices = 120;
+            lit_regs.lighting.disable.Assign(0);
+            lit_regs.texturing.tev_stage0.color_op.Assign(
+                TexturingRegs::TevStageConfig::Operation::Modulate);
+            lit_regs.texturing.tev_stage0.color_source1.Assign(
+                TexturingRegs::TevStageConfig::Source::Texture0);
+            lit_regs.texturing.tev_stage0.color_source2.Assign(
+                TexturingRegs::TevStageConfig::Source::PrimaryFragmentColor);
+            lit_regs.framebuffer.output_merger.depth_test_enable.Assign(1);
+            const WideScales mesh = policy.Decide(
+                lit_regs, vs_setup, [] { return false; }, [](DrawBox&) { return false; });
+            CHECK(mesh.flat == factor);
+            CHECK_FALSE(mesh.snap_flat);
+        }
+
+        // 4. Bottom screen -> snap_flat = false.
+        {
+            RegsInternal bot_regs = regs;
+            bot_regs.rasterizer.viewport_size_y.Assign(ToF24Raw(160.f));
+            const WideScales bottom = policy.Decide(
+                bot_regs, vs_setup, [] { return false; }, [](DrawBox&) { return false; });
+            CHECK_FALSE(bottom.snap_flat);
+        }
+
+        // 5. hud = stretch -> flat == 1.0 -> snap_flat = false.
+        {
+            WideScreenPolicy stretched;
+            stretched.SetFactor(factor);
+            stretched.ParseConfig("hud = stretch\n");
+            const WideScales s = stretched.Decide(
+                regs, vs_setup, [] { return false; }, [](DrawBox&) { return false; });
+            CHECK(s.flat == 1.f);
+            CHECK_FALSE(s.snap_flat);
+        }
+
+        // FlatSnapHalfHeight validation: exact integer viewports pass, non-integer/disabled fail.
+        CHECK(WideScreenPolicy::FlatSnapHalfHeight(hud, 0.f, 1600.f) == 800.f);
+        CHECK(WideScreenPolicy::FlatSnapHalfHeight(hud, 0.f, 1800.f) == 900.f);
+        CHECK(WideScreenPolicy::FlatSnapHalfHeight(hud, 0.f, 1601.f) == 0.f);
+        CHECK(WideScreenPolicy::FlatSnapHalfHeight(hud, 0.5f, 1600.f) == 0.f);
+        CHECK(WideScreenPolicy::FlatSnapHalfHeight(hud, 0.f, 0.f) == 0.f);
+        CHECK(WideScreenPolicy::FlatSnapHalfHeight(hud, 0.f, -1600.f) == 0.f);
+        CHECK(WideScreenPolicy::FlatSnapHalfHeight(
+                  hud, 0.f, std::numeric_limits<f32>::quiet_NaN()) == 0.f);
+        CHECK(WideScreenPolicy::FlatSnapHalfHeight(
+                  hud, 0.f, std::numeric_limits<f32>::infinity()) == 0.f);
+        CHECK(WideScreenPolicy::FlatSnapHalfHeight(WideScales{1.f, factor, factor, false}, 0.f,
+                                                   1600.f) == 0.f);
+        CHECK(WideScreenPolicy::FlatSnapHalfHeight(WideScales{1.f, factor, 1.f, true}, 0.f,
+                                                   1600.f) == 0.f);
+
+        // Fire Emblem Awakening dialogue box seam regression test at 4x (half_h = 800) in 16:9:
+        // Q13 right edge (guest x = 30 -> ndc_y = +0.85) and Q16 right edge (guest x = 226 ->
+        // ndc_y = -0.13) unsnapped land on exact Vulkan half-integer pixel centers (1437.5 and
+        // 702.5). Snapping moves them to exact integer boundaries (1438.0 and 703.0), while
+        // keeping adjacent quads sharing the same vertex watertight and leaving perspective
+        // vertices untouched.
+        const f32 half_h = WideScreenPolicy::FlatSnapHalfHeight(hud, 0.f, 1600.f);
+        REQUIRE(half_h == 800.f);
+
+        auto to_vk_y = [half_h](f32 ndc_y) { return (ndc_y + 1.f) * half_h; };
+
+        OutputVertex q13_edge{};
+        q13_edge.pos = {f24::FromFloat32(0.f), f24::FromFloat32(0.85f), f24::FromFloat32(0.f),
+                        f24::FromFloat32(1.f)};
+        OutputVertex q11_shared_edge = q13_edge;
+        WideScreenPolicy::WidenVertex(hud, q13_edge, half_h);
+        WideScreenPolicy::WidenVertex(hud, q11_shared_edge, half_h);
+        CHECK(q13_edge.pos.y == q11_shared_edge.pos.y);
+        const f32 q13_vk_y = to_vk_y(q13_edge.pos.y.ToFloat32());
+        CHECK(std::abs(q13_vk_y - 1438.f) < 1e-2f);
+
+        OutputVertex q16_edge{};
+        q16_edge.pos = {f24::FromFloat32(0.f), f24::FromFloat32(-0.13f), f24::FromFloat32(0.f),
+                        f24::FromFloat32(1.f)};
+        WideScreenPolicy::WidenVertex(hud, q16_edge, half_h);
+        const f32 q16_vk_y = to_vk_y(q16_edge.pos.y.ToFloat32());
+        CHECK(std::abs(q16_vk_y - 703.f) < 1e-2f);
+
+        // Perspective vertex (w != 1.0) must NOT be snapped.
+        OutputVertex persp{};
+        persp.pos = {f24::FromFloat32(0.f), f24::FromFloat32(0.85f * 10.f), f24::FromFloat32(0.f),
+                     f24::FromFloat32(10.f)};
+        WideScreenPolicy::WidenVertex(hud, persp, half_h);
+        CHECK(std::abs(persp.pos.y.ToFloat32() - (0.85f * 10.f * factor)) < 1e-2f);
+
+        // Reset clears factor-dependent runtime state cleanly.
+        policy.Reset();
+        CHECK_FALSE(policy.DrawsWide());
+        CHECK(policy.GetScales() == WideScales{});
+    }
 }
 
 TEST_CASE("ProgramAnalysis static bytecode walkers", "[video_core]") {
