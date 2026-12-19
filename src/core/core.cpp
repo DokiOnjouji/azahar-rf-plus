@@ -917,7 +917,18 @@ double System::GetStableFrameTimeScale() {
         std::chrono::duration<double>(now - audio_time_scale_updated).count(), LONGEST_STEP);
     audio_time_scale_updated = now;
 
-    const double wanted = std::clamp(1.0 / frame_limiter.GetEmulationSpeed(), 0.1, HIGHEST);
+    const double emu_speed = frame_limiter.GetEmulationSpeed();
+    if (dsp_core && dsp_core->IsRunAheadAudioActive() && Settings::GetFrameLimit() == 100.0 &&
+        emu_speed >= 0.95 && emu_speed <= 1.05) {
+        // Keep the emulated DSP clock locked 1:1 to the ARM11/GPU VBlank crystal during
+        // display-rate-locked Run-Ahead (e.g. 120.2 Hz -> 100.45% speed). Slowing DSP ticks down
+        // to 100.0% while MixFrameAhead is disabled causes gameplay VBlanks to drift progressively
+        // ahead of music (~270 ms/min in rhythm games).
+        audio_time_scale.store(1.0, std::memory_order_relaxed);
+        return 1.0;
+    }
+
+    const double wanted = std::clamp(1.0 / emu_speed, 0.1, HIGHEST);
     double scale = audio_time_scale.load(std::memory_order_relaxed);
     scale = wanted > scale ? std::min(wanted, scale + RISE_PER_SECOND * elapsed) : wanted;
     audio_time_scale.store(scale, std::memory_order_relaxed);

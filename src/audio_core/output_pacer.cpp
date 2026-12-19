@@ -23,12 +23,12 @@ constexpr double FramesIn(double milliseconds) {
 // The margin: what the queue should still hold at its lowest
 constexpr double MARGIN_START = FramesIn(16.0);
 constexpr double MARGIN_LEAST = FramesIn(10.0);
-/// Minimum queue margin (24 ms) for 1-frame Run-Ahead when audio commits in 16.67 ms frame bursts
-/// instead of 5 ms DSP ticks, leaving headroom above one full VBlank burst plus rollback jitter.
-constexpr double RUN_AHEAD_MARGIN_FLOOR_1F = FramesIn(24.0);
-/// Minimum queue margin (38 ms) for 2-frame Run-Ahead so two speculative frames in flight
-/// (33.3 ms) plus rollback/depth-transition jitter never underrun or drop audio.
-constexpr double RUN_AHEAD_MARGIN_FLOOR_2F = FramesIn(38.0);
+/// Minimum queue margin (10 ms) for 1-frame Run-Ahead: keeps typical FIFO depth (~19 ms) right
+/// alongside 0f (~17 ms) while staying safely above CLOSE_CALL (6 ms) through ~2.5 ms rollbacks.
+constexpr double RUN_AHEAD_MARGIN_FLOOR_1F = FramesIn(10.0);
+/// Minimum queue margin (12 ms) for 2-frame Run-Ahead: adds 2 ms of headroom for ~3 ms 2f
+/// rollbacks while keeping typical FIFO depth (~21 ms) tightly aligned with visuals.
+constexpr double RUN_AHEAD_MARGIN_FLOOR_2F = FramesIn(12.0);
 constexpr double MARGIN_MOST = FramesIn(50.0);
 
 constexpr double RunAheadMinMargin(u32 run_ahead_depth) {

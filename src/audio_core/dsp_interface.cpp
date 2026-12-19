@@ -38,6 +38,9 @@ namespace {
 constexpr u32 CsndFramesBeforeDspIdle = 2;
 /// Max amount of CSND pending samples.
 constexpr std::size_t MaxCsndPendingSamples = samples_per_frame * 4;
+/// Samples (~1 ms at 32728 Hz) over which live audio crossfades back in when unmuting after a
+/// Run-Ahead rollback replay so any non-identical SFX seam never produces an audible click.
+constexpr u32 RunAheadUnmuteCrossfadeSamples = 32;
 
 #ifdef CITRA_AUDIO_RECORDER
 /// Keeps what is handed to the audio device for a while, to look at it afterwards. Setting
@@ -153,59 +156,25 @@ void DspInterface::EnableStretching(bool enable) {
     enable_time_stretching = enable;
 }
 
-void DspInterface::SetSpeculativeAudioCapture(bool enable) {
+void DspInterface::SetRunAheadAudioMuted(bool muted) {
     std::scoped_lock lock{production_mutex, csnd_mutex};
-    speculative_audio_capture.store(enable, std::memory_order_release);
-    if (enable && speculative_audio_buckets.empty()) {
-        auto& bucket = speculative_audio_buckets.emplace_back();
-        bucket.reserve(2048);
-    }
-}
-
-void DspInterface::BeginSpeculativeAudioFrame() {
-    std::scoped_lock lock{production_mutex, csnd_mutex};
-    speculative_audio_capture.store(true, std::memory_order_release);
-    auto& bucket = speculative_audio_buckets.emplace_back();
-    bucket.reserve(2048);
-}
-
-void DspInterface::CommitOldestSpeculativeAudio() {
-    std::scoped_lock lock{production_mutex, csnd_mutex};
-    if (speculative_audio_buckets.empty()) {
-        return;
-    }
-    const bool was_capturing = speculative_audio_capture.exchange(false, std::memory_order_acq_rel);
-    auto& oldest = speculative_audio_buckets.front();
-    if (!oldest.empty()) {
-        PushSamples(oldest, false);
-    }
-    speculative_audio_buckets.pop_front();
-    speculative_audio_capture.store(was_capturing, std::memory_order_release);
-}
-
-void DspInterface::CommitSpeculativeAudio() {
-    std::scoped_lock lock{production_mutex, csnd_mutex};
-    speculative_audio_capture.store(false, std::memory_order_release);
-    while (!speculative_audio_buckets.empty()) {
-        auto& bucket = speculative_audio_buckets.front();
-        if (!bucket.empty()) {
-            PushSamples(bucket, false);
+    if (muted) {
+        run_ahead_audio_muted.store(true, std::memory_order_release);
+        csnd_pending.clear();
+    } else {
+        const bool was_muted = run_ahead_audio_muted.exchange(false, std::memory_order_acq_rel);
+        if (was_muted) {
+            unmute_crossfade_remaining = RunAheadUnmuteCrossfadeSamples;
         }
-        speculative_audio_buckets.pop_front();
     }
-}
-
-void DspInterface::DiscardSpeculativeAudio() {
-    std::scoped_lock lock{production_mutex, csnd_mutex};
-    speculative_audio_capture.store(false, std::memory_order_release);
-    speculative_audio_buckets.clear();
-    csnd_pending.clear();
 }
 
 void DspInterface::SetRunAheadAudioMode(u32 depth) {
     run_ahead_audio_depth.store(depth, std::memory_order_release);
     if (depth > 0) {
         spare_frames.store(0, std::memory_order_relaxed);
+    } else {
+        unmute_crossfade_remaining = 0;
     }
 }
 
@@ -230,7 +199,7 @@ bool DspInterface::QueueFrameAhead() {
     if ((Common::TraceMarkers::Experiments2() & Common::TraceMarkers::NoAudioAhead) != 0 ||
         !ahead_allowed.load(std::memory_order_relaxed) ||
         run_ahead_audio_depth.load(std::memory_order_acquire) > 0 ||
-        speculative_audio_capture.load(std::memory_order_acquire)) {
+        run_ahead_audio_muted.load(std::memory_order_acquire)) {
         return false;
     }
     // The emulation thread holds this for as long as it takes to mix one frame, so it is worth
@@ -263,6 +232,10 @@ bool DspInterface::TakeSpareFrame() {
 
 void DspInterface::OutputCsndFrame(const StereoFrame16& frame) {
     std::scoped_lock lock{production_mutex, csnd_mutex};
+    if (run_ahead_audio_muted.load(std::memory_order_relaxed)) [[unlikely]] {
+        csnd_pending.clear();
+        return;
+    }
 
     if (dsp_samples_since_csnd_frame == 0) {
         csnd_frames_without_dsp++;
@@ -303,28 +276,52 @@ void DspInterface::MixCsnd(std::span<std::array<s16, 2>> samples) {
 }
 
 void DspInterface::PushSamples(std::span<const std::array<s16, 2>> samples, bool ahead) {
-    if (!ahead && speculative_audio_capture.load(std::memory_order_relaxed)) {
-        // Buffer speculative samples in the active frame's bucket until Lazy-Rollback commits or
-        // discards this frame.
-        if (speculative_audio_buckets.empty()) {
-            auto& bucket = speculative_audio_buckets.emplace_back();
-            bucket.reserve(2048);
-        }
-        auto& active_bucket = speculative_audio_buckets.back();
-        constexpr std::size_t MAX_SPECULATIVE_SAMPLES = 16384;
-        if (active_bucket.size() + samples.size() <= MAX_SPECULATIVE_SAMPLES) {
-            active_bucket.insert(active_bucket.end(), samples.begin(), samples.end());
-        }
+    if (!ahead && run_ahead_audio_muted.load(std::memory_order_relaxed)) [[unlikely]] {
         return;
     }
-    if (!sink) {
+    if (!sink || samples.empty()) {
         return;
     }
 
-    if (sink->ImmediateSubmission()) {
-        sink->PushSamples(samples.data(), samples.size());
+    const auto emit_span = [&](const std::array<s16, 2>* data, std::size_t count) {
+        if (count == 0) {
+            return;
+        }
+        if (sink->ImmediateSubmission()) {
+            sink->PushSamples(data, count);
+        } else {
+            fifo.Push(data, count);
+        }
+    };
+
+    if (!ahead && unmute_crossfade_remaining > 0) [[unlikely]] {
+        std::array<std::array<s16, 2>, RunAheadUnmuteCrossfadeSamples> blended{};
+        const std::size_t n =
+            std::min<std::size_t>(unmute_crossfade_remaining, samples.size());
+        const u32 done = RunAheadUnmuteCrossfadeSamples - unmute_crossfade_remaining;
+        for (std::size_t i = 0; i < n; ++i) {
+            const s32 w_in = static_cast<s32>(done + i + 1);
+            const s32 w_prev = static_cast<s32>(RunAheadUnmuteCrossfadeSamples) - w_in;
+            blended[i][0] = static_cast<s16>(
+                (static_cast<s32>(last_emitted_sample[0]) * w_prev +
+                 static_cast<s32>(samples[i][0]) * w_in) /
+                static_cast<s32>(RunAheadUnmuteCrossfadeSamples));
+            blended[i][1] = static_cast<s16>(
+                (static_cast<s32>(last_emitted_sample[1]) * w_prev +
+                 static_cast<s32>(samples[i][1]) * w_in) /
+                static_cast<s32>(RunAheadUnmuteCrossfadeSamples));
+        }
+        unmute_crossfade_remaining -= static_cast<u32>(n);
+        emit_span(blended.data(), n);
+        if (n < samples.size()) {
+            emit_span(samples.data() + n, samples.size() - n);
+        }
+        last_emitted_sample = samples.back();
     } else {
-        fifo.Push(samples.data(), samples.size());
+        emit_span(samples.data(), samples.size());
+        if (!ahead && run_ahead_audio_depth.load(std::memory_order_relaxed) > 0) [[unlikely]] {
+            last_emitted_sample = samples.back();
+        }
     }
     if (ahead) {
         // On the audio thread: the rest is the emulation thread's
@@ -476,16 +473,8 @@ void DspInterface::OutputCallback(s16* buffer, std::size_t num_frames) {
                 run_ahead_depth == 0 && ahead_allowed.load(std::memory_order_relaxed) &&
                 Settings::GetFrameLimit() == 100.0 &&
                 (Common::TraceMarkers::Experiments2() & Common::TraceMarkers::NoAudioAhead) == 0;
-            const double production_speed = [&]() {
-                if (steady) {
-                    return system.frame_limiter.GetPacingScale();
-                }
-                const double measured = system.GetAudioProductionSpeed();
-                if (run_ahead_depth > 0 && Settings::GetFrameLimit() == 100.0 && measured >= 0.97) {
-                    return system.frame_limiter.GetPacingScale();
-                }
-                return measured;
-            }();
+            const double production_speed =
+                steady ? system.frame_limiter.GetPacingScale() : system.GetAudioProductionSpeed();
             constexpr auto queue_frame = [](void* self) {
                 return static_cast<DspInterface*>(self)->QueueFrameAhead();
             };

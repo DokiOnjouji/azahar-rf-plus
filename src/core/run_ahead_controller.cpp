@@ -232,10 +232,7 @@ void RunAheadController::Disengage(bool keep_audio_margin) {
         return;
     }
     if (system.dsp_core) {
-        if (IsSpeculating()) {
-            system.dsp_core->CommitSpeculativeAudio();
-        }
-        system.dsp_core->SetSpeculativeAudioCapture(false);
+        system.dsp_core->SetRunAheadAudioMuted(false);
         if (!keep_audio_margin) {
             system.dsp_core->SetRunAheadAudioMode(0);
         }
@@ -285,7 +282,7 @@ void RunAheadController::RollbackAndDisengage(bool keep_audio_margin) {
     if (!system.kernel || !system.kernel->AreAsyncOperationsPending()) {
         if (RestoreCheckpoint(/*keep_ram_armed=*/false)) {
             if (system.dsp_core) {
-                system.dsp_core->SetSpeculativeAudioCapture(false);
+                system.dsp_core->SetRunAheadAudioMuted(false);
                 if (!keep_audio_margin) {
                     system.dsp_core->SetRunAheadAudioMode(0);
                 }
@@ -472,7 +469,8 @@ bool RunAheadController::RestoreCheckpoint(bool keep_ram_armed) {
     u64 arch_us = 0;
     u64 kern_us = 0;
 
-    system.dsp_core->DiscardSpeculativeAudio();
+    // Mute hidden canonical/priming replay frames until the presented Run-Ahead frame begins.
+    system.dsp_core->SetRunAheadAudioMuted(true);
 
     const u32 num_cores = system.GetNumCores();
 
@@ -660,11 +658,8 @@ bool RunAheadController::RestoreCheckpoint(bool keep_ram_armed) {
 
 bool RunAheadController::BeginSpeculativeStep(bool suppress_present) {
     system.gpu->SetRunAheadSuppressPresent(suppress_present);
-    if (!CaptureCheckpoint()) {
-        return false;
-    }
-    system.dsp_core->BeginSpeculativeAudioFrame();
-    return true;
+    system.dsp_core->SetRunAheadAudioMuted(suppress_present);
+    return CaptureCheckpoint();
 }
 
 void RunAheadController::StepAtBoundary() {
@@ -693,7 +688,7 @@ void RunAheadController::StepAtBoundary() {
             system.frame_limiter.SyncEmulatedTime(system.timing->GetGlobalTimeUs());
             --remaining_prime;
             system.gpu->SetRunAheadSuppressPresent(false);
-            system.dsp_core->BeginSpeculativeAudioFrame();
+            system.dsp_core->SetRunAheadAudioMuted(false);
             ring_coalesced = true;
             phase = Phase::RunningSpeculative;
             return;
@@ -826,10 +821,8 @@ void RunAheadController::StepAtBoundary() {
         const bool ramping_up =
             decision.target_depth > ckpt_ring_count && ckpt_ring_count > 0 && !was_coalesced;
         if (was_coalesced) {
-            // Slot 0 covers both coalesced speculative frames (2 audio buckets): commit both
-            // buckets and clear the coalesced slot cleanly, then prime 1 frame so the next calm
-            // frame ramps 1f -> 2f with exact 1.000x audio conservation and zero leaked buckets.
-            system.dsp_core->CommitSpeculativeAudio();
+            // Slot 0 covers both coalesced speculative frames: commit the coalesced slot cleanly,
+            // then step 1 frame so the next calm frame ramps 1f -> 2f cleanly.
             ram.Commit(/*keep_armed=*/true);
             if (ckpt_ring_count > 0) {
                 ckpt_ring_head = (ckpt_ring_head + 1) % RunAheadRamDelta::MAX_SLOTS;
@@ -838,15 +831,13 @@ void RunAheadController::StepAtBoundary() {
             ring_coalesced = false;
         } else if (ramping_up) {
             // Grow the checkpoint ring by +1 slot in 1 host VBlank (1f -> 2f) without popping
-            // Slot 0 or committing speculative audio, keeping 60 Hz pacing and audio buffer
-            // depth strictly conserved across gradual priming and step-down recovery.
+            // Slot 0, keeping 60 Hz pacing and live audio strictly continuous.
             ram.SealActiveSlot();
         } else {
             // Always commit at least the oldest speculative frame; when stepping down (e.g. 2f ->
             // 1f) on a calm frame, drain extra buffered slots so the ring shrinks seamlessly
             // without disengaging to 0f.
             do {
-                system.dsp_core->CommitOldestSpeculativeAudio();
                 ram.Commit(/*keep_armed=*/true);
                 if (ckpt_ring_count > 0) {
                     ckpt_ring_head = (ckpt_ring_head + 1) % RunAheadRamDelta::MAX_SLOTS;
@@ -888,7 +879,7 @@ void RunAheadController::StepAtBoundary() {
             if (auto new_hid = Service::HID::GetModule(system)) {
                 new_hid->SetRunAheadFrozenInput(inputs.current_input);
             }
-            system.dsp_core->SetSpeculativeAudioCapture(false);
+            system.dsp_core->SetRunAheadAudioMuted(true);
             system.gpu->SetRunAheadSuppressPresent(true);
             phase = Phase::RunningCanonicalThenSpec;
         } else {
