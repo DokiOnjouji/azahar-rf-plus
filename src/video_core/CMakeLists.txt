@@ -244,6 +244,7 @@ if (ENABLE_VULKAN)
         renderer_vulkan/vk_resource_pool.h
         renderer_vulkan/vk_image_memory.cpp
         renderer_vulkan/vk_image_memory.h
+        renderer_vulkan/vk_memory_budget_policy.h
         renderer_vulkan/vk_instance.cpp
         renderer_vulkan/vk_instance.h
         renderer_vulkan/vk_pipeline_cache.cpp

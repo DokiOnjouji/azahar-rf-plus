@@ -43,6 +43,7 @@ DEFAULT_PATHS = [
     "src/video_core/pica/list_handover.h",
     "src/video_core/renderer_vulkan/vk_depth_first_policy.h",
     "src/video_core/renderer_vulkan/vk_draw_reuse_policy.h",
+    "src/video_core/renderer_vulkan/vk_memory_budget_policy.h",
     "src/video_core/renderer_vulkan/vk_render_pass_policy.h",
     "src/video_core/renderer_vulkan/vk_rasterizer_stand_in.cpp",
     "src/video_core/gpu.cpp",

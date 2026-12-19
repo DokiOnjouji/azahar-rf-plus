@@ -19,6 +19,7 @@
 #include "video_core/renderer_vulkan/vk_clear_substitution.h"
 #include "video_core/renderer_vulkan/vk_depth_first_policy.h"
 #include "video_core/renderer_vulkan/vk_in_place_policy.h"
+#include "video_core/renderer_vulkan/vk_memory_budget_policy.h"
 #include "video_core/renderer_vulkan/vk_render_pass_policy.h"
 #include "video_core/renderer_vulkan/vk_stand_in_config.h"
 #include "video_core/shader/generator/glsl_shader_gen.h"
@@ -1431,6 +1432,81 @@ TEST_CASE("TexelSteppedPolicy tracks small filter targets, expires, evicts LRU, 
         CHECK(policy.IsTracked(0x18400000, 64, 64, 11 + cap));
         CHECK_FALSE(policy.IsTracked(0x18401000, 64, 64, 11 + cap));
         CHECK(policy.IsTracked(0x18500000, 64, 64, 11 + cap));
+    }
+}
+
+TEST_CASE("VulkanMemoryBudgetPolicy tiers and zero impact on >=8 GiB devices", "[video_core]") {
+    using Policy = Vulkan::VulkanMemoryBudgetPolicy;
+    using T = Policy::Thresholds;
+
+    SECTION("Unknown RAM and 8+ GiB devices stay on Standard tier unchanged") {
+        for (const u64 ram : {
+                 u64{0},
+                 T::MID_RAM_MAX_BYTES + 1,
+                 u64{7300} << 20,  // Typical Android 8 GB phone usable RAM (~7.1 GiB)
+                 u64{8192} << 20,  // 8 GiB
+                 u64{12288} << 20, // 12 GiB
+                 u64{32768} << 20, // 32 GiB desktop
+             }) {
+            const auto d = Policy::Evaluate({.total_physical_memory_bytes = ram});
+            CHECK(d.tier == Policy::Tier::Standard);
+            CHECK(d.upload_buffer_bytes == T::STANDARD_UPLOAD_BUFFER_BYTES);
+            CHECK(d.download_buffer_bytes == T::STANDARD_DOWNLOAD_BUFFER_BYTES);
+            CHECK(d.stream_buffer_bytes == T::STANDARD_STREAM_BUFFER_BYTES);
+            CHECK(d.uniform_buffer_bytes == T::STANDARD_UNIFORM_BUFFER_BYTES);
+            CHECK(d.image_memory_block_bytes == T::STANDARD_IMAGE_MEMORY_BLOCK_BYTES);
+            CHECK(d.vma_preferred_large_heap_block_bytes == T::STANDARD_VMA_BLOCK_BYTES);
+        }
+    }
+
+    SECTION("6 GB devices use Mid tier") {
+        for (const u64 ram : {
+                 T::LOW_RAM_MAX_BYTES + 1,
+                 u64{5600} << 20, // Typical Android 6 GB phone usable RAM (~5.5 GiB)
+                 T::MID_RAM_MAX_BYTES,
+             }) {
+            const auto d = Policy::Evaluate({.total_physical_memory_bytes = ram});
+            CHECK(d.tier == Policy::Tier::Mid);
+            CHECK(d.upload_buffer_bytes == T::MID_UPLOAD_BUFFER_BYTES);
+            CHECK(d.download_buffer_bytes == T::STANDARD_DOWNLOAD_BUFFER_BYTES);
+            CHECK(d.stream_buffer_bytes == T::MID_STREAM_BUFFER_BYTES);
+            CHECK(d.uniform_buffer_bytes == T::STANDARD_UNIFORM_BUFFER_BYTES);
+            CHECK(d.image_memory_block_bytes == T::MID_IMAGE_MEMORY_BLOCK_BYTES);
+            CHECK(d.vma_preferred_large_heap_block_bytes == T::MID_VMA_BLOCK_BYTES);
+        }
+    }
+
+    SECTION("3-4 GB devices use Low tier with >=512 MiB upfront savings") {
+        for (const u64 ram : {
+                 u64{2800} << 20, // 3 GB Android phone usable RAM
+                 u64{3700} << 20, // 4 GB Redmi Note 8 usable RAM (Issue #10)
+                 u64{4096} << 20, // 4 GiB exact
+                 T::LOW_RAM_MAX_BYTES,
+             }) {
+            const auto d = Policy::Evaluate({.total_physical_memory_bytes = ram});
+            CHECK(d.tier == Policy::Tier::Low);
+            CHECK(d.upload_buffer_bytes == T::LOW_UPLOAD_BUFFER_BYTES);
+            CHECK(d.download_buffer_bytes == T::LOW_DOWNLOAD_BUFFER_BYTES);
+            CHECK(d.stream_buffer_bytes == T::LOW_STREAM_BUFFER_BYTES);
+            CHECK(d.uniform_buffer_bytes == T::LOW_UNIFORM_BUFFER_BYTES);
+            CHECK(d.image_memory_block_bytes == T::LOW_IMAGE_MEMORY_BLOCK_BYTES);
+            CHECK(d.vma_preferred_large_heap_block_bytes == T::LOW_VMA_BLOCK_BYTES);
+            // Low-tier upload buffer must still fit a full 4096x4096 RGBA8 texture (64 MiB).
+            CHECK(d.upload_buffer_bytes >= (64ull << 20));
+            // Upfront Vulkan pools + stream buffers must stay well under 160 MiB on 4 GB devices.
+            const u64 upfront = d.upload_buffer_bytes + d.download_buffer_bytes +
+                                d.stream_buffer_bytes + d.uniform_buffer_bytes +
+                                d.image_memory_block_bytes + d.vma_preferred_large_heap_block_bytes;
+            CHECK(upfront <= (160ull << 20));
+        }
+    }
+
+    SECTION("TierName and Reset") {
+        Policy policy;
+        policy.Reset();
+        CHECK(std::string_view{Policy::TierName(Policy::Tier::Low)} == "low");
+        CHECK(std::string_view{Policy::TierName(Policy::Tier::Mid)} == "mid");
+        CHECK(std::string_view{Policy::TierName(Policy::Tier::Standard)} == "standard");
     }
 }
 

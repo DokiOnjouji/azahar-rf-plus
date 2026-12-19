@@ -229,9 +229,6 @@ vk::ImageSubresourceRange MakeSubresourceRange(vk::ImageAspectFlags aspect, u32 
     };
 }
 
-constexpr u64 UPLOAD_BUFFER_SIZE = 512_MiB;
-constexpr u64 DOWNLOAD_BUFFER_SIZE = 16_MiB;
-
 /// The colour format a plain image of a depth format's size is measured with, see
 /// ReportCompression
 vk::Format PlainTwinFormat(vk::Format format) {
@@ -475,12 +472,12 @@ TextureRuntime::TextureRuntime(const Instance& instance, Scheduler& scheduler,
                                u32 num_swapchain_images_)
     : instance{instance}, scheduler{scheduler}, renderpass_cache{renderpass_cache},
       blit_helper{instance, scheduler, renderpass_cache, update_queue},
-      upload_buffer{instance, scheduler, vk::BufferUsageFlagBits::eTransferSrc, UPLOAD_BUFFER_SIZE,
-                    BufferType::Upload},
+      upload_buffer{instance, scheduler, vk::BufferUsageFlagBits::eTransferSrc,
+                    instance.GetMemoryBudget().upload_buffer_bytes, BufferType::Upload},
       download_buffer{instance, scheduler,
                       vk::BufferUsageFlagBits::eTransferDst |
                           vk::BufferUsageFlagBits::eStorageBuffer,
-                      DOWNLOAD_BUFFER_SIZE, BufferType::Download},
+                      instance.GetMemoryBudget().download_buffer_bytes, BufferType::Download},
       num_swapchain_images{num_swapchain_images_}, etc_block_traits{instance.GetEtcBlockTraits()} {}
 
 TextureRuntime::~TextureRuntime() = default;
