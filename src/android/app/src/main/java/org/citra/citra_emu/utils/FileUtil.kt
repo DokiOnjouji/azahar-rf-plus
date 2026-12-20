@@ -14,6 +14,7 @@ import androidx.core.net.toUri
 import androidx.documentfile.provider.DocumentFile
 import java.io.BufferedInputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
@@ -610,20 +611,30 @@ object FileUtil {
             String(stream.readByteString(length.toInt()).toByteArray(), StandardCharsets.UTF_8)
         }
 
-    fun DocumentFile.inputStream(): InputStream =
-        CitraApplication.appContext.contentResolver.openInputStream(uri)!!
+    fun DocumentFile.inputStream(): InputStream = uri.inputStream()
 
-    fun DocumentFile.outputStream(): OutputStream =
-        CitraApplication.appContext.contentResolver.openOutputStream(uri)!!
+    fun DocumentFile.outputStream(): OutputStream = uri.outputStream()
 
     fun Uri.inputStream(): InputStream =
-        CitraApplication.appContext.contentResolver.openInputStream(this)!!
+        if (scheme == "file") {
+            FileInputStream(File(requireNotNull(path) { "Missing path in file URI: $this" }))
+        } else {
+            CitraApplication.appContext.contentResolver.openInputStream(this)!!
+        }
 
     fun Uri.outputStream(): OutputStream =
-        CitraApplication.appContext.contentResolver.openOutputStream(this)!!
+        if (scheme == "file") {
+            FileOutputStream(File(requireNotNull(path) { "Missing path in file URI: $this" }), false)
+        } else {
+            CitraApplication.appContext.contentResolver.openOutputStream(this)!!
+        }
 
     fun Uri.asDocumentFile(): DocumentFile? =
-        DocumentFile.fromSingleUri(CitraApplication.appContext, this)
+        if (scheme == "file") {
+            path?.let { DocumentFile.fromFile(File(it)) }
+        } else {
+            DocumentFile.fromSingleUri(CitraApplication.appContext, this)
+        }
 
     interface CopyDirListener {
         fun onSearchProgress(directoryName: String)
