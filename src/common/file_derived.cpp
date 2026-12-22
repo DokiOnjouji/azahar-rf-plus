@@ -61,6 +61,47 @@ void SubIOFile::Swap(SubIOFile& other) noexcept {
     std::swap(m_good, other.m_good);
 }
 
+void SubIOFile::ReconcileChildCompression() {
+    if (!Child() || !Child()->IsOpen()) {
+        return;
+    }
+    // Save state recorded on an uncompressed ROM (.cci/.3ds/.cia) loaded on a Z3DS-compressed
+    // ROM (.zcci/.z3ds/.zcia): wrap the leaf IOFile so SubIOFile reads decompressed bytes.
+    if (Child()->GetType().HasType(IOType::Type::IOFile) &&
+        !Child()->GetType().HasCompressedType() && Z3DSReadIOFile::IsZ3DSIOFile(Child().get())) {
+        const u64 prev_pos = Child()->Tell();
+        auto wrapped = std::make_unique<Z3DSReadIOFile>(std::move(Child()));
+        if (wrapped->IsGood()) {
+            const u64 target =
+                (prev_pos >= m_sub_file_offset && prev_pos <= m_sub_file_offset + m_sub_file_size)
+                    ? prev_pos
+                    : m_sub_file_offset;
+            wrapped->Seek(static_cast<s64>(std::min(target, wrapped->GetSize())), SEEK_SET);
+            LOG_INFO(Common_Filesystem,
+                     "Save state: wrapped compressed Z3DS child for SubIOFile ({})",
+                     wrapped->Filename());
+            Child() = std::move(wrapped);
+        } else {
+            Child() = wrapped->ReleaseChild();
+        }
+        return;
+    }
+    // Save state recorded on a Z3DS-compressed ROM loaded on an uncompressed ROM: unwrap the
+    // failed Z3DSReadIOFile wrapper so SubIOFile reads the underlying uncompressed file.
+    if (Child()->GetType().HasType(IOType::Type::Z3DSReadIOFile) && !Child()->IsGood()) {
+        auto* z3ds = static_cast<Z3DSReadIOFile*>(Child().get());
+        if (z3ds->CanUnwrapUncompressedChild()) {
+            const u64 saved_pos = z3ds->Tell();
+            auto raw = z3ds->ReleaseChild();
+            raw->Seek(static_cast<s64>(std::min(saved_pos, raw->GetSize())), SEEK_SET);
+            LOG_INFO(Common_Filesystem,
+                     "Save state: unwrapped Z3DS child for uncompressed SubIOFile ({})",
+                     raw->Filename());
+            Child() = std::move(raw);
+        }
+    }
+}
+
 SubIOFile::SubIOFile(SubIOFile&& other) noexcept {
     Swap(other);
 }
@@ -1005,6 +1046,18 @@ std::unique_ptr<IOFileBase> Z3DSReadIOFile::OpenCopy() const {
     ret->impl = std::make_unique<Z3DSReadIOFileImpl>(ret->Child().get());
 
     return ret;
+}
+
+bool Z3DSReadIOFile::CanUnwrapUncompressedChild() const {
+    return Child() && Child()->IsOpen() && !Child()->GetType().HasCompressedType() &&
+           !IsZ3DSIOFile(Child().get());
+}
+
+std::unique_ptr<IOFileBase> Z3DSReadIOFile::ReleaseChild() {
+    impl->Close();
+    auto raw = std::move(Child());
+    Child() = std::make_unique<NullIOFile>();
+    return raw;
 }
 
 std::array<u8, 4> Z3DSReadIOFile::GetFileMagic() {
