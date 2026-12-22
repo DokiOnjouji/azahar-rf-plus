@@ -56,4 +56,29 @@ inline UsedOfLight UsedOf(const LightingRegs& regs, unsigned place) {
     return {.vector = true, .spot = spot, .distance = !regs.IsDistAttenDisabled(num)};
 }
 
+/// 4-bit zero-ness mask per active light (bits 0..3: specular_0, specular_1, diffuse, ambient),
+/// matching `Pica::Shader::LightConfig` (`is_black`: r == 0 && g == 0 && b == 0).
+/// Light color registers are omitted from `RasterizerAccelerated::ShapingHash` so smooth non-zero
+/// RGB transitions do not thrash draw-site caches, while this mask ensures any black <-> non-black
+/// transition invalidates cached fragment shaders whose zero-color terms were stripped.
+[[nodiscard]] inline u32 LightColorZeroMask(const LightingRegs& regs) noexcept {
+    if (regs.disable) {
+        return 0u;
+    }
+    const auto is_black = [](const LightingRegs::LightColor& color) noexcept {
+        return color.r == 0 && color.g == 0 && color.b == 0;
+    };
+    u32 mask = 0u;
+    const u32 count = regs.max_light_index + 1;
+    for (u32 i = 0; i < count; ++i) {
+        const LightingRegs::LightSrc& light = regs.light[regs.light_enable.GetNum(i)];
+        const u32 bits = (static_cast<u32>(is_black(light.specular_0)) << 0) |
+                         (static_cast<u32>(is_black(light.specular_1)) << 1) |
+                         (static_cast<u32>(is_black(light.diffuse)) << 2) |
+                         (static_cast<u32>(is_black(light.ambient)) << 3);
+        mask |= bits << (i * 4);
+    }
+    return mask;
+}
+
 } // namespace Pica

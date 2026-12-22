@@ -8,8 +8,10 @@
 #include "video_core/pica/list_repeat_policy.h"
 #include "video_core/pica/program_analysis.h"
 #include "video_core/pica/texture_usage_policy.h"
+#include "video_core/pica/used_of_light.h"
 #include "video_core/pica/viewport_cover_policy.h"
 #include "video_core/pica/wide_screen_policy.h"
+#include "video_core/shader/generator/pica_fs_config.h"
 
 namespace Pica {
 namespace {
@@ -1034,6 +1036,56 @@ TEST_CASE("ViewportEdgeCoverage verifies continuous 4-edge boundary coverage for
     cov.AddPolygon(t0.data(), t0.size(), W, H);
     cov.AddPolygon(t1.data(), t1.size(), W, H);
     CHECK(cov.CoversAllEdges(W, H));
+}
+
+TEST_CASE("LightColorZeroMask matches LightConfig zero-color specialization",
+          "[video_core][draw_site_light_zero]") {
+    LightingRegs regs{};
+    regs.disable.Assign(1);
+    // Disabled lighting always returns 0 regardless of light colors.
+    CHECK(LightColorZeroMask(regs) == 0u);
+
+    regs.disable.Assign(0);
+    regs.max_light_index.Assign(1); // 2 active lights
+    regs.light_enable.slot_0.Assign(2);
+    regs.light_enable.slot_1.Assign(5);
+
+    // All zero initially -> all 4 terms black for both active lights (bits 0..7 set).
+    CHECK(LightColorZeroMask(regs) == 0xFFu);
+
+    // Set non-zero diffuse on light slot 0 (hw light 2) and non-zero ambient on slot 1 (hw light 5).
+    regs.light[2].diffuse.r.Assign(128);
+    regs.light[5].ambient.b.Assign(1);
+    const u32 mask_lit = LightColorZeroMask(regs);
+    CHECK(mask_lit == ((0xFu & ~(1u << 2)) | ((0xFu & ~(1u << 3)) << 4)));
+
+    // Verify 1:1 agreement with Pica::Shader::LightConfig.
+    const Pica::Shader::LightConfig cfg{regs};
+    for (u32 i = 0; i <= regs.max_light_index; ++i) {
+        const u32 nibble = (mask_lit >> (i * 4)) & 0xFu;
+        CHECK(((nibble >> 0) & 1u) == cfg.lights[i].specular_0_zero.Value());
+        CHECK(((nibble >> 1) & 1u) == cfg.lights[i].specular_1_zero.Value());
+        CHECK(((nibble >> 2) & 1u) == cfg.lights[i].diffuse_zero.Value());
+        CHECK(((nibble >> 3) & 1u) == cfg.lights[i].ambient_zero.Value());
+    }
+
+    // Smooth non-zero RGB changes keep the exact same mask (no DrawSite cache thrash).
+    regs.light[2].diffuse.r.Assign(255);
+    regs.light[2].diffuse.g.Assign(180);
+    regs.light[2].diffuse.b.Assign(64);
+    regs.light[5].ambient.r.Assign(40);
+    CHECK(LightColorZeroMask(regs) == mask_lit);
+
+    // Unused light beyond max_light_index does not alter the mask.
+    regs.light[0].diffuse.r.Assign(200);
+    regs.light[7].specular_0.g.Assign(100);
+    CHECK(LightColorZeroMask(regs) == mask_lit);
+
+    // Transitioning diffuse back to black flips only bit 2 (slot 0 diffuse).
+    regs.light[2].diffuse.r.Assign(0);
+    regs.light[2].diffuse.g.Assign(0);
+    regs.light[2].diffuse.b.Assign(0);
+    CHECK(LightColorZeroMask(regs) == (mask_lit | (1u << 2)));
 }
 
 } // namespace

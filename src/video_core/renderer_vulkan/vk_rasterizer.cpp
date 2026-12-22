@@ -20,6 +20,7 @@
 #include "video_core/frame_state_dump.h"
 #include "video_core/pica/pica_core.h"
 #include "video_core/pica/texture_usage_policy.h"
+#include "video_core/pica/used_of_light.h"
 #include "video_core/renderer_vulkan/pica_to_vk.h"
 #include "video_core/renderer_vulkan/renderer_vulkan.h"
 #include "video_core/renderer_vulkan/vk_clear_substitution.h"
@@ -616,15 +617,17 @@ void RasterizerVulkan::LookUpDrawSite() {
     const u64 swizzle_hash = pica.vs_setup.GetSwizzleDataHash();
     const void* const shader_cache = pipeline_cache.DiskCacheIdentity();
     const bool wide = pica.DrawsWide();
-    const u64 slot =
-        (shaping ^ (code_hash * 0x9E3779B97F4A7C15ull) ^ (swizzle_hash * 0xC2B2AE3D27D4EB4Full)) *
-        0xD6E8FEB86659FD93ull;
+    const u32 light_zero_mask = Pica::LightColorZeroMask(regs.lighting);
+    const u64 slot = (shaping ^ (code_hash * 0x9E3779B97F4A7C15ull) ^
+                      (swizzle_hash * 0xC2B2AE3D27D4EB4Full) ^
+                      (u64{light_zero_mask} * 0x94D049BB133111EBull)) *
+                     0xD6E8FEB86659FD93ull;
     DrawSite& entry = draw_sites[slot >> (64 - DRAW_SITE_BITS)];
     site = &entry;
 
     if (entry.filled && entry.shaping == shaping && entry.vs_code_hash == code_hash &&
         entry.vs_swizzle_hash == swizzle_hash && entry.shader_cache == shader_cache &&
-        entry.wide == wide &&
+        entry.wide == wide && entry.light_zero_mask == light_zero_mask &&
         std::memcmp(&entry.user_config, &user_config, sizeof(user_config)) == 0) {
         site_matches = true;
         return;
@@ -636,6 +639,7 @@ void RasterizerVulkan::LookUpDrawSite() {
     entry.vs_swizzle_hash = swizzle_hash;
     entry.shader_cache = shader_cache;
     entry.wide = wide;
+    entry.light_zero_mask = light_zero_mask;
     entry.user_config = user_config;
 }
 
