@@ -447,10 +447,10 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
             Common::Hitches::NoteGuestSlice(
                 static_cast<u32>(best_busy_core->GetID()), false, thread_id, thread_priority,
                 best_busy_core->GetTimer().GetTicks() - start_ticks);
+            Reschedule();
             if (status != ResultStatus::Success) {
                 return status;
             }
-            Reschedule();
         } else {
             // Advance lagging idle cores together up to the earliest next timer event among them,
             // capped at global_ticks (and at any busy lagging core's ticks so idle cores never
@@ -598,10 +598,10 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
 #endif
             Common::Hitches::NoteGuestSlice(static_cast<u32>(cpu_core->GetID()), false, thread_id,
                                             thread_priority, max_slice);
+            Reschedule();
             if (status != ResultStatus::Success) {
                 return status;
             }
-            Reschedule();
         }
 
         // Advance idle cores by the resulting max_slice. Idle() only advances downcount and cannot

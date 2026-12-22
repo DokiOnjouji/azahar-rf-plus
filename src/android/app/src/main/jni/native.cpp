@@ -180,10 +180,12 @@ static bool HandleCoreError(Core::System::ResultStatus result, const std::string
 static void LoadDiskCacheProgress(VideoCore::LoadCallbackStage stage, int progress, int max,
                                   const std::string& object) {
     JNIEnv* env = IDCache::GetEnvForThread();
+    jstring j_object = env->NewStringUTF(object.c_str());
     env->CallStaticVoidMethod(IDCache::GetDiskCacheProgressClass(),
                               IDCache::GetDiskCacheLoadProgress(),
                               IDCache::GetJavaLoadCallbackStage(stage), static_cast<jint>(progress),
-                              static_cast<jint>(max), env->NewStringUTF(object.c_str()));
+                              static_cast<jint>(max), j_object);
+    env->DeleteLocalRef(j_object);
 }
 
 static Camera::NDK::Factory* g_ndk_factory{};
