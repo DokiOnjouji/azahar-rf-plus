@@ -672,6 +672,7 @@ class EmulationFragment :
 
     private fun showStateSubmenu(isSaving: Boolean) {
         val savestates = NativeLibrary.getSavestateInfo()
+        val savestateBySlot = savestates?.associateBy { it.slot }.orEmpty()
 
         val popupMenu = PopupMenu(
             requireContext(),
@@ -697,13 +698,21 @@ class EmulationFragment :
                             Toast.LENGTH_SHORT
                         ).show()
                     } else {
-                        loadStateAndTell(slot)
-                        binding.drawerLayout.close()
-                        Toast.makeText(
-                            context,
-                            getString(R.string.loading),
-                            Toast.LENGTH_SHORT
-                        ).show()
+                        val info = savestateBySlot[slot]
+                        val doLoad: (Boolean) -> Unit = { force ->
+                            loadStateAndTell(slot, force)
+                            binding.drawerLayout.close()
+                            Toast.makeText(
+                                context,
+                                getString(R.string.loading),
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                        if (info != null && info.riskFlags != 0) {
+                            showRiskySavestateDialog(info) { doLoad(true) }
+                        } else {
+                            doLoad(false)
+                        }
                     }
                     true
                 }
@@ -711,16 +720,48 @@ class EmulationFragment :
         }
 
         savestates?.forEach {
-            var text: String
-            if (it.slot == NativeLibrary.QUICKSAVE_SLOT) {
-                text = getString(R.string.emulation_occupied_quicksave_slot, it.time)
+            val risky = !isSaving && it.riskFlags != 0
+            val text = if (it.slot == NativeLibrary.QUICKSAVE_SLOT) {
+                getString(
+                    if (risky) {
+                        R.string.emulation_occupied_quicksave_slot_warning
+                    } else {
+                        R.string.emulation_occupied_quicksave_slot
+                    },
+                    it.time
+                )
             } else {
-                text = getString(R.string.emulation_occupied_state_slot, it.slot, it.time)
+                getString(
+                    if (risky) {
+                        R.string.emulation_occupied_state_slot_warning
+                    } else {
+                        R.string.emulation_occupied_state_slot
+                    },
+                    it.slot,
+                    it.time
+                )
             }
             popupMenu.menu.getItem(it.slot).setTitle(text).setEnabled(true)
         }
 
         popupMenu.show()
+    }
+
+    private fun showRiskySavestateDialog(
+        info: NativeLibrary.SaveStateInfo,
+        onProceed: () -> Unit
+    ) {
+        val reason = info.warningSummary.ifEmpty {
+            getString(R.string.savestate_risk_default_reason)
+        }
+        MaterialAlertDialogBuilder(requireContext())
+            .setTitle(R.string.savestate_risk_dialog_title)
+            .setMessage(getString(R.string.savestate_risk_dialog_message, reason))
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(R.string.savestate_load_anyway) { _, _ ->
+                onProceed()
+            }
+            .show()
     }
 
     /**
@@ -742,13 +783,18 @@ class EmulationFragment :
         }
     }
 
-    private fun loadStateAndTell(slot: Int) {
-        NativeLibrary.loadState(slot)
+    private fun loadStateAndTell(slot: Int, force: Boolean = false) {
+        if (force) {
+            NativeLibrary.loadStateForce(slot)
+        } else {
+            NativeLibrary.loadState(slot)
+        }
         scheduleBundledModNoticeCheck()
     }
 
     private fun showLoadStateSubmenu() {
         val savestates = NativeLibrary.getSavestateInfo()
+        val savestateBySlot = savestates?.associateBy { it.slot }.orEmpty()
 
         val popupMenu = PopupMenu(
             requireContext(),
@@ -760,14 +806,27 @@ class EmulationFragment :
                 val slot = i + 1
                 val text = getString(R.string.emulation_empty_state_slot, slot)
                 add(text).setEnabled(false).setOnMenuItemClickListener {
-                    loadStateAndTell(slot)
+                    val info = savestateBySlot[slot]
+                    if (info != null && info.riskFlags != 0) {
+                        showRiskySavestateDialog(info) { loadStateAndTell(slot, force = true) }
+                    } else {
+                        loadStateAndTell(slot)
+                    }
                     true
                 }
             }
         }
 
         savestates?.forEach {
-            val text = getString(R.string.emulation_occupied_state_slot, it.slot, it.time)
+            val text = getString(
+                if (it.riskFlags != 0) {
+                    R.string.emulation_occupied_state_slot_warning
+                } else {
+                    R.string.emulation_occupied_state_slot
+                },
+                it.slot,
+                it.time
+            )
             popupMenu.menu[it.slot - 1].setTitle(text).setEnabled(true)
         }
 

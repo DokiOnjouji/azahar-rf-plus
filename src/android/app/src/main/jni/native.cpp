@@ -117,6 +117,7 @@ jlong ptm_current_title_id = std::numeric_limits<jlong>::max(); // Arbitrary def
 std::atomic<bool> stop_run{true};
 std::atomic<bool> pause_emulation{false};
 std::atomic<int> startup_load_state_slot{-1};
+std::atomic<bool> startup_load_state_force{false};
 
 std::mutex paused_mutex;
 std::mutex running_mutex;
@@ -158,6 +159,7 @@ static jobject ToJavaCoreError(Core::System::ResultStatus result) {
         {Core::System::ResultStatus::ErrorCoreExceptionRaised, "ErrorCoreExceptionRaised"},
         {Core::System::ResultStatus::ErrorSavestateBuildMismatch, "ErrorSavestateBuildMismatch"},
         {Core::System::ResultStatus::ErrorShaderCacheCrash, "ErrorShaderCacheCrash"},
+        {Core::System::ResultStatus::ErrorSavestateUnrecoverable, "ErrorSavestateUnrecoverable"},
         {Core::System::ResultStatus::ErrorUnknown, "ErrorUnknown"},
     };
 
@@ -405,6 +407,7 @@ static Core::System::ResultStatus RunCitra(const std::string& filepath) {
 
     if (load_result != Core::System::ResultStatus::Success) {
         startup_load_state_slot.store(-1, std::memory_order_release);
+        startup_load_state_force.store(false, std::memory_order_release);
         return load_result;
     }
 
@@ -425,6 +428,7 @@ static Core::System::ResultStatus RunCitra(const std::string& filepath) {
 
     SCOPE_EXIT({
         startup_load_state_slot.store(-1, std::memory_order_release);
+        startup_load_state_force.store(false, std::memory_order_release);
         TryShutdown();
     });
 
@@ -435,9 +439,13 @@ static Core::System::ResultStatus RunCitra(const std::string& filepath) {
     system.RegisterCoreLoopThreadId();
 
     const int startup_slot = startup_load_state_slot.exchange(-1, std::memory_order_acq_rel);
+    const bool startup_force = startup_load_state_force.exchange(false, std::memory_order_acq_rel);
     if (startup_slot >= 0) {
-        LOG_INFO(Frontend, "Loading startup save state slot {}", startup_slot);
-        system.SendSignal(Core::System::Signal::Load, static_cast<u32>(startup_slot));
+        LOG_INFO(Frontend, "Loading startup save state slot {}{}", startup_slot,
+                 startup_force ? " (risk acknowledged)" : "");
+        system.SendSignal(startup_force ? Core::System::Signal::LoadForce
+                                        : Core::System::Signal::Load,
+                          static_cast<u32>(startup_slot));
     }
 
     // Start running emulation
@@ -1382,6 +1390,9 @@ static jobjectArray BuildSavestateInfoArray(JNIEnv* env,
     const jclass savestate_info_class = IDCache::GetSavestateInfoClass();
     const auto slot_field = env->GetFieldID(savestate_info_class, "slot", "I");
     const auto date_field = env->GetFieldID(savestate_info_class, "time", "Ljava/util/Date;");
+    const auto risk_flags_field = env->GetFieldID(savestate_info_class, "riskFlags", "I");
+    const auto warning_summary_field =
+        env->GetFieldID(savestate_info_class, "warningSummary", "Ljava/lang/String;");
 
     const jobjectArray array =
         env->NewObjectArray(static_cast<jsize>(savestates.size()), savestate_info_class, nullptr);
@@ -1391,6 +1402,9 @@ static jobjectArray BuildSavestateInfoArray(JNIEnv* env,
         env->SetObjectField(object, date_field,
                             env->NewObject(date_class, date_constructor,
                                            static_cast<jlong>(savestates[i].time * 1000)));
+        env->SetIntField(object, risk_flags_field, static_cast<jint>(savestates[i].risk_flags));
+        env->SetObjectField(object, warning_summary_field,
+                            ToJString(env, savestates[i].warning_summary));
 
         env->SetObjectArrayElement(array, i, object);
     }
@@ -1425,6 +1439,20 @@ jobjectArray Java_org_citra_citra_1emu_NativeLibrary_getSavestateInfoForTitle(
 void Java_org_citra_citra_1emu_NativeLibrary_setStartupLoadStateSlot(
     [[maybe_unused]] JNIEnv* env, [[maybe_unused]] jobject obj, jint slot) {
     startup_load_state_slot.store(slot, std::memory_order_release);
+    if (slot < 0) {
+        startup_load_state_force.store(false, std::memory_order_release);
+    }
+}
+
+void Java_org_citra_citra_1emu_NativeLibrary_setStartupLoadStateForce(
+    [[maybe_unused]] JNIEnv* env, [[maybe_unused]] jobject obj, jboolean allow_risky) {
+    startup_load_state_force.store(allow_risky == JNI_TRUE, std::memory_order_release);
+}
+
+jboolean Java_org_citra_citra_1emu_NativeLibrary_consumeStartupLoadStateForce(
+    [[maybe_unused]] JNIEnv* env, [[maybe_unused]] jobject obj) {
+    return startup_load_state_force.exchange(false, std::memory_order_acq_rel) ? JNI_TRUE
+                                                                               : JNI_FALSE;
 }
 
 void Java_org_citra_citra_1emu_NativeLibrary_saveState([[maybe_unused]] JNIEnv* env,
@@ -1435,6 +1463,12 @@ void Java_org_citra_citra_1emu_NativeLibrary_saveState([[maybe_unused]] JNIEnv* 
 void Java_org_citra_citra_1emu_NativeLibrary_loadState([[maybe_unused]] JNIEnv* env,
                                                        [[maybe_unused]] jobject obj, jint slot) {
     Core::System::GetInstance().SendSignal(Core::System::Signal::Load, slot);
+}
+
+void Java_org_citra_citra_1emu_NativeLibrary_loadStateForce([[maybe_unused]] JNIEnv* env,
+                                                            [[maybe_unused]] jobject obj,
+                                                            jint slot) {
+    Core::System::GetInstance().SendSignal(Core::System::Signal::LoadForce, slot);
 }
 
 void Java_org_citra_citra_1emu_NativeLibrary_logDeviceInfo([[maybe_unused]] JNIEnv* env,

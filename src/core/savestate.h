@@ -20,6 +20,10 @@ struct SaveStateInfo {
     } status;
     std::string build_name;
     std::string build_version;
+    /// Bitmask of SaveStateCompatibilityPolicy::RiskFlags (0 = no known risk).
+    u32 risk_flags = 0;
+    /// Concise human-readable explanation of any active risk_flags (empty when risk_flags == 0).
+    std::string warning_summary{};
 };
 
 constexpr u32 SaveStateSlotCount = 11; // Maximum count of savestate slots

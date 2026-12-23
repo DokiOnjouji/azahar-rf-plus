@@ -33,8 +33,8 @@
 #ifdef CITRA_NCE
 #include "core/arm/nce/arm_nce.h"
 #include "core/arm/nce/nce_session.h"
-#include "core/arm/nce/nce_support.h"
 #endif
+#include "core/arm/nce/nce_support.h"
 #if CITRA_ARCH(x86_64) || CITRA_ARCH(arm64)
 #include "core/arm/dynarmic/arm_dynarmic.h"
 #endif
@@ -277,7 +277,9 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
     }
     case Signal::Shutdown:
         return ResultStatus::ShutdownRequested;
-    case Signal::Load: {
+    case Signal::Load:
+    case Signal::LoadForce: {
+        const bool allow_risky = (signal == Signal::LoadForce);
         if (save_state_request_status != SaveStateStatus::NONE) {
             LOG_ERROR(Core, "A pending save state operation has not finished yet");
             status_details = "A pending save state operation has not finished yet";
@@ -293,11 +295,12 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
             status_details = "Failed to load savestate";
             return ResultStatus::ErrorSavestate;
         }
-        if (info.status == Core::SaveStateInfo::ValidationStatus::BuildMismatch) {
+        if (info.status == Core::SaveStateInfo::ValidationStatus::BuildMismatch && !allow_risky) {
             status_details = info.build_name;
             return ResultStatus::ErrorSavestateBuildMismatch;
         }
         save_state_slot = param;
+        save_state_allow_risky = allow_risky;
         save_state_request_time = std::chrono::steady_clock::now();
         save_state_request_status = SaveStateStatus::LOADING;
         break;
@@ -319,23 +322,26 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
 
     if (save_state_request_status == SaveStateStatus::LOADING && kernel.get() &&
         !kernel->AreAsyncOperationsPending()) {
-        run_ahead.Disengage();
+        run_ahead.DisengageForSaveState();
         const u32 slot = save_state_slot;
+        const bool allow_risky = save_state_allow_risky;
+        save_state_allow_risky = false;
         save_state_request_status = SaveStateStatus::NONE;
         LOG_INFO(Core, "Begin load of slot {}", slot);
         try {
-            System::LoadState(slot);
+            System::LoadState(slot, allow_risky);
             LOG_INFO(Core, "Load completed");
         } catch (const std::exception& e) {
             LOG_ERROR(Core, "Error loading: {}", e.what());
             status_details = e.what();
-            return ResultStatus::ErrorSavestate;
+            return state_load_incomplete ? ResultStatus::ErrorSavestateUnrecoverable
+                                         : ResultStatus::ErrorSavestate;
         }
         frame_limiter.WaitOnce();
         return ResultStatus::Success;
     } else if (save_state_request_status == SaveStateStatus::SAVING && kernel.get() &&
                !kernel->AreAsyncOperationsPending()) {
-        run_ahead.Disengage();
+        run_ahead.DisengageForSaveState();
         save_state_request_status = SaveStateStatus::NONE;
         const u32 slot = save_state_slot;
         LOG_INFO(Core, "Begin save to slot {}", slot);
@@ -360,6 +366,10 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
 
     if (run_ahead.IsBoundaryPending()) {
         run_ahead.ProcessBoundary();
+        if (run_ahead.IsStopRequested()) {
+            PassTimeWithoutGame();
+            return status;
+        }
     }
 
     // All cores should have executed the same amount of ticks. If this is not the case an event was
@@ -449,6 +459,10 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
                 best_busy_core->GetTimer().GetTicks() - start_ticks);
             Reschedule();
             if (status != ResultStatus::Success) {
+                return status;
+            }
+            if (run_ahead.IsStopRequested()) {
+                // The other cores must not run on with what this one was told either
                 return status;
             }
         } else {
@@ -602,6 +616,10 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
             if (status != ResultStatus::Success) {
                 return status;
             }
+            if (run_ahead.IsStopRequested()) {
+                // The other cores must not run on with what this one was told either
+                return status;
+            }
         }
 
         // Advance idle cores by the resulting max_slice. Idle() only advances downcount and cannot
@@ -627,6 +645,22 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
     }
 
     return status;
+}
+
+void System::PassTimeWithoutGame() {
+    s64 slice = Timing::MAX_SLICE_LENGTH;
+    for (auto& cpu_core : cpu_cores) {
+        running_core = cpu_core.get();
+        kernel->SetRunningCPU(running_core);
+        auto& timer = cpu_core->GetTimer();
+        timer.Advance();
+        slice = std::min<s64>(slice, timer.GetMaxSliceLength());
+    }
+    for (auto& cpu_core : cpu_cores) {
+        auto& timer = cpu_core->GetTimer();
+        timer.SetNextSlice(slice);
+        timer.Idle();
+    }
 }
 
 void System::ProcessPendingWork() {
@@ -1238,8 +1272,50 @@ void System::RegisterImageInterface(std::shared_ptr<Frontend::ImageInterface> im
     registered_image_interface = std::move(image_interface);
 }
 
+void System::SetStatus(ResultStatus new_status, const char* details) {
+    status = new_status;
+    if (details) {
+        status_details = details;
+    } else if (new_status == ResultStatus::ErrorUnknown ||
+               new_status == ResultStatus::ErrorCoreExceptionRaised) {
+        status_details.clear();
+    }
+    if (new_status == ResultStatus::ErrorUnknown ||
+        new_status == ResultStatus::ErrorCoreExceptionRaised) {
+        const std::string attribution = CheckSaveStateCrashAttribution();
+        if (!attribution.empty()) {
+            LOG_WARNING(Core, "{}", attribution);
+            if (!status_details.empty()) {
+                status_details += "\n\n";
+            }
+            status_details += attribution;
+        }
+    }
+}
+
+u8 System::GetCurrentMemoryMode() const {
+    if (m_mem_mode.has_value()) {
+        return *m_mem_mode;
+    }
+    if (kernel) {
+        return static_cast<u8>(kernel->GetMemoryMode());
+    }
+    return 0;
+}
+
+std::string System::CheckSaveStateCrashAttribution() const {
+    const u64 now_ms = static_cast<u64>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                            std::chrono::steady_clock::now().time_since_epoch())
+                                            .count());
+    return savestate_compat_policy.CheckCrashAttribution(now_ms);
+}
+
 void System::Shutdown(bool is_deserializing) {
     run_ahead.Reset();
+    if (!is_deserializing) {
+        state_load_incomplete = false;
+        savestate_compat_policy.Reset();
+    }
 
 #ifdef ENABLE_SCRIPTING
     // Stop the RPC server before anything its requests may touch is torn down
@@ -1454,6 +1530,18 @@ void System::serialize(Archive& ar, const unsigned int file_version) {
     } else {
         save_state_status = SaveStateStatus::SAVING;
     }
+    // Also when this throws: a status left at LOADING would have the next game boot without its
+    // services.
+    SCOPE_EXIT({ save_state_status = SaveStateStatus::NONE; });
+
+    // Before the running game is torn down for it
+    const bool hle_audio =
+        Archive::is_loading::value
+            ? Settings::values.audio_emulation.GetValue() == Settings::AudioEmulation::HLE
+            : dynamic_cast<AudioCore::DspHle*>(dsp_core.get()) != nullptr;
+    if (!hle_audio) {
+        throw std::runtime_error("LLE audio not supported for save states");
+    }
 
     u32 num_cores;
     if (Archive::is_saving::value) {
@@ -1477,12 +1565,16 @@ void System::serialize(Archive& ar, const unsigned int file_version) {
     if (Archive::is_loading::value) {
         // When loading, we want to make sure any lingering state gets cleared out before we begin.
         // Shutdown, but persist host hardware objects (Vulkan, Cubeb, SharedBacking) when safe...
+        state_load_incomplete = true;
         Shutdown(true);
         t_shutdown = SteadyClock::now();
         reused_hw = memory != nullptr && gpu != nullptr;
 
-        [[maybe_unused]] const System::ResultStatus result =
+        const System::ResultStatus result =
             Init(*m_emu_window, m_secondary_window, mem_mode, num_cores);
+        if (result != ResultStatus::Success) {
+            throw std::runtime_error("Could not set the system up again for the save state");
+        }
         t_init = SteadyClock::now();
     }
 
@@ -1532,7 +1624,7 @@ void System::serialize(Archive& ar, const unsigned int file_version) {
     if (Archive::is_loading::value) {
         // The game's code as this boot made it (with the mod chosen now), not as the boot that
         // saved the state did
-        Loader::BootCode::Restore(*this);
+        last_boot_code_restore_report = Loader::BootCode::Restore(*this);
 
         u32 cheats_pid;
         ar & cheats_pid;
@@ -1592,7 +1684,9 @@ void System::serialize(Archive& ar, const unsigned int file_version) {
         ar & cheats_pid;
     }
 
-    save_state_status = SaveStateStatus::NONE;
+    if (Archive::is_loading::value) {
+        state_load_incomplete = false;
+    }
 }
 
 SERIALIZE_IMPL(System)
