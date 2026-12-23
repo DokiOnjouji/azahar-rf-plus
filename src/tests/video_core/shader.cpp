@@ -1215,6 +1215,22 @@ TEST_CASE("PICA200 fragment shader accuracy: Dot3 alpha, 128-centered bump, Proc
         std::memcpy(two_blocks.data() + 8, pos_wrap.data(), 8);
         REQUIRE(VideoCore::HasOverflowingETC1Block(two_blocks));
     }
+
+    // 9. Lighting LUT lookup quantizes fractional delta to 4 bits (8.4 fixed-point input)
+    {
+        Pica::RegsInternal regs{};
+        regs.lighting.disable.Assign(0);
+        regs.lighting.max_light_index.Assign(0);
+        FSConfig cfg{regs};
+        const std::string glsl = GLSL::GenerateFragmentShader(cfg, user, profile);
+        REQUIRE(glsl.find("float qdelta = floor(clamp(delta, 0.0, 1.0) * 16.0) * (1.0 / 16.0);") !=
+                std::string::npos);
+#ifdef ENABLE_VULKAN
+        const auto spv = SPIRV::GenerateFragmentShader(cfg, profile, false);
+        REQUIRE(spv.size() > 5);
+        REQUIRE(spv[0] == 0x07230203u);
+#endif
+    }
 }
 
 #endif // CITRA_ARCH(x86_64) || CITRA_ARCH(arm64)

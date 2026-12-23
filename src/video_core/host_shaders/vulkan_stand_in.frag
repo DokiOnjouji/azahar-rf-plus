@@ -646,7 +646,7 @@ float LightingLut(int table, float pos, bool from_zero) {
     float lowest = from_zero ? 0.0 : -128.0;
     float highest = from_zero ? 255.0 : 127.0;
     int index = int(clamp(floor(pos * steps), lowest, highest));
-    float delta = fma(pos, steps, -float(index));
+    float delta = floor(clamp(fma(pos, steps, -float(index)), 0.0, 1.0) * 16.0) * (1.0 / 16.0);
     index += index < 0 ? 256 : 0;
     vec2 entry =
         texelFetch(texture_buffer_lut_lf, lighting_lut_offset[table >> 2][table & 3] + index).rg;

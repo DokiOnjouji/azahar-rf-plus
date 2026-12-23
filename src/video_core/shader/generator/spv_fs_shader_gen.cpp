@@ -1619,7 +1619,13 @@ Id FragmentModule::LookupLightingLUT(Id lut_index, Id index, Id delta) {
     const Id entry{OpImageFetch(vec_ids.Get(4), texture_buffer_lut_lf, coord)};
     const Id entry_r{OpCompositeExtract(f32_id, entry, 0)};
     const Id entry_g{OpCompositeExtract(f32_id, entry, 1)};
-    return OpFma(f32_id, entry_g, delta, entry_r);
+    // PICA200 lighting LUTs interpolate with a 4-bit fractional delta (8.4 fixed-point input,
+    // verified on real N3DS spotlight cone edge in pica200_tests 12_normalquat/03).
+    const Id clamped_delta{OpFClamp(f32_id, delta, ConstF32(0.f), ConstF32(1.f))};
+    const Id quant_delta{OpFMul(
+        f32_id, OpFloor(f32_id, OpFMul(f32_id, clamped_delta, ConstF32(16.f))),
+        ConstF32(1.f / 16.f))};
+    return OpFma(f32_id, entry_g, quant_delta, entry_r);
 }
 
 Id FragmentModule::GetSource(TevStageConfig::Source source, s32 index) {

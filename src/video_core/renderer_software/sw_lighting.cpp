@@ -19,8 +19,9 @@ static float LookupLightingLut(const Pica::PicaCore::Lighting& lighting, std::si
 
     const float lut_value = lut.ToFloat();
     const float lut_diff = lut.DiffToFloat();
+    const float qdelta = std::floor(std::clamp(delta, 0.0f, 1.0f) * 16.0f) * (1.0f / 16.0f);
 
-    return lut_value + lut_diff * delta;
+    return lut_value + lut_diff * qdelta;
 }
 
 std::pair<Common::Vec4<u8>, Common::Vec4<u8>> ComputeFragmentsColors(

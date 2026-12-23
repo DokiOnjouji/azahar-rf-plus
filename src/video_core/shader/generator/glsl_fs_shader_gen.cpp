@@ -1532,7 +1532,8 @@ void FragmentModule::DefineLightingHelpers() {
     out += R"(
 float LookupLightingLUT(int lut_index, int index, float delta) {
     vec2 entry = texelFetch(texture_buffer_lut_lf, lighting_lut_offset[lut_index >> 2][lut_index & 3] + index).rg;
-    return entry.r + entry.g * delta;
+    float qdelta = floor(clamp(delta, 0.0, 1.0) * 16.0) * (1.0 / 16.0);
+    return entry.r + entry.g * qdelta;
 }
 
 float LookupLightingLUTUnsigned(int lut_index, float pos) {

@@ -509,8 +509,8 @@ struct FSConfig {
     ProcTexConfig proctex;
 
     static consteval u64 StructHash() {
-        // v3: 8-bit floor truncation for primary_color and fog blend.
-        constexpr u64 STRUCT_VERSION = 3;
+        // v4: 4-bit lighting LUT fractional delta quantization (8.4 fixed-point input).
+        constexpr u64 STRUCT_VERSION = 4;
 
         using T = FSConfig;
         return Common::HashCombine(STRUCT_VERSION,
