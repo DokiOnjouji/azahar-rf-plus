@@ -491,7 +491,7 @@ float ProcTexCombine(int combiner, float u, float v) {
     } else if (combiner == 8) {
         return max(u, v);
     } else if (combiner == 9) {
-        return min(((u + v) * 0.5 + sqrt(u * u + v * v)) * 0.5, 1.0);
+        return ((u + v) * 0.5 + min(sqrt(u * u + v * v), 1.0)) * 0.5;
     }
     return 0.0;
 }
@@ -721,7 +721,7 @@ void Lighting() {
     } else
 #endif
     if (si_lighting.y != 0) {
-        vec3 perturbation = TexelOf(si_lighting.z).rgb * 2.0 - vec3(1.0);
+        vec3 perturbation = TexelOf(si_lighting.z).rgb * (255.0 / 128.0) - vec3(1.0);
         if (si_lighting.y == 1) {
             surface_normal = perturbation;
             if ((flags & LIGHTING_RENORM) != 0) {
@@ -916,7 +916,7 @@ MED vec3 CombineColor(int operation, MED vec3 c1, MED vec3 c2, MED vec3 c3) {
     } else BRANCH if (operation < 6) {
         result = operation == 4 ? mix(c2, c1, c3) : c1 - c2;
     } else BRANCH if (operation < 8) {
-        result = vec3(dot(c1 - vec3(0.5), c2 - vec3(0.5)) * 4.0);
+        result = vec3(dot(c1 - vec3(128.0 / 255.0), c2 - vec3(128.0 / 255.0)) * (255.0 / 64.0));
     } else BRANCH if (operation == 8) {
         result = fma(c1, c2, c3);
     } else BRANCH if (operation == 9) {
@@ -1052,7 +1052,7 @@ void main() {
                           vec3(color_add.x);
             MED vec3 c2 = vec3(0.0);
             MED vec3 c3 = vec3(0.0);
-            BRANCH if (red.w != 0) {
+            BRANCH if (red.w != 0 || green.w == 6 || green.w == 7) {
                 c2 = vec3(values[red.y], values[green.y], values[blue.y]) * color_sign.y +
                      vec3(color_add.y);
                 BRANCH if (red.w == 4 || red.w >= 8) {
@@ -1064,14 +1064,20 @@ void main() {
                 byteround(clamp(CombineColor(red.w, c1, c2, c3), vec3(0.0), vec3(1.0)));
 
             MED float alpha_output = color_output.r;
-            // (The result of the dot product over all four channels is the alpha as well)
-            BRANCH if (red.w != 7) {
-                MED vec4 alpha_sign = si_stages[s].alpha_sign;
-                MED vec4 alpha_add = si_stages[s].alpha_add;
-                MED float a1 = values[alpha.x] * alpha_sign.x + alpha_add.x;
-                MED float a2 = values[alpha.y] * alpha_sign.y + alpha_add.y;
-                MED float a3 = values[alpha.z] * alpha_sign.z + alpha_add.z;
-                alpha_output = byteround(clamp(CombineAlpha(green.w, a1, a2, a3), 0.0, 1.0));
+            // (The result of Dot3_RGBA, or Dot3_RGB/Dot3_RGBA in alpha_op, writes RGB dot3 to alpha)
+            BRANCH if (red.w != 7 && !(red.w == 6 && (green.w == 6 || green.w == 7))) {
+                BRANCH if (green.w == 6 || green.w == 7) {
+                    alpha_output = byteround(clamp(
+                        dot(c1 - vec3(128.0 / 255.0), c2 - vec3(128.0 / 255.0)) * (255.0 / 64.0),
+                        0.0, 1.0));
+                } else {
+                    MED vec4 alpha_sign = si_stages[s].alpha_sign;
+                    MED vec4 alpha_add = si_stages[s].alpha_add;
+                    MED float a1 = values[alpha.x] * alpha_sign.x + alpha_add.x;
+                    MED float a2 = values[alpha.y] * alpha_sign.y + alpha_add.y;
+                    MED float a3 = values[alpha.z] * alpha_sign.z + alpha_add.z;
+                    alpha_output = byteround(clamp(CombineAlpha(green.w, a1, a2, a3), 0.0, 1.0));
+                }
             }
 
             combiner_output = vec4(clamp(color_output * color_sign.w, vec3(0.0), vec3(1.0)),

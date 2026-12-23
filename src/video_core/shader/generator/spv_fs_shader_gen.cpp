@@ -284,8 +284,11 @@ void FragmentModule::WriteLighting() {
         const Id texel{
             OpFunctionCall(vec_ids.Get(4), sample_tex_unit_func[lighting.bump_selector])};
         const Id texel_rgb{OpVectorShuffle(vec_ids.Get(3), texel, texel, 0, 1, 2)};
-        const Id rgb_mul_two{OpVectorTimesScalar(vec_ids.Get(3), texel_rgb, ConstF32(2.f))};
-        return OpFSub(vec_ids.Get(3), rgb_mul_two, ConstF32(1.f, 1.f, 1.f));
+        // Real PICA200 decodes 8-bit bump texels as (tex_u8 - 128) / 128 = tex * (255/128) - 1,
+        // so neutral 0x80 maps to exact 0.0 (verified on N3DS hardware).
+        const Id rgb_scaled{
+            OpVectorTimesScalar(vec_ids.Get(3), texel_rgb, ConstF32(255.f / 128.f))};
+        return OpFSub(vec_ids.Get(3), rgb_scaled, ConstF32(1.f, 1.f, 1.f));
     };
 
     if (lighting.bump_mode == LightingRegs::LightingBumpMode::NormalMap) {
@@ -857,8 +860,12 @@ void FragmentModule::WriteTevStage(s32 index) {
         Id color_output{Byteround(AppendColorCombiner(stage.color_op), 3)};
         Id alpha_output{};
 
-        if (stage.color_op == TevStageConfig::Operation::Dot3_RGBA) {
-            // result of Dot3_RGBA operation is also placed to the alpha component
+        if (stage.color_op == TevStageConfig::Operation::Dot3_RGBA ||
+            (stage.color_op == TevStageConfig::Operation::Dot3_RGB &&
+             (stage.alpha_op == TevStageConfig::Operation::Dot3_RGB ||
+              stage.alpha_op == TevStageConfig::Operation::Dot3_RGBA))) {
+            // Real PICA200 hardware outputs the RGB dot3 result to alpha both when color_op is
+            // Dot3_RGBA and when alpha_op itself is set to Dot3_RGB/Dot3_RGBA.
             alpha_output = Snapped(OpCompositeExtract(f32_id, color_output, 0));
         } else {
             alpha_results_1 =
@@ -1117,8 +1124,10 @@ Id FragmentModule::AppendProcTexCombineAndMap(ProcTexCombiner combiner, Id u, Id
         case TexturingRegs::ProcTexCombiner::Max:
             return OpFMax(f32_id, u, v);
         case TexturingRegs::ProcTexCombiner::RMax: {
-            const Id r{OpFma(f32_id, OpFAdd(f32_id, u, v), ConstF32(0.5f), OpSqrt(f32_id, u2v2))};
-            return OpFMin(f32_id, OpFMul(f32_id, r, ConstF32(0.5f)), ConstF32(1.f));
+            // Real PICA200 clamps sqrt(u^2 + v^2) to 1.0 before averaging with (u + v) * 0.5.
+            const Id clamped_sqrt{OpFMin(f32_id, OpSqrt(f32_id, u2v2), ConstF32(1.f))};
+            const Id r{OpFma(f32_id, OpFAdd(f32_id, u, v), ConstF32(0.5f), clamped_sqrt)};
+            return OpFMul(f32_id, r, ConstF32(0.5f));
         }
         default:
             LOG_CRITICAL(Render, "Unknown combiner {}", combiner);
@@ -1831,12 +1840,16 @@ Id FragmentModule::AppendColorCombiner(Pica::TexturingRegs::TevStageConfig::Oper
         }
         break;
     case Operation::Dot3_RGB:
-    case Operation::Dot3_RGBA:
-        color = OpDot(f32_id, OpFSub(vec_ids.Get(3), color_results_1, half_vec),
-                      OpFSub(vec_ids.Get(3), color_results_2, half_vec));
-        color = OpFMul(f32_id, color, ConstF32(4.f));
+    case Operation::Dot3_RGBA: {
+        // Real PICA200 centers 8-bit DOT3 operands at 128 (0x80) and divides by 64:
+        // ((a - 128) * (b - 128)) / 64 in [0, 255] == dot(a - 128/255, b - 128/255) * (255/64).
+        const Id dot3_bias{ConstF32(128.f / 255.f, 128.f / 255.f, 128.f / 255.f)};
+        color = OpDot(f32_id, OpFSub(vec_ids.Get(3), color_results_1, dot3_bias),
+                      OpFSub(vec_ids.Get(3), color_results_2, dot3_bias));
+        color = OpFMul(f32_id, color, ConstF32(255.f / 64.f));
         color = OpCompositeConstruct(vec_ids.Get(3), color, color, color);
         break;
+    }
     default:
         color = zero_vec;
         LOG_CRITICAL(Render, "Unknown color combiner operation: {}", operation);
@@ -1922,6 +1935,14 @@ Id FragmentModule::AppendAlphaCombiner(TevStageConfig::Operation operation) {
             color = OpFMul(f32_id, color, alpha_results_3);
         }
         break;
+    case Operation::Dot3_RGB:
+    case Operation::Dot3_RGBA: {
+        const Id dot3_bias{ConstF32(128.f / 255.f, 128.f / 255.f, 128.f / 255.f)};
+        color = OpDot(f32_id, OpFSub(vec_ids.Get(3), color_results_1, dot3_bias),
+                      OpFSub(vec_ids.Get(3), color_results_2, dot3_bias));
+        color = OpFMul(f32_id, color, ConstF32(255.f / 64.f));
+        break;
+    }
     default:
         color = ConstF32(0.f);
         LOG_CRITICAL(Render, "Unknown alpha combiner operation: {}", operation);

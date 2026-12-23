@@ -35,12 +35,12 @@ void main() {
     // either side of it)
     highp ivec2 size = textureSize(depth, 0);
     highp ivec2 texel = min((tex_icoord * size) / extent, size - 1);
-    highp uint depth_val = uint(texelFetch(depth, texel, 0).x * (exp2(24.0) - 1.0));
+    highp uint depth_val = min(uint(round(texelFetch(depth, texel, 0).x * 16777215.0)), 0x00FFFFFFu);
     lowp uint stencil_val =
         texelFetch(stencil_bytes, stencil_at.x + texel.y * stencil_at.y + texel.x).x;
 #else
     highp vec2 tex_coord = vec2(tex_icoord) / vec2(extent);
-    highp uint depth_val = uint(texture(depth, tex_coord).x * (exp2(24.0) - 1.0));
+    highp uint depth_val = min(uint(round(texture(depth, tex_coord).x * 16777215.0)), 0x00FFFFFFu);
     lowp uint stencil_val = texture(stencil, tex_coord).x;
 #endif
     highp uint value = stencil_val | (depth_val << 8);

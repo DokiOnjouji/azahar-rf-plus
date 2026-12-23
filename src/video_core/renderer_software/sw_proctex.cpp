@@ -146,7 +146,7 @@ float CombineAndMap(float u, float v, ProcTexCombiner combiner,
         f = std::max(u, v);
         break;
     case ProcTexCombiner::RMax:
-        f = std::min(((u + v) * 0.5f + std::sqrt(u * u + v * v)) * 0.5f, 1.0f);
+        f = ((u + v) * 0.5f + std::min(std::sqrt(u * u + v * v), 1.0f)) * 0.5f;
         break;
     default:
         LOG_CRITICAL(HW_GPU, "Unknown combiner {}", combiner);

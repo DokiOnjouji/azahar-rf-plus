@@ -738,7 +738,8 @@ inline void DecodeETC1Block(u64 block, u64 alpha, u8* dst, std::ptrdiff_t pitch)
         const u32 value = static_cast<u32>(block >> (sh + 3)) & 0x1F;
         const s32 delta = SignExtend3(static_cast<u32>(block >> sh) & 7);
         const u32 diff_1 = Convert5To8(static_cast<u8>(value));
-        const u32 diff_2 = Convert5To8(static_cast<u8>(static_cast<s32>(value) + delta));
+        // Real PICA200 wraps 5-bit differential base + delta modulo 32 (verified on N3DS hardware).
+        const u32 diff_2 = Convert5To8(static_cast<u8>((value + delta) & 0x1Fu));
         const u32 sep_1 = Convert4To8(static_cast<u8>((block >> (sh + 4)) & 0xF));
         const u32 sep_2 = Convert4To8(static_cast<u8>((block >> sh) & 0xF));
         base[0] |= (differential ? diff_1 : sep_1) << (8 * c);

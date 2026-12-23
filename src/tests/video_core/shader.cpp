@@ -18,6 +18,9 @@
 #include "video_core/pica/regs_internal.h"
 #include "video_core/pica/shader_setup.h"
 #include "video_core/pica/shader_unit.h"
+#include "video_core/rasterizer_cache/surface_params.h"
+#include "video_core/rasterizer_cache/texture_codec.h"
+#include "video_core/rasterizer_cache/utils.h"
 #include "video_core/shader/generator/glsl_fs_shader_gen.h"
 #include "video_core/shader/generator/glsl_shader_gen.h"
 #include "video_core/shader/generator/pica_fs_config.h"
@@ -944,6 +947,162 @@ TEST_CASE("Tangent Basis Shader Generation", "[video_core][shader]") {
         const std::string glsl_fs_gs = GLSL::GenerateFragmentShader(fs_config, user, gs_profile);
         REQUIRE(glsl_fs_gs.find("in vec4 normquat") != std::string::npos);
         REQUIRE(glsl_fs_gs.find("basis_tangent") == std::string::npos);
+    }
+}
+
+TEST_CASE("PICA200 ETC1 differential overflow wraps mod 32 and avoids ETC2 modes", "[video_core]") {
+    using VideoCore::SurfaceParams;
+    using VideoCore::TranscodeETC1;
+    using VideoCore::TextureCodec::DecodeETC1Block;
+
+    // Build an 8x8 tile (4 4x4 blocks):
+    //   block 0: differential mode, G base=0, delta=-3 (raw 5) -> wraps mod 32 to 29
+    //   block 1: differential mode, G base=31, delta=+2 (raw 2) -> wraps mod 32 to 1
+    //   block 2: differential mode, non-overflowing (R=16,+1; G=12,-2; B=8,+3)
+    //   block 3: individual mode (diff=0)
+    const auto make_diff_block = [](u32 r5, s32 dr, u32 g5, s32 dg, u32 b5, s32 db, u32 t1, u32 t2,
+                                    u32 flip, u32 indices) -> u64 {
+        const u64 hi = ((static_cast<u64>(r5 & 0x1Fu) << 3) | static_cast<u64>(dr & 7)) << 56 |
+                       ((static_cast<u64>(g5 & 0x1Fu) << 3) | static_cast<u64>(dg & 7)) << 48 |
+                       ((static_cast<u64>(b5 & 0x1Fu) << 3) | static_cast<u64>(db & 7)) << 40 |
+                       (static_cast<u64>(t1 & 7u) << 37) | (static_cast<u64>(t2 & 7u) << 34) |
+                       (1ULL << 33) | (static_cast<u64>(flip & 1u) << 32);
+        return hi | indices;
+    };
+
+    const u64 b0 = make_diff_block(10, 0, 0, -3, 15, 0, 0, 0, 0, 0x00000000u);
+    const u64 b1 = make_diff_block(10, 0, 31, 2, 15, 0, 0, 0, 1, 0x00000000u);
+    const u64 b2 = make_diff_block(16, 1, 12, -2, 8, 3, 2, 5, 1, 0xAA5533CCu);
+    const u64 b3 = (0xA5A5A5ULL << 40) | (2ULL << 37) | (5ULL << 34) | 0x12345678ULL;
+
+    // 1. Software DecodeETC1Block must wrap (base + delta) & 0x1F (real N3DS hardware behavior).
+    std::array<u8, 4 * 4 * 4> rgba{};
+    DecodeETC1Block<false>(b0, 0, rgba.data(), 16);
+    // Table 0, index 0 -> modifier +2; flip=0 -> subblock 1 is columns x=2,3.
+    // Wrapped G = (0 - 3) & 31 = 29 -> Convert5To8(29) = 239; +2 => 241.
+    REQUIRE(rgba[2 * 4 + 1] == 241);
+
+    DecodeETC1Block<false>(b1, 0, rgba.data(), 16);
+    // flip=1 -> subblock 1 is rows y=2,3; wrapped G = (31 + 2) & 31 = 1 -> Convert5To8(1) = 8; +2 => 10.
+    REQUIRE(rgba[2 * 16 + 1] == 10);
+
+    // 2. TranscodeETC1 must convert overflowing differential blocks (b0, b1) to individual mode
+    //    (diff=0) so Vulkan ETC2_R8G8B8 decoders never trigger ETC2 T/H/Planar modes, while leaving
+    //    valid differential (b2) and individual (b3) blocks bit-identical (modulo byte swap).
+    std::array<u8, 32> src{};
+    std::array<u8, 32> dst{};
+    std::memcpy(src.data() + 0, &b0, 8);
+    std::memcpy(src.data() + 8, &b1, 8);
+    std::memcpy(src.data() + 16, &b2, 8);
+    std::memcpy(src.data() + 24, &b3, 8);
+
+    SurfaceParams params{};
+    params.width = 8;
+    params.height = 8;
+    TranscodeETC1(params, src, dst);
+
+    const auto read_swapped = [&](std::size_t off) -> u64 {
+        u64 v{};
+        std::memcpy(&v, dst.data() + off, 8);
+        return Common::swap64(v);
+    };
+
+    const u64 out0 = read_swapped(0);
+    const u64 out1 = read_swapped(8);
+    const u64 out2 = read_swapped(16);
+    const u64 out3 = read_swapped(24);
+
+    // b0 and b1 converted to individual mode (diff bit 33 == 0), preserving tables, flip, indices.
+    REQUIRE((out0 & (1ULL << 33)) == 0);
+    REQUIRE((out0 & 0x000000FDFFFFFFFFULL) == (b0 & 0x000000FDFFFFFFFFULL));
+    // b0 G2 wrapped to 29 -> quantized 4-bit = (29 * 15 + 15) / 31 = 14 (0xE) in bits [51:48].
+    REQUIRE(((out0 >> 48) & 0xFu) == 14u);
+
+    REQUIRE((out1 & (1ULL << 33)) == 0);
+    REQUIRE((out1 & 0x000000FDFFFFFFFFULL) == (b1 & 0x000000FDFFFFFFFFULL));
+    // b1 G2 wrapped to 1 -> quantized 4-bit = (1 * 15 + 15) / 31 = 0 in bits [51:48].
+    REQUIRE(((out1 >> 48) & 0xFu) == 0u);
+
+    // Non-overflowing differential (b2) and individual (b3) preserved verbatim.
+    REQUIRE(out2 == b2);
+    REQUIRE(out3 == b3);
+}
+
+TEST_CASE("PICA200 fragment shader accuracy: Dot3 alpha, 128-centered bump, ProcTex RMax",
+          "[video_core]") {
+    using namespace Pica::Shader;
+    using namespace Pica::Shader::Generator;
+    using Op = Pica::TexturingRegs::TevStageConfig::Operation;
+
+    Profile profile{};
+    profile.has_separable_shaders = 1;
+    profile.is_vulkan = 1;
+    UserConfig user{};
+
+    // 1. TEV Dot3_RGB in alpha_op (both paired with Dot3_RGB color_op and standalone)
+    {
+        Pica::RegsInternal regs{};
+        regs.lighting.disable.Assign(1);
+        regs.texturing.tev_stage0.color_op.Assign(Op::Dot3_RGB);
+        regs.texturing.tev_stage0.alpha_op.Assign(Op::Dot3_RGB);
+        FSConfig cfg{regs};
+        const std::string glsl = GLSL::GenerateFragmentShader(cfg, user, profile);
+        REQUIRE(glsl.find("128.0 / 255.0") != std::string::npos);
+        REQUIRE(glsl.find("255.0 / 64.0") != std::string::npos);
+        REQUIRE(glsl.find("color_output_0[0]") != std::string::npos);
+#ifdef ENABLE_VULKAN
+        const auto spv = SPIRV::GenerateFragmentShader(cfg, profile, false);
+        REQUIRE(spv.size() > 5);
+        REQUIRE(spv[0] == 0x07230203u);
+#endif
+    }
+    {
+        Pica::RegsInternal regs{};
+        regs.lighting.disable.Assign(1);
+        regs.texturing.tev_stage0.color_op.Assign(Op::Replace);
+        regs.texturing.tev_stage0.alpha_op.Assign(Op::Dot3_RGB);
+        FSConfig cfg{regs};
+        const std::string glsl = GLSL::GenerateFragmentShader(cfg, user, profile);
+        REQUIRE(glsl.find("dot(color_results_1 - vec3(128.0 / 255.0)") != std::string::npos);
+#ifdef ENABLE_VULKAN
+        const auto spv = SPIRV::GenerateFragmentShader(cfg, profile, false);
+        REQUIRE(spv.size() > 5);
+        REQUIRE(spv[0] == 0x07230203u);
+#endif
+    }
+
+    // 2. Bump perturbation uses (255/128) * tex - 1 so 0x80 maps to exact 0.0
+    {
+        Pica::RegsInternal regs{};
+        regs.lighting.disable.Assign(0);
+        regs.lighting.max_light_index.Assign(0);
+        regs.lighting.config0.bump_mode.Assign(Pica::LightingRegs::LightingBumpMode::NormalMap);
+        regs.lighting.config0.bump_selector.Assign(0);
+        FSConfig cfg{regs};
+        const std::string glsl = GLSL::GenerateFragmentShader(cfg, user, profile);
+        REQUIRE(glsl.find("(255.0 / 128.0)") != std::string::npos);
+#ifdef ENABLE_VULKAN
+        const auto spv = SPIRV::GenerateFragmentShader(cfg, profile, false);
+        REQUIRE(spv.size() > 5);
+        REQUIRE(spv[0] == 0x07230203u);
+#endif
+    }
+
+    // 3. ProcTex RMax clamps sqrt(u^2 + v^2) to 1.0 before averaging with (u + v) * 0.5
+    {
+        Pica::RegsInternal regs{};
+        regs.lighting.disable.Assign(1);
+        regs.texturing.main_config.texture3_enable.Assign(1);
+        regs.texturing.proctex.color_combiner.Assign(Pica::TexturingRegs::ProcTexCombiner::RMax);
+        regs.texturing.proctex.alpha_combiner.Assign(Pica::TexturingRegs::ProcTexCombiner::RMax);
+        FSConfig cfg{regs};
+        const std::string glsl = GLSL::GenerateFragmentShader(cfg, user, profile);
+        REQUIRE(glsl.find("min(sqrt(u * u + v * v), 1.0)") != std::string::npos);
+#ifdef ENABLE_VULKAN
+        const auto spv = SPIRV::GenerateFragmentShader(cfg, profile, false);
+        REQUIRE(spv.size() > 5);
+        REQUIRE(spv[0] == 0x07230203u);
+#endif
     }
 }
 

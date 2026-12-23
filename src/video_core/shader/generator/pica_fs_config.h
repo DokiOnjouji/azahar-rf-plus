@@ -509,7 +509,8 @@ struct FSConfig {
     ProcTexConfig proctex;
 
     static consteval u64 StructHash() {
-        constexpr u64 STRUCT_VERSION = 0;
+        // v1: Dot3_RGB/RGBA alpha combiner, 128-centered Dot3/bump perturbation, ProcTex RMax clamp.
+        constexpr u64 STRUCT_VERSION = 1;
 
         using T = FSConfig;
         return Common::HashCombine(STRUCT_VERSION,

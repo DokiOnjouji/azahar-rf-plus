@@ -90,8 +90,8 @@ inline constexpr vk::PushConstantRange RELAYOUT_PUSH_CONSTANT_RANGE{
 // (The last binding of the first three is the stencil copied into a buffer, see CopyStencil.
 // The one before it stays for the multisampled conversion, which samples the stencil.)
 constexpr std::array<vk::DescriptorSetLayoutBinding, 4> COMPUTE_BINDINGS = {{
-    {0, vk::DescriptorType::eSampledImage, 1, vk::ShaderStageFlagBits::eCompute},
-    {1, vk::DescriptorType::eSampledImage, 1, vk::ShaderStageFlagBits::eCompute},
+    {0, vk::DescriptorType::eCombinedImageSampler, 1, vk::ShaderStageFlagBits::eCompute},
+    {1, vk::DescriptorType::eCombinedImageSampler, 1, vk::ShaderStageFlagBits::eCompute},
     {2, vk::DescriptorType::eStorageImage, 1, vk::ShaderStageFlagBits::eCompute},
     {3, vk::DescriptorType::eUniformTexelBuffer, 1, vk::ShaderStageFlagBits::eCompute},
 }};
@@ -658,12 +658,12 @@ bool BlitHelper::ConvertDS24S8ToRGBA8(Surface& source, Surface& dest,
 
     const auto descriptor_set = compute_provider.Commit();
     update_queue.AddImageSampler(descriptor_set, 0, 0, source.ImageView(ViewType::Depth, src_type),
-                                 VK_NULL_HANDLE, vk::ImageLayout::eDepthStencilReadOnlyOptimal);
+                                 nearest_sampler, vk::ImageLayout::eDepthStencilReadOnlyOptimal);
     if (stencil_at) {
         update_queue.AddTexelBuffer(descriptor_set, 3, stencil_view);
     } else {
         update_queue.AddImageSampler(descriptor_set, 1, 0,
-                                     source.ImageView(ViewType::Stencil, src_type), VK_NULL_HANDLE,
+                                     source.ImageView(ViewType::Stencil, src_type), nearest_sampler,
                                      vk::ImageLayout::eDepthStencilReadOnlyOptimal);
     }
     update_queue.AddStorageImage(descriptor_set, 2, dest.ImageView(ViewType::Sample, src_type));
@@ -744,7 +744,8 @@ bool BlitHelper::ConvertDS24S8ToRGBA8(Surface& source, Surface& dest,
                 },
             }};
         cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eEarlyFragmentTests |
-                                   vk::PipelineStageFlagBits::eLateFragmentTests,
+                                   vk::PipelineStageFlagBits::eLateFragmentTests |
+                                   vk::PipelineStageFlagBits::eTransfer,
                                vk::PipelineStageFlagBits::eComputeShader,
                                vk::DependencyFlagBits::eByRegion, {}, {}, pre_barriers);
 
@@ -791,7 +792,7 @@ bool BlitHelper::ConvertD16ToRG8(Surface& source, Surface& dest,
 
     const auto descriptor_set = compute_provider.Commit();
     // (An image of depth alone: its one view is the depth's)
-    update_queue.AddImageSampler(descriptor_set, 0, 0, source.ImageView(), VK_NULL_HANDLE,
+    update_queue.AddImageSampler(descriptor_set, 0, 0, source.ImageView(), nearest_sampler,
                                  src_layout);
     update_queue.AddStorageImage(descriptor_set, 2, dest.ImageView());
 
@@ -1012,19 +1013,19 @@ bool BlitHelper::Relayout(Surface& source, Surface& dest,
     const auto descriptor_set = compute_provider.Commit();
     if (depth_source) {
         update_queue.AddImageSampler(descriptor_set, 0, 0, source.ImageView(ViewType::Depth),
-                                     VK_NULL_HANDLE, src_layout);
+                                     nearest_sampler, src_layout);
         if (stencil_at) {
             update_queue.AddTexelBuffer(descriptor_set, 3, stencil_view);
         } else {
             update_queue.AddImageSampler(descriptor_set, 1, 0,
-                                         source.ImageView(ViewType::Stencil), VK_NULL_HANDLE,
+                                         source.ImageView(ViewType::Stencil), nearest_sampler,
                                          src_layout);
         }
     } else {
         // The second texture is not used; give it something valid all the same.
-        update_queue.AddImageSampler(descriptor_set, 0, 0, source.ImageView(), VK_NULL_HANDLE,
+        update_queue.AddImageSampler(descriptor_set, 0, 0, source.ImageView(), nearest_sampler,
                                      src_layout);
-        update_queue.AddImageSampler(descriptor_set, 1, 0, source.ImageView(), VK_NULL_HANDLE,
+        update_queue.AddImageSampler(descriptor_set, 1, 0, source.ImageView(), nearest_sampler,
                                      src_layout);
     }
     update_queue.AddStorageImage(descriptor_set, 2, dest.ImageView());
@@ -1161,7 +1162,8 @@ bool BlitHelper::DepthToBuffer(Surface& source, vk::Buffer buffer,
             },
         };
         cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eEarlyFragmentTests |
-                                   vk::PipelineStageFlagBits::eLateFragmentTests,
+                                   vk::PipelineStageFlagBits::eLateFragmentTests |
+                                   vk::PipelineStageFlagBits::eTransfer,
                                vk::PipelineStageFlagBits::eComputeShader,
                                vk::DependencyFlagBits::eByRegion, {}, {}, pre_barrier);
 

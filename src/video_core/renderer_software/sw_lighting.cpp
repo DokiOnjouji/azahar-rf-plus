@@ -43,8 +43,9 @@ std::pair<Common::Vec4<u8>, Common::Vec4<u8>> ComputeFragmentsColors(
 
     if (lighting.config0.bump_mode != LightingRegs::LightingBumpMode::None) {
         Common::Vec3f perturbation =
-            texture_color[lighting.config0.bump_selector].xyz().Cast<float>() / 127.5f -
-            Common::MakeVec(1.0f, 1.0f, 1.0f);
+            (texture_color[lighting.config0.bump_selector].xyz().Cast<float>() -
+             Common::MakeVec(128.0f, 128.0f, 128.0f)) /
+            128.0f;
         if (lighting.config0.bump_mode == LightingRegs::LightingBumpMode::NormalMap) {
             if (!lighting.config0.disable_bump_renorm) {
                 const f32 z_square = 1 - perturbation.xy().Length2();

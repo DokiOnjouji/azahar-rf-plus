@@ -401,7 +401,7 @@ void FragmentModule::AppendColorCombiner(Pica::TexturingRegs::TevStageConfig::Op
             return "min(color_results_1 + color_results_2, vec3(1.0)) * color_results_3";
         case Operation::Dot3_RGB:
         case Operation::Dot3_RGBA:
-            return "vec3(dot(color_results_1 - vec3(0.5), color_results_2 - vec3(0.5)) * 4.0)";
+            return "vec3(dot(color_results_1 - vec3(128.0 / 255.0), color_results_2 - vec3(128.0 / 255.0)) * (255.0 / 64.0))";
         default:
             LOG_CRITICAL(Render, "Unknown color combiner operation: {}", operation);
             return "vec3(0.0)";
@@ -430,6 +430,9 @@ void FragmentModule::AppendAlphaCombiner(Pica::TexturingRegs::TevStageConfig::Op
             return "fma(alpha_results_1, alpha_results_2, alpha_results_3)";
         case Operation::AddThenMultiply:
             return "min(alpha_results_1 + alpha_results_2, 1.0) * alpha_results_3";
+        case Operation::Dot3_RGB:
+        case Operation::Dot3_RGBA:
+            return "dot(color_results_1 - vec3(128.0 / 255.0), color_results_2 - vec3(128.0 / 255.0)) * (255.0 / 64.0)";
         default:
             LOG_CRITICAL(Render, "Unknown alpha combiner operation: {}", operation);
             return "0.0";
@@ -480,8 +483,12 @@ void FragmentModule::WriteTevStage(u32 index) {
         AppendColorCombiner(stage.color_op);
         out += ");\n";
 
-        if (stage.color_op == Pica::TexturingRegs::TevStageConfig::Operation::Dot3_RGBA) {
-            // result of Dot3_RGBA operation is also placed to the alpha component
+        if (stage.color_op == Pica::TexturingRegs::TevStageConfig::Operation::Dot3_RGBA ||
+            (stage.color_op == Pica::TexturingRegs::TevStageConfig::Operation::Dot3_RGB &&
+             (stage.alpha_op == Pica::TexturingRegs::TevStageConfig::Operation::Dot3_RGB ||
+              stage.alpha_op == Pica::TexturingRegs::TevStageConfig::Operation::Dot3_RGBA))) {
+            // Real PICA200 hardware outputs the RGB dot3 result to alpha both when color_op is
+            // Dot3_RGBA and when alpha_op itself is set to Dot3_RGB/Dot3_RGBA.
             out += fmt::format("float alpha_output_{0} = color_output_{0}[0];\n", index);
         } else {
             out += "alpha_results_1 = ";
@@ -532,7 +539,8 @@ void FragmentModule::WriteLighting() {
 
     // Compute fragment normals and tangents
     const auto perturbation = [&] {
-        return fmt::format("2.0 * (sampleTexUnit{}()).rgb - 1.0", lighting.bump_selector.Value());
+        return fmt::format("(255.0 / 128.0) * (sampleTexUnit{}()).rgb - 1.0",
+                           lighting.bump_selector.Value());
     };
 
     if (user.use_custom_normal) {
@@ -1127,7 +1135,7 @@ void FragmentModule::AppendProcTexCombineAndMap(ProcTexCombiner combiner, std::s
         case TexturingRegs::ProcTexCombiner::Max:
             return "max(u, v)";
         case TexturingRegs::ProcTexCombiner::RMax:
-            return "min(((u + v) * 0.5 + sqrt(u * u + v * v)) * 0.5, 1.0)";
+            return "(((u + v) * 0.5 + min(sqrt(u * u + v * v), 1.0)) * 0.5)";
         default:
             LOG_CRITICAL(HW_GPU, "Unknown combiner {}", combiner);
             return "0.0";

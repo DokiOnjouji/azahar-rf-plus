@@ -3,16 +3,15 @@
 // Refer to the misc/licenses/gplv2.txt file included.
 
 #version 450 core
-#extension GL_EXT_samplerless_texture_functions : require
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
-layout(set = 0, binding = 0) uniform highp texture2D depth;
+layout(set = 0, binding = 0) uniform highp sampler2D depth;
 #ifdef STENCIL_BYTES
 // The stencil, copied into a buffer a byte a texel (an image whose stencil is sampled could not
 // be compressed on every GPU)
-layout(set = 0, binding = 3) uniform lowp utextureBuffer stencil_bytes;
+layout(set = 0, binding = 3) uniform lowp usamplerBuffer stencil_bytes;
 #else
-layout(set = 0, binding = 1) uniform lowp utexture2D stencil;
+layout(set = 0, binding = 1) uniform lowp usampler2D stencil;
 #endif
 layout(set = 0, binding = 2, rgba8) uniform highp writeonly image2D color;
 
@@ -29,15 +28,17 @@ void main() {
     }
     ivec2 src_coord = src_offset + ivec2(gl_GlobalInvocationID.xy);
     ivec2 dst_coord = dst_offset + ivec2(gl_GlobalInvocationID.xy);
+    // Exact 24-bit integer conversion: round() avoids float32 ULP=1 overflow of 16777215.0 + 0.5 -> 16777216.0.
     highp uint depth_val =
-        uint(texelFetch(depth, src_coord, 0).x * (exp2(32.0) - 1.0));
+        min(uint(round(texelFetch(depth, src_coord, 0).x * 16777215.0)), 0x00FFFFFFu);
 #ifdef STENCIL_BYTES
     lowp uint stencil_val =
         texelFetch(stencil_bytes, stencil_at.x + src_coord.y * stencil_at.y + src_coord.x).x;
 #else
     lowp uint stencil_val = texelFetch(stencil, src_coord, 0).x;
 #endif
-    highp uvec4 components =
-        uvec4(stencil_val, (uvec3(depth_val) >> uvec3(24u, 16u, 8u)) & 0x000000FFu);
-    imageStore(color, dst_coord, vec4(components) / (exp2(8.0) - 1.0));
+    // Scalar shifts avoid Adreno compiler miscompilation of uvec3 >> uvec3(16u, 8u, 0u).
+    highp uvec4 components = uvec4(stencil_val, (depth_val >> 16u) & 0xFFu,
+                                   (depth_val >> 8u) & 0xFFu, depth_val & 0xFFu);
+    imageStore(color, dst_coord, vec4(components) / 255.0);
 }

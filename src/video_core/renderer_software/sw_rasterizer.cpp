@@ -761,9 +761,18 @@ Common::Vec4<u8> RasterizerSoftware::WriteTevConfig(
         const Common::Vec3<u8> color_output = ColorCombine(tev_stage.color_op, color_result);
 
         u8 alpha_output;
-        if (tev_stage.color_op == TexturingRegs::TevStageConfig::Operation::Dot3_RGBA) {
-            // result of Dot3_RGBA operation is also placed to the alpha component
+        if (tev_stage.color_op == TexturingRegs::TevStageConfig::Operation::Dot3_RGBA ||
+            (tev_stage.color_op == TexturingRegs::TevStageConfig::Operation::Dot3_RGB &&
+             (tev_stage.alpha_op == TexturingRegs::TevStageConfig::Operation::Dot3_RGB ||
+              tev_stage.alpha_op == TexturingRegs::TevStageConfig::Operation::Dot3_RGBA))) {
+            // Real PICA200 hardware outputs the RGB dot3 result to alpha both when color_op is
+            // Dot3_RGBA and when alpha_op itself is set to Dot3_RGB/Dot3_RGBA.
             alpha_output = color_output.x;
+        } else if (tev_stage.alpha_op == TexturingRegs::TevStageConfig::Operation::Dot3_RGB ||
+                   tev_stage.alpha_op == TexturingRegs::TevStageConfig::Operation::Dot3_RGBA) {
+            alpha_output = ColorCombine(TexturingRegs::TevStageConfig::Operation::Dot3_RGB,
+                                        color_result)
+                               .x;
         } else {
             // alpha combiner
             const std::array<u8, 3> alpha_result = {{
