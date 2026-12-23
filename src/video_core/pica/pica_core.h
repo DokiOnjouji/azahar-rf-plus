@@ -483,7 +483,7 @@ public:
             }
 
             f32 DiffToFloat() const {
-                const f32 diff = static_cast<f32>(difference) / 2047.f;
+                const f32 diff = static_cast<f32>(difference) / 2048.f;
                 return neg_difference ? -diff : diff;
             }
 
@@ -520,7 +520,7 @@ public:
             }
 
             f32 DiffToFloat() const {
-                return static_cast<f32>(difference) / 2047.0f;
+                return static_cast<f32>(difference) / 2048.0f;
             }
         };
 

@@ -15,6 +15,7 @@
 #include <catch2/generators/catch_generators.hpp>
 #include <fmt/format.h>
 #include <nihstro/inline_assembly.h>
+#include "video_core/pica/pica_core.h"
 #include "video_core/pica/regs_internal.h"
 #include "video_core/pica/shader_setup.h"
 #include "video_core/pica/shader_unit.h"
@@ -1100,6 +1101,52 @@ TEST_CASE("PICA200 fragment shader accuracy: Dot3 alpha, 128-centered bump, Proc
         REQUIRE(glsl.find("min(sqrt(u * u + v * v), 1.0)") != std::string::npos);
 #ifdef ENABLE_VULKAN
         const auto spv = SPIRV::GenerateFragmentShader(cfg, profile, false);
+        REQUIRE(spv.size() > 5);
+        REQUIRE(spv[0] == 0x07230203u);
+#endif
+    }
+
+    // 4. Primary color & fog blend truncate to 8-bit (matching PICA200 hardware)
+    {
+        Pica::RegsInternal regs{};
+        regs.lighting.disable.Assign(1);
+        regs.texturing.fog_mode.Assign(Pica::TexturingRegs::FogMode::Fog);
+        FSConfig cfg{regs};
+        const std::string glsl = GLSL::GenerateFragmentShader(cfg, user, profile);
+        REQUIRE(glsl.find("floor(primary_color * 255.0 + 1e-4) * (1.0 / 255.0)") !=
+                std::string::npos);
+        REQUIRE(glsl.find("floor(mix(fog_color.rgb, combiner_output.rgb, fog_factor) * 255.0 + "
+                          "1e-4) * (1.0 / 255.0)") != std::string::npos);
+#ifdef ENABLE_VULKAN
+        const auto spv = SPIRV::GenerateFragmentShader(cfg, profile, false);
+        REQUIRE(spv.size() > 5);
+        REQUIRE(spv[0] == 0x07230203u);
+#endif
+    }
+
+    // 5. Fixed-point 0.0.11 / 1.1.11 LUT diff entries use divisor 2048.0f
+    {
+        Pica::PicaCore::Lighting::LutEntry light_entry{};
+        light_entry.difference.Assign(1024);
+        light_entry.neg_difference.Assign(0);
+        REQUIRE(light_entry.DiffToFloat() == Catch::Approx(0.5f));
+        light_entry.neg_difference.Assign(1);
+        REQUIRE(light_entry.DiffToFloat() == Catch::Approx(-0.5f));
+
+        Pica::PicaCore::Fog::LutEntry fog_entry{};
+        fog_entry.difference.Assign(1024);
+        REQUIRE(fog_entry.DiffToFloat() == Catch::Approx(0.5f));
+        fog_entry.difference.Assign(-1024);
+        REQUIRE(fog_entry.DiffToFloat() == Catch::Approx(-0.5f));
+    }
+
+    // 6. Vertex shader quantizes primary_color with min(floor(abs(c) * 256), 255) / 255
+    {
+        const std::string glsl = GLSL::GenerateTrivialVertexShader(true, true, false, false);
+        REQUIRE(glsl.find("min(floor(abs(vert_color) * 256.0), vec4(255.0)) * (1.0 / 255.0)") !=
+                std::string::npos);
+#ifdef ENABLE_VULKAN
+        const auto spv = SPIRV::GenerateTrivialVertexShader(true, false, false);
         REQUIRE(spv.size() > 5);
         REQUIRE(spv[0] == 0x07230203u);
 #endif

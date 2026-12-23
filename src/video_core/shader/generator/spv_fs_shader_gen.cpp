@@ -43,9 +43,15 @@ void FragmentModule::Generate() {
     AddLabel(OpLabel());
 
     legacy_rounding = false;
-    relaxed = half_combiners;
-    rounded_primary_color = Byteround(OpLoad(vec_ids.Get(4), primary_color_id), 4);
-    relaxed = false;
+    // Real PICA200 truncates interpolated primary_color to 8-bit in FP32 before TEV stages.
+    const Id raw_primary_color{OpLoad(vec_ids.Get(4), primary_color_id)};
+    const Id primary_u8{OpFloor(
+        vec_ids.Get(4),
+        OpFAdd(vec_ids.Get(4),
+               OpVectorTimesScalar(vec_ids.Get(4), raw_primary_color, ConstF32(255.f)),
+               ConstF32(1e-4f, 1e-4f, 1e-4f, 1e-4f)))};
+    rounded_primary_color =
+        Snapped(OpVectorTimesScalar(vec_ids.Get(4), primary_u8, ConstF32(1.f / 255.f)));
     // Without lighting both of its colours stay this zero, which the combiner stages that
     // take them then know
     primary_fragment_color = Note(ConstF32(0.f, 0.f, 0.f, 0.f), KnownZero | KnownRounded);
@@ -221,16 +227,20 @@ void FragmentModule::WriteFog() {
     Id fog_factor{OpFma(f32_id, fog_f, fog_lut_g, fog_lut_r)};
     fog_factor = OpFClamp(f32_id, fog_factor, ConstF32(0.f), ConstF32(1.f));
 
-    // Blend the fog
-    relaxed = half_combiners;
+    // Blend the fog and truncate to 8-bit (matching PICA200 hardware and SW rasterizer).
     const Id tex_env_rgb{
         OpVectorShuffle(vec_ids.Get(3), combiner_output, combiner_output, 0, 1, 2)};
     const Id fog_color{GetShaderDataMember(vec_ids.Get(3), ConstS32(19))};
     const Id fog_factor_rgb{
         OpCompositeConstruct(vec_ids.Get(3), fog_factor, fog_factor, fog_factor)};
-    const Id fog_result{OpFMix(vec_ids.Get(3), fog_color, tex_env_rgb, fog_factor_rgb)};
-    combiner_output = OpVectorShuffle(vec_ids.Get(4), fog_result, combiner_output, 0, 1, 2, 6);
-    relaxed = false;
+    const Id fog_mixed{OpFMix(vec_ids.Get(3), fog_color, tex_env_rgb, fog_factor_rgb)};
+    const Id fog_u8{OpFloor(
+        vec_ids.Get(3),
+        OpFAdd(vec_ids.Get(3), OpVectorTimesScalar(vec_ids.Get(3), fog_mixed, ConstF32(255.f)),
+               ConstF32(1e-4f, 1e-4f, 1e-4f)))};
+    const Id fog_result{OpVectorTimesScalar(vec_ids.Get(3), fog_u8, ConstF32(1.f / 255.f))};
+    combiner_output =
+        Snapped(OpVectorShuffle(vec_ids.Get(4), fog_result, combiner_output, 0, 1, 2, 6));
 }
 
 void FragmentModule::WriteGas() {

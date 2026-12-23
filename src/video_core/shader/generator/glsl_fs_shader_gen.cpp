@@ -134,7 +134,7 @@ std::string FragmentModule::Generate() {
     // This maintains the PICA's 8 bits of precision
     out += R"(
 void main() {
-vec4 rounded_primary_color = byteround(primary_color);
+vec4 rounded_primary_color = floor(primary_color * 255.0 + 1e-4) * (1.0 / 255.0);
 vec4 primary_fragment_color = vec4(0.0);
 vec4 secondary_fragment_color = vec4(0.0);
 )";
@@ -934,8 +934,9 @@ void FragmentModule::WriteFog() {
            "float fog_factor = fog_lut_entry.r + fog_lut_entry.g * fog_f;\n"
            "fog_factor = clamp(fog_factor, 0.0, 1.0);\n";
 
-    // Blend the fog
-    out += "combiner_output.rgb = mix(fog_color.rgb, combiner_output.rgb, fog_factor);\n";
+    // Blend the fog and truncate to 8-bit (matching PICA200 hardware)
+    out += "combiner_output.rgb = floor(mix(fog_color.rgb, combiner_output.rgb, fog_factor) * "
+           "255.0 + 1e-4) * (1.0 / 255.0);\n";
 }
 
 void FragmentModule::WriteGas() {

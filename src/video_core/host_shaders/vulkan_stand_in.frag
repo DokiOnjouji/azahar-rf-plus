@@ -1026,7 +1026,7 @@ void main() {
     }
 #endif
     Put(VALUE_TEXTURE_3, value);
-    value = byteround(primary_color);
+    value = floor(primary_color * 255.0 + 1e-4) * (1.0 / 255.0);
     Put(VALUE_PRIMARY_COLOR, value);
     value = vec4(0.0);
     Put(VALUE_BUFFER, value);
@@ -1111,7 +1111,10 @@ void main() {
         float fog_f = fog_index - fog_i;
         vec2 fog_lut_entry = texelFetch(texture_buffer_lut_lf, int(fog_i) + fog_lut_offset).rg;
         float fog_factor = clamp(fma(fog_f, fog_lut_entry.g, fog_lut_entry.r), 0.0, 1.0);
-        combiner_output.rgb = mix(fog_color.rgb, combiner_output.rgb, vec3(fog_factor));
+        combiner_output.rgb =
+            floor(mix(vec3(fog_color.rgb), vec3(combiner_output.rgb), vec3(fog_factor)) * 255.0 +
+                  1e-4) *
+            (1.0 / 255.0);
     }
 
 #if SHADOW_TARGET

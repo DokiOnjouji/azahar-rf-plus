@@ -87,7 +87,8 @@ struct PicaGSConfigState {
     std::array<SemanticMap, 24> GetSemanticMaps() const;
 
     static consteval u64 StructHash() {
-        constexpr u64 STRUCT_VERSION = 0;
+        // v1: PICA200 8-bit vertex color quantization min(floor(abs(c) * 256), 255) / 255.
+        constexpr u64 STRUCT_VERSION = 1;
 
         using T = PicaGSConfigState;
         return Common::HashCombine(STRUCT_VERSION,
@@ -139,7 +140,8 @@ struct PicaVSConfigState {
     PicaGSConfigState gs_state;
 
     static consteval u64 StructHash() {
-        constexpr u64 STRUCT_VERSION = 0;
+        // v1: PICA200 8-bit vertex color quantization min(floor(abs(c) * 256), 255) / 255.
+        constexpr u64 STRUCT_VERSION = 1;
 
         using T = PicaVSConfigState;
         return Common::HashCombine(STRUCT_VERSION,

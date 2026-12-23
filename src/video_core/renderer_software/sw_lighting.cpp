@@ -130,7 +130,7 @@ std::pair<Common::Vec4<u8>, Common::Vec4<u8>> ComputeFragmentsColors(
             case LightingRegs::LightingLutInput::SP: {
                 Common::Vec3<s32> spot_dir{light_config.spot_x.Value(), light_config.spot_y.Value(),
                                            light_config.spot_z.Value()};
-                result = Common::Dot(light_vector, spot_dir.Cast<float>() / 2047.0f);
+                result = Common::Dot(light_vector, spot_dir.Cast<float>() / 2048.0f);
                 break;
             }
             case LightingRegs::LightingLutInput::CP:

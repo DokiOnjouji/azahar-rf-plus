@@ -215,7 +215,7 @@ std::string GenerateTrivialVertexShader(bool use_clip_planes, bool separable_sha
 
     out += R"(
 void main() {
-    primary_color = vert_color;
+    primary_color = min(floor(abs(vert_color) * 256.0), vec4(255.0)) * (1.0 / 255.0);
     texcoord0 = vert_texcoord0;
     texcoord1 = vert_texcoord1;
     texcoord2 = vert_texcoord2;
@@ -381,7 +381,7 @@ std::string GenerateVertexShader(const ShaderSetup& setup, const PicaVSConfig& c
                semantic(VSOutputAttributes::COLOR_G) + ", " +
                semantic(VSOutputAttributes::COLOR_B) + ", " +
                semantic(VSOutputAttributes::COLOR_A) + ");\n";
-        out += "    primary_color = min(abs(vtx_color), vec4(1.0));\n\n";
+        out += "    primary_color = min(floor(abs(vtx_color) * 256.0), vec4(255.0)) * (1.0 / 255.0);\n\n";
 
         out += "    texcoord0 = vec2(" + semantic(VSOutputAttributes::TEXCOORD0_U) + ", " +
                semantic(VSOutputAttributes::TEXCOORD0_V) + ");\n";
@@ -485,7 +485,7 @@ struct Vertex {
     out += "    vec4 vtx_color = vec4(" + semantic(VSOutputAttributes::COLOR_R) + ", " +
            semantic(VSOutputAttributes::COLOR_G) + ", " + semantic(VSOutputAttributes::COLOR_B) +
            ", " + semantic(VSOutputAttributes::COLOR_A) + ");\n";
-    out += "    primary_color = min(abs(vtx_color), vec4(1.0));\n\n";
+    out += "    primary_color = min(floor(abs(vtx_color) * 256.0), vec4(255.0)) * (1.0 / 255.0);\n\n";
 
     out += "    texcoord0 = vec2(" + semantic(VSOutputAttributes::TEXCOORD0_U) + ", " +
            semantic(VSOutputAttributes::TEXCOORD0_V) + ");\n";

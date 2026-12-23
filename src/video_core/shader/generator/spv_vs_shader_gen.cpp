@@ -1958,8 +1958,14 @@ private:
                 vec4_id, semantic(VSOutputAttributes::COLOR_R),
                 semantic(VSOutputAttributes::COLOR_G), semantic(VSOutputAttributes::COLOR_B),
                 semantic(VSOutputAttributes::COLOR_A));
+            // Real PICA200 quantizes vertex output color to 8-bit via min(floor(abs(c) * 256), 255).
+            const Id color_u8 = OpFMin(
+                vec4_id,
+                OpFloor(vec4_id,
+                        OpVectorTimesScalar(vec4_id, OpFAbs(vec4_id, vtx_color), ConstF32(256.f))),
+                ConstVec4(255.f, 255.f, 255.f, 255.f));
             OpStore(out_primary_color_id,
-                    OpFMin(vec4_id, OpFAbs(vec4_id, vtx_color), ConstVec4(1.f, 1.f, 1.f, 1.f)));
+                    OpVectorTimesScalar(vec4_id, color_u8, ConstF32(1.f / 255.f)));
 
             OpStore(out_texcoord0_id,
                     OpCompositeConstruct(vec2_id, semantic(VSOutputAttributes::TEXCOORD0_U),
@@ -2398,7 +2404,14 @@ public:
             OpFunction(void_id, spv::FunctionControlMask::MaskNone, TypeFunction(void_id));
         AddLabel(OpLabel());
 
-        OpStore(out_primary_color_id, OpLoad(vec4_id, in_color));
+        const Id in_color_val = OpLoad(vec4_id, in_color);
+        const Id color_u8 = OpFMin(
+            vec4_id,
+            OpFloor(vec4_id,
+                    OpVectorTimesScalar(vec4_id, OpFAbs(vec4_id, in_color_val), ConstF32(256.f))),
+            ConstVec4(255.f, 255.f, 255.f, 255.f));
+        OpStore(out_primary_color_id,
+                OpVectorTimesScalar(vec4_id, color_u8, ConstF32(1.f / 255.f)));
         OpStore(out_texcoord0_id, OpLoad(vec2_id, in_tc0));
         OpStore(out_texcoord1_id, OpLoad(vec2_id, in_tc1));
         OpStore(out_texcoord2_id, OpLoad(vec2_id, in_tc2));
@@ -2501,8 +2514,13 @@ public:
                 semantic(vtx, VSOutputAttributes::COLOR_G),
                 semantic(vtx, VSOutputAttributes::COLOR_B),
                 semantic(vtx, VSOutputAttributes::COLOR_A));
+            const Id color_u8 = OpFMin(
+                vec4_id,
+                OpFloor(vec4_id,
+                        OpVectorTimesScalar(vec4_id, OpFAbs(vec4_id, vtx_color), ConstF32(256.f))),
+                ConstVec4(255.f, 255.f, 255.f, 255.f));
             OpStore(out_primary_color_id,
-                    OpFMin(vec4_id, OpFAbs(vec4_id, vtx_color), ConstVec4(1.f, 1.f, 1.f, 1.f)));
+                    OpVectorTimesScalar(vec4_id, color_u8, ConstF32(1.f / 255.f)));
 
             OpStore(out_texcoord0_id,
                     OpCompositeConstruct(vec2_id, semantic(vtx, VSOutputAttributes::TEXCOORD0_U),

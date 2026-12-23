@@ -361,8 +361,9 @@ void RasterizerAccelerated::SyncDrawUniforms() {
         }
         fs_data.light_src[light_index].position = position;
         fs_data.light_src[light_index].position_length = position_length;
+        // GPUREG_LIGHTi_SPOTDIR is signed 13-bit 1.1.11 fixed-point (11 fractional bits -> /2048).
         fs_data.light_src[light_index].spot_direction = {
-            light.spot_x / 2047.0f, light.spot_y / 2047.0f, light.spot_z / 2047.0f};
+            light.spot_x / 2048.0f, light.spot_y / 2048.0f, light.spot_z / 2048.0f};
         fs_data.light_src[light_index].dist_atten_bias =
             Pica::f20::FromRaw(light.dist_atten_bias).ToFloat32();
         fs_data.light_src[light_index].dist_atten_scale =
