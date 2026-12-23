@@ -1151,6 +1151,34 @@ TEST_CASE("PICA200 fragment shader accuracy: Dot3 alpha, 128-centered bump, Proc
         REQUIRE(spv[0] == 0x07230203u);
 #endif
     }
+
+    // 7. Non-indexed DrawArrays streams sequentially by mapped attribute byte sum, while indexed
+    //    DrawElements uses loader.byte_count.
+    {
+        Pica::PipelineRegs pipeline{};
+        auto& va = pipeline.vertex_attributes;
+        // Attribute 0: 3 x BYTE (3 bytes), loader declares byte_count=4 with no padding nibble.
+        va.format0.Assign(Pica::PipelineRegs::VertexAttributeFormat::BYTE);
+        va.size0.Assign(2); // 3 components (size field is count - 1)
+        va.attribute_loaders[0].byte_count.Assign(4);
+        va.attribute_loaders[0].component_count.Assign(1);
+        va.attribute_loaders[0].comp0.Assign(0);
+        REQUIRE(va.GetLoaderStride(0, false) == 3u);
+        REQUIRE(va.GetLoaderStride(0, true) == 4u);
+
+        // Attribute 0: 3 x SHORT (6 bytes), loader declares byte_count=8 with no padding nibble.
+        va.format0.Assign(Pica::PipelineRegs::VertexAttributeFormat::SHORT);
+        va.attribute_loaders[0].byte_count.Assign(8);
+        REQUIRE(va.GetLoaderStride(0, false) == 6u);
+        REQUIRE(va.GetLoaderStride(0, true) == 8u);
+
+        // With explicit 0xC (4-byte) padding nibble after 3 x SHORT: AlignUp(6, 4) + 4 = 12 bytes.
+        va.attribute_loaders[0].component_count.Assign(2);
+        va.attribute_loaders[0].comp1.Assign(12);
+        va.attribute_loaders[0].byte_count.Assign(12);
+        REQUIRE(va.GetLoaderStride(0, false) == 12u);
+        REQUIRE(va.GetLoaderStride(0, true) == 12u);
+    }
 }
 
 #endif // CITRA_ARCH(x86_64) || CITRA_ARCH(arm64)

@@ -146,18 +146,21 @@ RasterizerAccelerated::VertexArrayInfo RasterizerAccelerated::AnalyzeVertexArray
         vertex_max = regs.pipeline.vertex_offset + regs.pipeline.num_vertices - 1;
     }
 
-    return MakeVertexArrayInfo(vertex_min, vertex_max, stride_alignment);
+    return MakeVertexArrayInfo(vertex_min, vertex_max, stride_alignment, is_indexed);
 }
 
 RasterizerAccelerated::VertexArrayInfo RasterizerAccelerated::MakeVertexArrayInfo(
-    u32 vertex_min, u32 vertex_max, u32 stride_alignment) const {
+    u32 vertex_min, u32 vertex_max, u32 stride_alignment, bool is_indexed) const {
+    const auto& vertex_attributes = regs.pipeline.vertex_attributes;
     const u32 vertex_num = vertex_max - vertex_min + 1;
     u32 vs_input_size = 0;
-    for (const auto& loader : regs.pipeline.vertex_attributes.attribute_loaders) {
-        if (loader.component_count != 0) {
-            const u32 aligned_stride =
-                Common::AlignUp(static_cast<u32>(loader.byte_count), stride_alignment);
-            vs_input_size += Common::AlignUp(aligned_stride * vertex_num, 4);
+    for (std::size_t i = 0; i < std::size(vertex_attributes.attribute_loaders); ++i) {
+        const auto& loader = vertex_attributes.attribute_loaders[i];
+        if (loader.component_count != 0 && loader.byte_count != 0) {
+            const u32 stride = vertex_attributes.GetLoaderStride(i, is_indexed);
+            const u32 aligned_stride = Common::AlignUp(stride, stride_alignment);
+            const u32 tail_pad = (stride % 4 != 0) ? 4u : 0u;
+            vs_input_size += Common::AlignUp(aligned_stride * vertex_num + tail_pad, 4);
         }
     }
 

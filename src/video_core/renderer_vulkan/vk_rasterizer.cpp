@@ -405,7 +405,7 @@ void RasterizerVulkan::SyncDrawState() {
     pipeline_info.state.depth_stencil.depth_write_enable.Assign(write_enable);
 }
 
-void RasterizerVulkan::SetupVertexArray() {
+void RasterizerVulkan::SetupVertexArray(bool is_indexed) {
     const auto [vs_input_index_min, vs_input_index_max, vs_input_size] = vertex_info;
     auto [array_ptr, array_offset, invalidate] = stream_buffer.Map(vs_input_size, 16);
 
@@ -469,10 +469,15 @@ void RasterizerVulkan::SetupVertexArray() {
             offset += vertex_attributes.GetStride(attribute_index);
         }
 
+        // Real PICA200 streams DrawArrays sequentially at the mapped attribute byte sum,
+        // ignoring trailing loader.byte_count slack, while DrawElements steps by byte_count.
+        const u32 stride =
+            (!is_indexed && offset > 0) ? offset : static_cast<u32>(loader.byte_count);
+
         const PAddr data_addr =
-            base_address + loader.data_offset + (vs_input_index_min * loader.byte_count);
+            base_address + loader.data_offset + (vs_input_index_min * stride);
         const u32 vertex_num = vs_input_index_max - vs_input_index_min + 1;
-        u32 data_size = loader.byte_count * vertex_num;
+        const u32 data_size = stride * vertex_num;
         memory.NoteGpuReference(data_addr, data_size, Memory::GpuReference::VertexData);
         res_cache.FlushRegion(data_addr, data_size);
 
@@ -488,18 +493,18 @@ void RasterizerVulkan::SetupVertexArray() {
         binding.binding.Assign(layout.binding_count);
         binding.fixed.Assign(0);
         // Will be adjusted on pipeline build, to keep the info transferable.
-        binding.byte_count.Assign(loader.byte_count);
+        binding.byte_count.Assign(stride);
 
         // Align stride up if required by Vulkan implementation.
-        const u32 aligned_stride =
-            Common::AlignUp(static_cast<u32>(loader.byte_count), stride_alignment);
+        const u32 aligned_stride = Common::AlignUp(stride, stride_alignment);
+        const u32 tail_pad = (stride % 4 != 0) ? 4u : 0u;
 
         if (src_ptr == nullptr) {
             // Memory the game has not mapped (an array set up from stale state): zeros, not a
             // read through a null pointer
-            std::memset(dst_ptr, 0, aligned_stride * vertex_num);
+            std::memset(dst_ptr, 0, aligned_stride * vertex_num + tail_pad);
             binding_offsets[layout.binding_count++] = static_cast<u32>(array_offset + buffer_offset);
-            buffer_offset += Common::AlignUp(aligned_stride * vertex_num, 4);
+            buffer_offset += Common::AlignUp(aligned_stride * vertex_num + tail_pad, 4);
             continue;
         }
 
@@ -508,7 +513,7 @@ void RasterizerVulkan::SetupVertexArray() {
         // address the copy below would not put it at either: one that is no multiple of four,
         // which a device may refuse for an attribute of that size.
         std::optional<u32> in_place;
-        if (aligned_stride == loader.byte_count) {
+        if (aligned_stride == stride && stride % 4 == 0) {
             in_place = guest_memory.Offset(src_ptr, data_size);
             // And only what the game leaves alone: the GPU reads it later than now
             if (in_place && (*in_place % 4 != 0 || !MayReadInPlace(data_addr, data_size))) {
@@ -525,18 +530,20 @@ void RasterizerVulkan::SetupVertexArray() {
             continue;
         }
 
-        if (aligned_stride == loader.byte_count) {
+        if (aligned_stride == stride) {
             std::memcpy(dst_ptr, src_ptr, data_size);
         } else {
             for (std::size_t vertex = 0; vertex < vertex_num; vertex++) {
-                std::memcpy(dst_ptr + vertex * aligned_stride, src_ptr + vertex * loader.byte_count,
-                            loader.byte_count);
+                std::memcpy(dst_ptr + vertex * aligned_stride, src_ptr + vertex * stride, stride);
             }
+        }
+        if (tail_pad != 0) {
+            std::memset(dst_ptr + aligned_stride * vertex_num, 0, tail_pad);
         }
 
         // Keep track of the binding offsets so we can bind the vertex buffer later
         binding_offsets[layout.binding_count++] = static_cast<u32>(array_offset + buffer_offset);
-        buffer_offset += Common::AlignUp(aligned_stride * vertex_num, 4);
+        buffer_offset += Common::AlignUp(aligned_stride * vertex_num + tail_pad, 4);
     }
 
     stream_buffer.Commit(buffer_offset);
@@ -805,7 +812,7 @@ bool RasterizerVulkan::AccelerateDrawBatch(bool is_indexed, const VideoCore::Dra
         res_cache.FlushRegion(index_addr, index_size);
         if (site->index_generation == in_place_data.Generation()) {
             vertex_info = MakeVertexArrayInfo(site->index_min, site->index_max,
-                                              instance.GetMinVertexStrideAlignment());
+                                              instance.GetMinVertexStrideAlignment(), true);
             scan = false;
         }
     }
@@ -825,7 +832,7 @@ bool RasterizerVulkan::AccelerateDrawBatch(bool is_indexed, const VideoCore::Dra
         site_matches = false;
         return true;
     }
-    SetupVertexArray();
+    SetupVertexArray(is_indexed);
 
     if (!SetupVertexShader() || !SetupGeometryShader()) {
         site = nullptr;

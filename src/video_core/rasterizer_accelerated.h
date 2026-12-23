@@ -69,7 +69,8 @@ protected:
     VertexArrayInfo AnalyzeVertexArray(bool is_indexed, u32 stride_alignment = 1);
 
     /// What AnalyzeVertexArray gives for a draw whose lowest and highest vertex are known
-    VertexArrayInfo MakeVertexArrayInfo(u32 vertex_min, u32 vertex_max, u32 stride_alignment) const;
+    VertexArrayInfo MakeVertexArrayInfo(u32 vertex_min, u32 vertex_max, u32 stride_alignment,
+                                        bool is_indexed = true) const;
 
     /**
      * A hash of all the registers that shape a draw, as they are now: two draws with the same

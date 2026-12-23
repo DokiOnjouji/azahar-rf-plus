@@ -369,7 +369,8 @@ void RasterizerOpenGL::SyncDrawState() {
 }
 
 void RasterizerOpenGL::SetupVertexArray(u8* array_ptr, GLintptr buffer_offset,
-                                        GLuint vs_input_index_min, GLuint vs_input_index_max) {
+                                        GLuint vs_input_index_min, GLuint vs_input_index_max,
+                                        bool is_indexed) {
     MICROPROFILE_SCOPE(OpenGL_VAO);
     const auto& vertex_attributes = regs.pipeline.vertex_attributes;
     PAddr base_address = vertex_attributes.GetPhysicalBaseAddress();
@@ -380,11 +381,14 @@ void RasterizerOpenGL::SetupVertexArray(u8* array_ptr, GLintptr buffer_offset,
 
     std::array<bool, 16> enable_attributes{};
 
-    for (const auto& loader : vertex_attributes.attribute_loaders) {
+    for (std::size_t loader_index = 0; loader_index < std::size(vertex_attributes.attribute_loaders);
+         ++loader_index) {
+        const auto& loader = vertex_attributes.attribute_loaders[loader_index];
         if (loader.component_count == 0 || loader.byte_count == 0) {
             continue;
         }
 
+        const u32 effective_stride = vertex_attributes.GetLoaderStride(loader_index, is_indexed);
         u32 offset = 0;
         for (u32 comp = 0; comp < loader.component_count && comp < 12; ++comp) {
             u32 attribute_index = loader.GetComponent(comp);
@@ -396,7 +400,7 @@ void RasterizerOpenGL::SetupVertexArray(u8* array_ptr, GLintptr buffer_offset,
                     u32 input_reg = regs.vs.GetRegisterForAttribute(attribute_index);
                     GLint size = vertex_attributes.GetNumElements(attribute_index);
                     GLenum type = MakeAttributeType(vertex_attributes.GetFormat(attribute_index));
-                    GLsizei stride = loader.byte_count;
+                    GLsizei stride = effective_stride;
                     glVertexAttribPointer(input_reg, size, type, GL_FALSE, stride,
                                           reinterpret_cast<GLvoid*>(buffer_offset + offset));
                     enable_attributes[input_reg] = true;
@@ -412,16 +416,21 @@ void RasterizerOpenGL::SetupVertexArray(u8* array_ptr, GLintptr buffer_offset,
         }
 
         const PAddr data_addr =
-            base_address + loader.data_offset + (vs_input_index_min * loader.byte_count);
+            base_address + loader.data_offset + (vs_input_index_min * effective_stride);
 
         const u32 vertex_num = vs_input_index_max - vs_input_index_min + 1;
-        const u32 data_size = loader.byte_count * vertex_num;
+        const u32 data_size = effective_stride * vertex_num;
+        const u32 tail_pad = (effective_stride % 4 != 0) ? 4u : 0u;
+        const u32 step_size = Common::AlignUp(data_size + tail_pad, 4);
 
         res_cache.FlushRegion(data_addr, data_size);
         std::memcpy(array_ptr, memory.GetPhysicalPointer(data_addr), data_size);
+        if (step_size > data_size) {
+            std::memset(array_ptr + data_size, 0, step_size - data_size);
+        }
 
-        array_ptr += data_size;
-        buffer_offset += data_size;
+        array_ptr += step_size;
+        buffer_offset += step_size;
     }
 
     for (std::size_t i = 0; i < enable_attributes.size(); ++i) {
@@ -514,7 +523,7 @@ bool RasterizerOpenGL::AccelerateDrawBatchInternal(bool is_indexed) {
     std::tie(buffer_ptr, buffer_offset, std::ignore) =
         vertex_buffer.Map(vertex_array_info.vs_input_size, 4);
     SetupVertexArray(buffer_ptr, buffer_offset, vertex_array_info.vs_input_index_min,
-                     vertex_array_info.vs_input_index_max);
+                     vertex_array_info.vs_input_index_max, is_indexed);
     vertex_buffer.Unmap(vertex_array_info.vs_input_size);
 
     curr_shader_manager->ApplyTo(state, accurate_mul);
