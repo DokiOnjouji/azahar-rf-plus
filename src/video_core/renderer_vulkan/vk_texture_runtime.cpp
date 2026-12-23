@@ -28,6 +28,7 @@
 #include "common/microprofile.h"
 #include "common/scope_exit.h"
 #include "common/trace_markers.h"
+#include "core/memory.h"
 #include "video_core/custom_textures/material.h"
 #include "video_core/frame_state_dump.h"
 #include "video_core/rasterizer_cache/texture_codec.h"
@@ -467,10 +468,11 @@ void Handle::Destroy() {
     allocation = VK_NULL_HANDLE;
 }
 
-TextureRuntime::TextureRuntime(const Instance& instance, Scheduler& scheduler,
-                               RenderManager& renderpass_cache, DescriptorUpdateQueue& update_queue,
-                               u32 num_swapchain_images_)
-    : instance{instance}, scheduler{scheduler}, renderpass_cache{renderpass_cache},
+TextureRuntime::TextureRuntime(Memory::MemorySystem& memory_, const Instance& instance,
+                               Scheduler& scheduler, RenderManager& renderpass_cache,
+                               DescriptorUpdateQueue& update_queue, u32 num_swapchain_images_)
+    : memory{memory_}, instance{instance}, scheduler{scheduler},
+      renderpass_cache{renderpass_cache},
       blit_helper{instance, scheduler, renderpass_cache, update_queue},
       upload_buffer{instance, scheduler, vk::BufferUsageFlagBits::eTransferSrc,
                     instance.GetMemoryBudget().upload_buffer_bytes, BufferType::Upload},
@@ -1669,7 +1671,11 @@ void TextureRuntime::BlitAveraged(Surface& source, Surface& dest,
     const u32 detail_height = blit.detail_height != 0 ? blit.detail_height : height;
     if (width <= detail_width && height <= detail_height) {
         // That is no more than the detail asked for (the console's own scale, or no detail
-        // named): the one halving is all there is to do
+        // named): use the exact truncating PICA200 box-filter & narrow-format shader when it
+        // applies, otherwise fall back to a linear hardware blit.
+        if (blit_helper.BlitDisplayTransferAveraged(source, dest, blit)) {
+            return;
+        }
         step(source.Image(), source.AccessFlags(), blit.src_level, blit.src_rect, dest.Image(),
              dest.AccessFlags(), blit.dst_level, blit.dst_rect);
         return;
@@ -2144,12 +2150,25 @@ Surface::Surface(TextureRuntime& runtime_, const VideoCore::SurfaceParams& param
 
     // An ETC1 texture at the console's size keeps its blocks for the GPU to decode. Not a cube
     // (its faces are copied in as they are, the other way up to the cube's own) and not one that
-    // is enlarged or filtered (a filter writes pixels).
+    // is enlarged or filtered (a filter writes pixels). If any block uses differential mode with
+    // 5-bit mod-32 channel wrap, decode on CPU instead so we preserve full 5-bit PICA200 precision
+    // (hardware ETC2 would reinterpret overflowing diff blocks as T/H/Planar mode, and transcoding
+    // to 4-bit individual mode loses 1 bit).
     if (pixel_format == VideoCore::PixelFormat::ETC1 && runtime.EtcBlockTraits() &&
         texture_type == VideoCore::TextureType::Texture2D && !IsScaled() && sample_count == 1 &&
         False(flags & VideoCore::SurfaceFlagBits::ShadowSource)) {
-        traits = *runtime.EtcBlockTraits();
-        keeps_etc_blocks = true;
+        bool has_overflowing_etc1 = false;
+        const u32 check_size = end > addr ? (end - addr) : 0u;
+        if (check_size > 0 && runtime.GetMemory().PhysicalBytesFrom(addr) >= check_size) {
+            if (const u8* guest_ptr = runtime.GetMemory().GpuRead(addr, check_size)) {
+                has_overflowing_etc1 =
+                    VideoCore::HasOverflowingETC1Block(std::span<const u8>{guest_ptr, check_size});
+            }
+        }
+        if (!has_overflowing_etc1) {
+            traits = *runtime.EtcBlockTraits();
+            keeps_etc_blocks = true;
+        }
     }
 
     // A shadow map is read through an R32 view and written as a storage image. An image

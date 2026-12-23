@@ -77,7 +77,7 @@ RasterizerVulkan::RasterizerVulkan(Memory::MemorySystem& memory, Pica::PicaCore&
     : RasterizerAccelerated{memory, pica}, instance{instance}, scheduler{scheduler},
       renderpass_cache{renderpass_cache}, update_queue{update_queue_},
       pipeline_cache{instance, scheduler, renderpass_cache, update_queue},
-      runtime{instance, scheduler, renderpass_cache, update_queue, image_count},
+      runtime{memory, instance, scheduler, renderpass_cache, update_queue, image_count},
       res_cache{memory, custom_tex_manager, runtime, regs, renderer},
       stream_buffer{instance, scheduler, BUFFER_USAGE,
                     instance.GetMemoryBudget().stream_buffer_bytes},

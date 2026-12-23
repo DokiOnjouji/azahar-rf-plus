@@ -137,6 +137,14 @@ void DecodeTexture(const SurfaceParams& surface_info, PAddr start_addr, PAddr en
                    std::span<u8> source, std::span<u8> dest, bool convert = false);
 
 /**
+ * Returns true if any 8-byte ETC1 block in `source` uses differential mode (diff=1) whose
+ * 5-bit base + signed 3-bit delta overflows [0, 31] on any RGB channel. Real PICA200 wraps
+ * these modulo 32 with full 5-bit precision, whereas Vulkan ETC2 hardware treats them as
+ * ETC2 T/H/Planar modes.
+ */
+[[nodiscard]] bool HasOverflowingETC1Block(std::span<const u8> source) noexcept;
+
+/**
  * Puts tiled ETC1 data into the blocks a GPU decodes (ETC2 RGB8, of which ETC1 is a part), in
  * rows from the top of the picture (see SurfaceBase::keeps_etc_blocks). Half a byte a pixel.
  *

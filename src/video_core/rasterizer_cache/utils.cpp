@@ -100,6 +100,35 @@ void DecodeTexture(const SurfaceParams& surface_info, PAddr start_addr, PAddr en
     UNIMPLEMENTED();
 }
 
+namespace {
+
+[[nodiscard]] bool IsOverflowingETC1Block(u64 block) noexcept {
+    if ((block & (1ULL << 33)) == 0) {
+        return false;
+    }
+    const auto channel_overflows = [block](u32 shift) -> bool {
+        const s32 base = static_cast<s32>((block >> (shift + 3)) & 0x1Fu);
+        const s32 raw = static_cast<s32>((block >> shift) & 7u);
+        const s32 delta = (raw >= 4) ? (raw - 8) : raw;
+        return static_cast<u32>(base + delta) > 31u;
+    };
+    return channel_overflows(56) || channel_overflows(48) || channel_overflows(40);
+}
+
+} // namespace
+
+bool HasOverflowingETC1Block(std::span<const u8> source) noexcept {
+    const std::size_t block_count = source.size() / sizeof(u64);
+    for (std::size_t i = 0; i < block_count; ++i) {
+        u64 block;
+        std::memcpy(&block, source.data() + i * sizeof(u64), sizeof(block));
+        if (IsOverflowingETC1Block(block)) [[unlikely]] {
+            return true;
+        }
+    }
+    return false;
+}
+
 void TranscodeETC1(const SurfaceParams& surface_info, std::span<const u8> source,
                    std::span<u8> dest) {
     // The guest's tiles of 8x8 pixels come row by row from the top of the picture, and each is
@@ -126,28 +155,19 @@ void TranscodeETC1(const SurfaceParams& surface_info, std::span<const u8> source
             // T/H/Planar mode, producing garbage colors. Convert any overflowing differential block
             // to ETC1 individual mode (diff=0) with the exact wrapped 5-bit target quantized to
             // nearest 4-bit, preserving tables, flip bit, and all 16 pixel indices.
-            if ((block & (1ULL << 33)) != 0) {
-                const auto channel_overflows = [block](u32 shift) -> bool {
-                    const s32 base = static_cast<s32>((block >> (shift + 3)) & 0x1Fu);
+            if (IsOverflowingETC1Block(block)) [[unlikely]] {
+                const auto to_4bit = [](u32 v5) -> u64 { return (v5 * 15u + 15u) / 31u; };
+                u64 new_colors = 0;
+                for (const u32 shift : {56u, 48u, 40u}) {
+                    const u32 base = static_cast<u32>((block >> (shift + 3)) & 0x1Fu);
                     const s32 raw = static_cast<s32>((block >> shift) & 7u);
                     const s32 delta = (raw >= 4) ? (raw - 8) : raw;
-                    return static_cast<u32>(base + delta) > 31u;
-                };
-                if (channel_overflows(56) || channel_overflows(48) || channel_overflows(40))
-                    [[unlikely]] {
-                    const auto to_4bit = [](u32 v5) -> u64 { return (v5 * 15u + 15u) / 31u; };
-                    u64 new_colors = 0;
-                    for (const u32 shift : {56u, 48u, 40u}) {
-                        const u32 base = static_cast<u32>((block >> (shift + 3)) & 0x1Fu);
-                        const s32 raw = static_cast<s32>((block >> shift) & 7u);
-                        const s32 delta = (raw >= 4) ? (raw - 8) : raw;
-                        const u32 c2 = static_cast<u32>(static_cast<s32>(base) + delta) & 0x1Fu;
-                        new_colors |= ((to_4bit(base) << 4) | to_4bit(c2)) << shift;
-                    }
-                    // Replace RGB header bytes [63:40] and clear diff bit [33]; keep tables, flip,
-                    // and pixel index bits untouched.
-                    block = (block & 0x000000FDFFFFFFFFULL) | new_colors;
+                    const u32 c2 = static_cast<u32>(static_cast<s32>(base) + delta) & 0x1Fu;
+                    new_colors |= ((to_4bit(base) << 4) | to_4bit(c2)) << shift;
                 }
+                // Replace RGB header bytes [63:40] and clear diff bit [33]; keep tables, flip,
+                // and pixel index bits untouched.
+                block = (block & 0x000000FDFFFFFFFFULL) | new_colors;
             }
             block = Common::swap64(block);
             const u32 block_x = 2 * tile_x + (i & 1);
