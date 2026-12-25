@@ -4,6 +4,10 @@
 #
 # Used by .github/workflows/ci-build-logs.yml. Takes the name of the stage that is being
 # published as its only argument.
+#
+# Only the run whose commit is still the tip of the branch publishes (see below), so a run
+# started before another commit was pushed leaves no log behind: touch this file (it is in the
+# Linux workflow's path filter) to run the CI again on the current tip.
 
 set -eu
 
