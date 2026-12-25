@@ -313,4 +313,281 @@ private:
     std::vector<Entry> targets;
 };
 
+/**
+ * Isolated zero-cost single-draw multi-unit filter & bloom-pyramid detector for PicaCore.
+ *
+ * Detects two classes of small GPU-produced filter textures bound on multiple texture units of
+ * a single flat quad (<= 6 vertices, constant clip W):
+ *  1. Multi-tap blur filters (axis-aligned or rotated/diagonal, e.g. Majora's Mask 3D ±1 texel
+ *     or Fire Emblem: Awakening (±0.5, ∓1.5) / (±1.5, ±0.5) rotated 5-tap blur).
+ *  2. Multi-level mip-atlas pyramid combines (same small linearly-filtered texture sampled at
+ *     multiple sub-rects scaled by >= 1.8x on both axes, e.g. Fire Emblem's 60x100 + 30x50 +
+ *     15x25 bloom atlas combine).
+ *
+ * Pure C++ with no Vulkan, RasterizerCache, or PicaCore dependencies for headless unit testing.
+ */
+class MultiUnitFilterDetector {
+public:
+    struct Thresholds {
+        /// Max pixel count of a small filter/bloom atlas texture (matches BlurTapDetector).
+        static constexpr u32 MAX_FILTER_PIXELS = BlurTapDetector::Thresholds::MAX_BLUR_PIXELS;
+        /// Max per-vertex deviation from a constant texel offset between two blur taps.
+        static constexpr f32 STEP_TOLERANCE = 1.f / 16.f;
+        /// Minimum Euclidean guest-texel step distance between two blur taps in one draw.
+        static constexpr f32 LEAST_TEXEL_STEP = 0.5f;
+        /// Maximum Euclidean guest-texel step distance between two blur taps in one draw
+        /// (covers axis-aligned ±1..±2 and rotated 5-tap pairs up to (±3.0, ±1.0) = 3.16).
+        static constexpr f32 MOST_TEXEL_STEP = 3.5f;
+        /// Minimum texel span of a mip-atlas sub-rect to avoid degenerate UVs.
+        static constexpr f32 MIN_ATLAS_SPAN = 4.f;
+        /// Minimum magnification ratio on both X and Y between two units sampling the same small
+        /// texture to classify it as a multi-level bloom/blur pyramid atlas (e.g. 2x / 4x).
+        static constexpr f32 MIN_PYRAMID_MAG_RATIO = 1.8f;
+        /// Maximum relative difference between X and Y magnification ratios of two pyramid levels.
+        static constexpr f32 MAX_PYRAMID_ASPECT_DIFF = 0.25f;
+    };
+
+    struct UnitInfo {
+        bool enabled{};
+        bool is_2d{};
+        bool linear_filter{};
+        PAddr addr{};
+        u32 width{};
+        u32 height{};
+        u32 format{};
+        std::array<f32, 6> tx{};
+        std::array<f32, 6> ty{};
+    };
+
+    struct Draw {
+        u32 count{};
+        std::array<UnitInfo, 3> units{};
+    };
+
+    /// Fast pre-check before vertex shading: returns a bitmask of texture units that belong to
+    /// any eligible same-small-texture pair (or 0 if the draw cannot match).
+    [[nodiscard]] static u32 CandidateUnits(const Draw& draw) noexcept {
+        if (draw.count < 3 || draw.count > 6) {
+            return 0;
+        }
+        u32 candidates = 0;
+        for (u32 a = 0; a < 3; ++a) {
+            for (u32 b = a + 1; b < 3; ++b) {
+                if (SameSmallTexture(draw, a, b)) {
+                    candidates |= (1u << a) | (1u << b);
+                }
+            }
+        }
+        return candidates;
+    }
+
+    /// Returns a bitmask of texture units (bits 0..2) that participate in a single-draw multi-tap
+    /// blur filter or multi-level bloom-pyramid combine on a small texture.
+    [[nodiscard]] static u32 DetectUnits(const Draw& draw) noexcept {
+        if (draw.count < 3 || draw.count > 6) {
+            return 0;
+        }
+
+        u32 matched = 0;
+        for (u32 a = 0; a < 3; ++a) {
+            for (u32 b = a + 1; b < 3; ++b) {
+                if (!SameSmallTexture(draw, a, b)) {
+                    continue;
+                }
+                const auto& ua = draw.units[a];
+                const auto& ub = draw.units[b];
+
+                // 1. Constant small texel step (axis-aligned or rotated/diagonal blur taps).
+                const f32 step_x = ub.tx[0] - ua.tx[0];
+                const f32 step_y = ub.ty[0] - ua.ty[0];
+                bool constant = std::isfinite(step_x) && std::isfinite(step_y);
+                for (u32 i = 1; i < draw.count && constant; ++i) {
+                    constant =
+                        std::abs((ub.tx[i] - ua.tx[i]) - step_x) <= Thresholds::STEP_TOLERANCE &&
+                        std::abs((ub.ty[i] - ua.ty[i]) - step_y) <= Thresholds::STEP_TOLERANCE;
+                }
+                if (constant) {
+                    const f32 dist = std::hypot(step_x, step_y);
+                    if (dist >= Thresholds::LEAST_TEXEL_STEP &&
+                        dist <= Thresholds::MOST_TEXEL_STEP) {
+                        matched |= (1u << a) | (1u << b);
+                        continue;
+                    }
+                }
+
+                // 2. Multi-level pyramid-atlas combine (linearly filtered sub-rects scaled by
+                // >= 1.8x on both axes with matching aspect ratio, e.g. 60x100 vs 30x50 vs 15x25).
+                if (!ua.linear_filter || !ub.linear_filter) {
+                    continue;
+                }
+                f32 a_min_x = ua.tx[0], a_max_x = ua.tx[0], a_min_y = ua.ty[0], a_max_y = ua.ty[0];
+                f32 b_min_x = ub.tx[0], b_max_x = ub.tx[0], b_min_y = ub.ty[0], b_max_y = ub.ty[0];
+                bool finite = true;
+                for (u32 i = 0; i < draw.count; ++i) {
+                    if (!std::isfinite(ua.tx[i]) || !std::isfinite(ua.ty[i]) ||
+                        !std::isfinite(ub.tx[i]) || !std::isfinite(ub.ty[i])) {
+                        finite = false;
+                        break;
+                    }
+                    a_min_x = std::min(a_min_x, ua.tx[i]);
+                    a_max_x = std::max(a_max_x, ua.tx[i]);
+                    a_min_y = std::min(a_min_y, ua.ty[i]);
+                    a_max_y = std::max(a_max_y, ua.ty[i]);
+                    b_min_x = std::min(b_min_x, ub.tx[i]);
+                    b_max_x = std::max(b_max_x, ub.tx[i]);
+                    b_min_y = std::min(b_min_y, ub.ty[i]);
+                    b_max_y = std::max(b_max_y, ub.ty[i]);
+                }
+                if (!finite) {
+                    continue;
+                }
+                const f32 span_ax = a_max_x - a_min_x;
+                const f32 span_ay = a_max_y - a_min_y;
+                const f32 span_bx = b_max_x - b_min_x;
+                const f32 span_by = b_max_y - b_min_y;
+                if (span_ax < Thresholds::MIN_ATLAS_SPAN || span_ay < Thresholds::MIN_ATLAS_SPAN ||
+                    span_bx < Thresholds::MIN_ATLAS_SPAN || span_by < Thresholds::MIN_ATLAS_SPAN) {
+                    continue;
+                }
+                const f32 rx = span_ax >= span_bx ? span_ax / span_bx : span_bx / span_ax;
+                const f32 ry = span_ay >= span_by ? span_ay / span_by : span_by / span_ay;
+                const bool same_order = (span_ax >= span_bx) == (span_ay >= span_by);
+                if (same_order && rx >= Thresholds::MIN_PYRAMID_MAG_RATIO &&
+                    ry >= Thresholds::MIN_PYRAMID_MAG_RATIO &&
+                    std::abs(rx - ry) <= Thresholds::MAX_PYRAMID_ASPECT_DIFF * std::max(rx, ry)) {
+                    matched |= (1u << a) | (1u << b);
+                }
+            }
+        }
+        return matched;
+    }
+
+private:
+    [[nodiscard]] static bool SameSmallTexture(const Draw& draw, u32 a, u32 b) noexcept {
+        const auto& one = draw.units[a];
+        const auto& other = draw.units[b];
+        return one.enabled && other.enabled && (a != 0 || one.is_2d) &&
+               one.addr == other.addr && one.width == other.width &&
+               one.height == other.height && one.format == other.format &&
+               one.width != 0 && one.height != 0 &&
+               u64{one.width} * one.height <= Thresholds::MAX_FILTER_PIXELS;
+    }
+};
+
+/**
+ * Isolated zero-cost policy for small GPU-produced buffers stepped through by their texels
+ * (single-draw multi-tap blur filters and multi-level bloom-pyramid atlases).
+ *
+ * Tracks small buffers flagged by `MultiUnitFilterDetector` with LRU eviction and VBlank expiry,
+ * opts out any buffer drawn with a depth buffer, and decides when a tiled single-level texture
+ * copy from an upscaled render target should resolve to averaged native 1x console detail.
+ *
+ * Pure C++ with no Vulkan or RasterizerCache dependencies for headless unit testing.
+ */
+class TexelSteppedPolicy {
+public:
+    struct Thresholds {
+        /// Max pixel count of a small texel-stepped filter buffer (128x256, strictly smaller
+        /// than either 3DS screen: bottom 240x320, top 240x400).
+        static constexpr u32 MAX_TEXEL_STEPPED_PIXELS = BlurTapDetector::Thresholds::MAX_BLUR_PIXELS;
+        /// Cap on simultaneous tracked texel-stepped buffers (LRU eviction beyond this cap).
+        static constexpr std::size_t MAX_TRACKED_BUFFERS = 16;
+        /// VBlanks without a matching filter draw before a tracked buffer expires (matches
+        /// RasterizerCache::BUFFER_MEMORY_VBLANKS).
+        static constexpr u64 BUFFER_MEMORY_VBLANKS = BlurTargetPolicy::Thresholds::BUFFER_MEMORY_VBLANKS;
+    };
+
+    struct Entry {
+        PAddr addr{};
+        u32 width{};
+        u32 height{};
+        bool with_depth{};
+        u64 seen{};
+    };
+
+    struct TextureCopyRequest {
+        PAddr dst_addr{};
+        u32 dst_width{};
+        u32 dst_height{};
+        bool src_is_native{};
+        bool dst_is_tiled{};
+        u32 dst_levels{};
+        u32 output_gap{};
+        u64 frame{};
+    };
+
+    [[nodiscard]] bool Empty() const noexcept {
+        return buffers.empty();
+    }
+
+    [[nodiscard]] std::size_t Count() const noexcept {
+        return buffers.size();
+    }
+
+    /// Records a small buffer sampled by a multi-unit texel-stepped filter on `frame`.
+    /// Returns true if a new entry was inserted (for one-time diagnostic logging).
+    bool NoteBuffer(PAddr addr, u32 width, u32 height, u64 frame) {
+        if (addr == 0 || width == 0 || height == 0 ||
+            u64{width} * height > Thresholds::MAX_TEXEL_STEPPED_PIXELS) {
+            return false;
+        }
+        const auto known = std::ranges::find_if(buffers, [&](const Entry& entry) {
+            return entry.addr == addr && entry.width == width && entry.height == height;
+        });
+        if (known != buffers.end()) {
+            known->seen = frame;
+            return false;
+        }
+        const Entry entry{addr, width, height, false, frame};
+        if (buffers.size() < Thresholds::MAX_TRACKED_BUFFERS) {
+            buffers.push_back(entry);
+        } else {
+            *std::ranges::min_element(buffers, {}, &Entry::seen) = entry;
+        }
+        return true;
+    }
+
+    /// Opts out a tracked buffer if it is ever rendered as a framebuffer with a depth buffer.
+    void NoteDepthUse(PAddr addr, u32 width, u32 height, u64 frame) noexcept {
+        if (buffers.empty()) {
+            return;
+        }
+        const auto it = std::ranges::find_if(buffers, [&](const Entry& entry) {
+            return entry.addr == addr && entry.width == width && entry.height == height &&
+                   frame >= entry.seen && frame - entry.seen <= Thresholds::BUFFER_MEMORY_VBLANKS;
+        });
+        if (it != buffers.end()) {
+            it->with_depth = true;
+        }
+    }
+
+    /// Returns true if `(addr, width, height)` is actively tracked and has not opted out via depth.
+    [[nodiscard]] bool IsTracked(PAddr addr, u32 width, u32 height, u64 frame) const noexcept {
+        if (buffers.empty()) {
+            return false;
+        }
+        return std::ranges::any_of(buffers, [&](const Entry& entry) {
+            return entry.addr == addr && entry.width == width && entry.height == height &&
+                   !entry.with_depth && frame >= entry.seen &&
+                   frame - entry.seen <= Thresholds::BUFFER_MEMORY_VBLANKS;
+        });
+    }
+
+    /// Decides whether an upscaled single-level tiled texture copy into `(dst_addr, dst_width,
+    /// dst_height)` should resolve to averaged native 1x console detail.
+    [[nodiscard]] bool ShouldDownscaleTextureCopy(const TextureCopyRequest& req) const noexcept {
+        if (req.src_is_native || !req.dst_is_tiled || req.dst_levels != 1 || req.output_gap != 0) {
+            return false;
+        }
+        return IsTracked(req.dst_addr, req.dst_width, req.dst_height, req.frame);
+    }
+
+    void Reset() noexcept {
+        buffers.clear();
+    }
+
+private:
+    std::vector<Entry> buffers;
+};
+
 } // namespace VideoCore

@@ -9,10 +9,14 @@
 #include <istream>
 #include <limits>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include <boost/archive/binary_iarchive.hpp>
+#include <boost/archive/binary_oarchive.hpp>
+#include <boost/serialization/unique_ptr.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #if !defined(_WIN32)
@@ -413,6 +417,106 @@ TEST_CASE("DirectRomFSReader CacheReady accuracy and concurrent thread-safety", 
     }
     REQUIRE(mismatches.load() == 0);
 
+    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("SubIOFile serialization reconciles Z3DS compression changes", "[common]") {
+    const auto dir = std::filesystem::temp_directory_path() / "azahar_test_subio_z3ds_reconcile";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    const std::string raw_path = (dir / "game.cci").string();
+    const std::string z3ds_path = (dir / "game.zcci").string();
+
+    constexpr std::size_t TOTAL_SIZE = 128 * 1024;
+    constexpr std::size_t SUB_OFFSET = 16 * 1024;
+    constexpr std::size_t SUB_SIZE = 48 * 1024;
+    std::vector<u8> payload(TOTAL_SIZE);
+    for (std::size_t i = 0; i < TOTAL_SIZE; ++i) {
+        payload[i] = static_cast<u8>((i * 73u + (i >> 8) * 19u + 0x5Au) & 0xFFu);
+    }
+    payload[0x100] = 'N';
+    payload[0x101] = 'C';
+    payload[0x102] = 'S';
+    payload[0x103] = 'D';
+
+    {
+        FileUtil::IOFile out(raw_path, "wb");
+        REQUIRE(out.IsOpen());
+        REQUIRE(out.WriteBytes(payload.data(), payload.size()) == payload.size());
+    }
+    {
+        auto raw_out = std::make_unique<FileUtil::IOFile>(z3ds_path, "wb");
+        REQUIRE(raw_out->IsOpen());
+        const std::array<u8, 4> magic{'N', 'C', 'S', 'D'};
+        FileUtil::Z3DSWriteIOFile writer(std::move(raw_out), magic, 16 * 1024);
+        REQUIRE(writer.IsGood());
+        REQUIRE(writer.WriteBytes(payload.data(), payload.size()) == payload.size());
+        REQUIRE(writer.Close());
+    }
+
+    const std::string prev_rom = FileUtil::GetCurrentRomPath();
+
+    // Case 1: Save state created on uncompressed .cci, loaded on compressed .zcci.
+    {
+        FileUtil::SetCurrentRomPath(raw_path);
+        std::unique_ptr<FileUtil::IOFileBase> saved_sub =
+            std::make_unique<FileUtil::SubIOFile>(raw_path, "rb", SUB_OFFSET, SUB_SIZE);
+        REQUIRE(saved_sub->IsGood());
+
+        std::ostringstream oss(std::ios::binary);
+        {
+            boost::archive::binary_oarchive oa(oss);
+            oa << saved_sub;
+        }
+
+        FileUtil::SetCurrentRomPath(z3ds_path);
+        std::unique_ptr<FileUtil::IOFileBase> loaded_sub;
+        std::istringstream iss(oss.str(), std::ios::binary);
+        {
+            boost::archive::binary_iarchive ia(iss);
+            ia >> loaded_sub;
+        }
+        REQUIRE(loaded_sub != nullptr);
+        REQUIRE(loaded_sub->IsGood());
+        REQUIRE(loaded_sub->GetSize() == SUB_SIZE);
+        std::vector<u8> read_buf(SUB_SIZE);
+        REQUIRE(loaded_sub->ReadAtBytes(read_buf.data(), SUB_SIZE, 0) == SUB_SIZE);
+        REQUIRE(std::memcmp(read_buf.data(), payload.data() + SUB_OFFSET, SUB_SIZE) == 0);
+    }
+
+    // Case 2: Save state created on compressed .zcci, loaded on uncompressed .cci.
+    {
+        FileUtil::SetCurrentRomPath(z3ds_path);
+        auto raw_z3ds = std::make_unique<FileUtil::IOFile>(z3ds_path, "rb");
+        REQUIRE(raw_z3ds->IsOpen());
+        auto z3ds_reader = std::make_unique<FileUtil::Z3DSReadIOFile>(std::move(raw_z3ds));
+        REQUIRE(z3ds_reader->IsGood());
+        std::unique_ptr<FileUtil::IOFileBase> saved_sub =
+            std::make_unique<FileUtil::SubIOFile>(std::move(z3ds_reader), SUB_OFFSET, SUB_SIZE);
+        REQUIRE(saved_sub->IsGood());
+
+        std::ostringstream oss(std::ios::binary);
+        {
+            boost::archive::binary_oarchive oa(oss);
+            oa << saved_sub;
+        }
+
+        FileUtil::SetCurrentRomPath(raw_path);
+        std::unique_ptr<FileUtil::IOFileBase> loaded_sub;
+        std::istringstream iss(oss.str(), std::ios::binary);
+        {
+            boost::archive::binary_iarchive ia(iss);
+            ia >> loaded_sub;
+        }
+        REQUIRE(loaded_sub != nullptr);
+        REQUIRE(loaded_sub->IsGood());
+        REQUIRE(loaded_sub->GetSize() == SUB_SIZE);
+        std::vector<u8> read_buf(SUB_SIZE);
+        REQUIRE(loaded_sub->ReadAtBytes(read_buf.data(), SUB_SIZE, 0) == SUB_SIZE);
+        REQUIRE(std::memcmp(read_buf.data(), payload.data() + SUB_OFFSET, SUB_SIZE) == 0);
+    }
+
+    FileUtil::SetCurrentRomPath(prev_rom);
     std::filesystem::remove_all(dir);
 }
 

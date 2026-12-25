@@ -6,12 +6,14 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 #include <boost/container/small_vector.hpp>
 #include <boost/container/static_vector.hpp>
 #include "common/common_types.h"
+#include "video_core/heuristics/run_ahead_gpu_skip_policy.h"
 #include "video_core/liveness/column_use.h"
 #include "video_core/liveness/frame_graph.h"
 #include "video_core/liveness/memory_ranges.h"
@@ -126,6 +128,22 @@ public:
     /// Called for each VBlank, before the screens are put together
     void NoteDisplay();
 
+    /// Called for each suppressed Run-Ahead VBlank (no ComposeFrame / presentation occurs).
+    void NoteSuppressedVBlank();
+
+    /// Sets whether GPU commands currently being decoded belong to a suppressed Run-Ahead frame.
+    void SetRunAheadSuppressed(bool suppressed) noexcept;
+
+    /// Resets learned Run-Ahead replay skip state (title switch or non-Run-Ahead state load).
+    void ResetRunAheadSkip();
+
+    /// Lock-free query for the emulation thread: true when suppressed-frame GPU skipping is
+    /// actively omitting display-only draws with zero distrust, allowing `GPU::Submit` to skip
+    /// expensive `TakeCalledLists` scanning/copying on `run_ahead_suppressed` command lists.
+    [[nodiscard]] bool ShouldSkipSuppressedHandover() const noexcept {
+        return skip_suppressed_handover.load(std::memory_order_acquire);
+    }
+
     /// Called when the game swaps the buffers of the top screen
     void EndFrame();
 
@@ -162,6 +180,8 @@ private:
         bool valid{};
         bool carried_out{};
         bool kept_for_later{};
+        bool run_ahead_suppressed{};
+        bool skipped_for_replay{};
     };
 
     void UpdateActive();
@@ -200,6 +220,8 @@ private:
     void BeginStretch(u64 base);
     void GuestRead(const MemoryRange& range);
     void Mispredicted(const char* reader, const MemoryRange& range);
+    void NoteReplayMispredicted(const char* reader, const MemoryRange& range);
+    void UpdateReplayStaleOnCarryOut(const Step& step);
     void LookAtLastFrames();
     const Step& StepAt(std::size_t index) const {
         return index < previous.size() ? previous[index] : current[index - previous.size()];
@@ -235,6 +257,10 @@ private:
     GPU& gpu;
     bool allowed = true;
     bool active = false;
+    bool right_eye_active = false;
+    bool run_ahead_active = false;
+    bool run_ahead_suppressed = false;
+    bool swapped_top_this_vblank = false;
 
     /// Counts frames, for ageing
     u32 frame = 0;
@@ -251,6 +277,8 @@ private:
     LivenessGraphSolver solver;
     /// Isolated verdict streak, distrust backoff, and hysteresis policy (liveness/trust_policy.h).
     LivenessTrustPolicy trust_policy;
+    /// Isolated Run-Ahead suppressed-frame GPU skip policy (heuristics/run_ahead_gpu_skip_policy.h).
+    RunAheadGpuSkipPolicy run_ahead_skip_policy;
 
     /// The last copy, transfer or fill, which the draws after it go with
     u64 anchor = 0;
@@ -304,6 +332,14 @@ private:
     /// result to be there already (OnDone)
     MemoryRanges stale_before;
     bool just_left_out = false;
+    /// Separate stale-memory watch for work skipped on suppressed Run-Ahead frames so replay
+    /// mispredictions only distrust RunAheadGpuSkipPolicy without penalizing right-eye skipping.
+    MemoryRanges replay_stale;
+    MemoryRanges replay_stale_before;
+    bool just_left_out_replay = false;
+    /// Published from the decoder thread whenever RunAheadGpuSkipPolicy's handover eligibility
+    /// changes so `GPU::Submit` on the emulation thread can read it lock-free.
+    std::atomic<bool> skip_suppressed_handover{false};
 #ifdef CITRA_ENABLE_TRACE_MARKERS
     /// For the log of builds that say more: the steps left out since the last wrong guess, one
     /// of each kind, so that a wrong guess can say which of them wrote what was then read

@@ -243,6 +243,49 @@ void KernelSystem::UpdateCore1AppCpuLimit() {
     GetThreadManager(1).UpdateAppCpuLimit();
 }
 
+void KernelSystem::PrepareForRunAheadRestore() {
+    // Clear per-session objects in reverse dependency order while keeping KernelSystem,
+    // ThreadManagers, TimerManager, and ResourceLimitList alive at stable addresses so
+    // preserved idle services retain valid KernelSystem& and TimingEventType* references.
+    // Explicitly break shared_ptr reference cycles (Process -> HandleTable -> Process from
+    // svcDuplicateHandle(CurrentProcess), Thread <-> Mutex / WaitObject, Thread -> WakeupCallback)
+    // so speculative Processes and ClientSessions are destroyed immediately and preserved idle
+    // services (e.g. y2r:u with max_sessions=1) release speculative connections before replay.
+    for (auto& tm : thread_managers) {
+        for (const auto& thread : tm->thread_list) {
+            if (!thread) {
+                continue;
+            }
+            thread->held_mutexes.clear();
+            thread->pending_mutexes.clear();
+            thread->wait_objects.clear();
+            thread->wakeup_callback.reset();
+        }
+        tm->current_thread.reset();
+        tm->ready_queue.clear();
+        tm->wakeup_callback_table.clear();
+        tm->thread_list.clear();
+    }
+    for (const auto& proc : process_list) {
+        if (proc) {
+            proc->handle_table.Clear();
+        }
+    }
+    named_ports.clear();
+    current_process.reset();
+    std::fill(stored_processes.begin(), stored_processes.end(), nullptr);
+    process_list.clear();
+    if (timer_manager) {
+        timer_manager->timer_callback_table.clear();
+    }
+    // config_mem_handler and shared_page_handler stay: the preserved page tables and VMAs point
+    // into them, so their contents are restored in place.
+    current_cpu = nullptr;
+    next_object_id = 0;
+    next_process_id = 10;
+    next_thread_id = 1;
+}
+
 template <class Archive>
 void KernelSystem::serialize(Archive& ar, const unsigned int) {
     ar & memory_regions;
@@ -262,8 +305,15 @@ void KernelSystem::serialize(Archive& ar, const unsigned int) {
     for (auto& thread_manager : thread_managers) {
         ar&* thread_manager.get();
     }
-    ar & config_mem_handler;
-    ar & shared_page_handler;
+    if (memory.IsRunAheadCheckpointMode()) {
+        // Page tables and VMAs are kept across a rollback and point into these two objects.
+        // Replacing the objects would leave the game reading the old ones.
+        ar&* config_mem_handler.get();
+        ar&* shared_page_handler.get();
+    } else {
+        ar & config_mem_handler;
+        ar & shared_page_handler;
+    }
     ar & stored_processes;
     ar & next_thread_id;
     ar & memory_mode;

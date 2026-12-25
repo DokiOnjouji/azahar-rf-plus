@@ -66,6 +66,8 @@ add_library(video_core STATIC EXCLUDE_FROM_ALL
     pica/vertex_loader.cpp
     pica/vertex_loader.h
     pica/wide_screen.cpp
+    pica/texture_usage_policy.h
+    pica/viewport_cover_policy.h
     pica/wide_screen_policy.h
     rasterizer_cache/framebuffer_base.h
     rasterizer_cache/node_pool.h
@@ -135,9 +137,12 @@ add_library(video_core STATIC EXCLUDE_FROM_ALL
     heuristics/blur_target_policy.h
     heuristics/downscaled_target_policy.h
     heuristics/font_atlas_policy.h
+    heuristics/front_buffer_pacing_policy.h
     heuristics/late_readback_policy.h
+    heuristics/low_latency_pacing_policy.h
     heuristics/pacing_policy.h
     heuristics/resolution_policy.h
+    heuristics/run_ahead_gpu_skip_policy.h
     heuristics/scale_policy.h
     heuristics/subpixel_cull_policy.h
     heuristics/texture_sampling.h
@@ -245,12 +250,15 @@ if (ENABLE_VULKAN)
         renderer_vulkan/vk_resource_pool.h
         renderer_vulkan/vk_image_memory.cpp
         renderer_vulkan/vk_image_memory.h
+        renderer_vulkan/vk_memory_budget_policy.h
         renderer_vulkan/vk_instance.cpp
         renderer_vulkan/vk_instance.h
         renderer_vulkan/vk_pipeline_cache.cpp
         renderer_vulkan/vk_pipeline_cache.h
         $<$<NOT:$<BOOL:${ENABLE_LIBRETRO}>>:renderer_vulkan/vk_platform.cpp>
         renderer_vulkan/vk_platform.h
+        $<$<NOT:$<BOOL:${ENABLE_LIBRETRO}>>:renderer_vulkan/vk_front_buffer.cpp>
+        $<$<NOT:$<BOOL:${ENABLE_LIBRETRO}>>:renderer_vulkan/vk_front_buffer.h>
         $<$<NOT:$<BOOL:${ENABLE_LIBRETRO}>>:renderer_vulkan/vk_present_window.cpp>
         $<$<NOT:$<BOOL:${ENABLE_LIBRETRO}>>:renderer_vulkan/vk_present_window.h>
         renderer_vulkan/vk_render_manager.cpp

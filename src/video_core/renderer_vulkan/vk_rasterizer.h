@@ -295,7 +295,7 @@ private:
     void RecordHeld(const HeldDraw& draw, bool first);
 
     /// Setup vertex array for AccelerateDrawBatch
-    void SetupVertexArray();
+    void SetupVertexArray(bool is_indexed);
 
     /// Setup the fixed attribute emulation in vulkan
     void SetupFixedAttribs();

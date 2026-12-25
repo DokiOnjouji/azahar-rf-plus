@@ -280,6 +280,19 @@ object NativeLibrary {
     external fun swapScreens(swapScreens: Boolean, rotation: Int)
 
     /**
+     * Reports the primary display's active refresh rate and maximum supported refresh rate
+     * (in Hz) so the Vulkan renderer can determine whether direct front-buffer scanout has a
+     * wide enough blanking porch.
+     */
+    external fun setDisplayRefreshInfo(activeHz: Float, maxSupportedHz: Float)
+
+    /**
+     * Reports the secondary display's active refresh rate and maximum supported refresh rate
+     * (in Hz), or (0, 0) when detached / on the hidden virtual display.
+     */
+    external fun setSecondaryDisplayRefreshInfo(activeHz: Float, maxSupportedHz: Float)
+
+    /**
      * Sets how the screens are brought to the size they are shown in, from the next frame on.
      */
     external fun setScreenUpscaling(
@@ -289,6 +302,12 @@ object NativeLibrary {
         outputResolution: Int,
         supersampling: Boolean
     )
+
+    /**
+     * Updates the latency mode and run-ahead frame count live from the next frame on without
+     * reloading all settings.
+     */
+    external fun setLatencySettings(latencyMode: Int, runAheadFrames: Int)
 
     /**
      * Opens Vulkan with the given driver in place of the system's, if there is one. With
@@ -393,6 +412,15 @@ object NativeLibrary {
                 canContinue = true
             }
 
+            CoreError.ErrorSavestateUnrecoverable -> {
+                title = emulationActivity.getString(R.string.save_load_error)
+                message = emulationActivity.getString(
+                    R.string.savestate_unrecoverable_message,
+                    TextUtils.htmlEncode(details)
+                )
+                canContinue = false
+            }
+
             CoreError.ErrorArticDisconnected -> {
                 title = emulationActivity.getString(R.string.artic_base)
                 message = emulationActivity.getString(R.string.artic_server_comm_error)
@@ -407,7 +435,12 @@ object NativeLibrary {
 
             CoreError.ErrorCoreExceptionRaised -> {
                 title = emulationActivity.getString(R.string.fatal_error)
-                message = emulationActivity.getString(R.string.fatal_error_message)
+                val baseMessage = emulationActivity.getString(R.string.fatal_error_message)
+                message = if (details.isNotEmpty()) {
+                    "$baseMessage<br/><br/>${TextUtils.htmlEncode(details)}"
+                } else {
+                    baseMessage
+                }
                 canContinue = false
             }
 
@@ -426,7 +459,12 @@ object NativeLibrary {
 
             CoreError.ErrorUnknown -> {
                 title = emulationActivity.getString(R.string.fatal_error)
-                message = emulationActivity.getString(R.string.fatal_error_message)
+                val baseMessage = emulationActivity.getString(R.string.fatal_error_message)
+                message = if (details.isNotEmpty()) {
+                    "$baseMessage<br/><br/>${TextUtils.htmlEncode(details)}"
+                } else {
+                    baseMessage
+                }
                 canContinue = true
             }
 
@@ -747,6 +785,10 @@ object NativeLibrary {
 
     external fun setStartupLoadStateSlot(slot: Int)
 
+    external fun setStartupLoadStateForce(allowRisky: Boolean)
+
+    external fun consumeStartupLoadStateForce(): Boolean
+
     external fun saveState(slot: Int)
 
     fun loadStateIfAvailable(slot: Int): Boolean {
@@ -765,6 +807,8 @@ object NativeLibrary {
     }
 
     external fun loadState(slot: Int)
+
+    external fun loadStateForce(slot: Int)
 
     /**
      * Logs the Citra version, Android version and, CPU.
@@ -1069,7 +1113,8 @@ object NativeLibrary {
         ErrorSavestateBuildMismatch(15, R.string.core_error_savestate_build_mismatch),
         ShutdownRequested(16, R.string.core_error_shutdown_requested),
         ErrorUnknown(17, R.string.core_error_unknown),
-        ErrorShaderCacheCrash(18, R.string.core_error_shader_cache_crash);
+        ErrorShaderCacheCrash(18, R.string.core_error_shader_cache_crash),
+        ErrorSavestateUnrecoverable(19, R.string.core_error_savestate);
 
         companion object {
             fun fromInt(value: Int): CoreError = entries.find { it.value == value } ?: ErrorUnknown
@@ -1153,6 +1198,8 @@ object NativeLibrary {
     class SaveStateInfo {
         var slot = 0
         var time: Date? = null
+        var riskFlags = 0
+        var warningSummary = ""
     }
 
     /**

@@ -390,7 +390,8 @@ void PicaCore::ProcessCmdList(PAddr list, u32 size, bool ignore_list) [[hot]] {
     // A list sent again unchanged need not be drawn again: see ListRepeat
     ListRepeat& repeat = *list_repeat;
     repeat.record = nullptr;
-    const bool followed = head != nullptr && !debug_context && rasterizer->KeepsListResults()
+    const bool followed = head != nullptr && !debug_context && !run_ahead_suppressed &&
+                          rasterizer->KeepsListResults()
 #ifdef CITRA_ENABLE_TRACE_MARKERS
                           && !VideoCore::FrameStateDump::IsActive()
 #endif
@@ -1780,7 +1781,7 @@ void PicaCore::LoadVertices(bool is_indexed) {
     // Read and validate vertex information from the loaders
     const auto& pipeline = regs.internal.pipeline;
     const PAddr base_address = pipeline.vertex_attributes.GetPhysicalBaseAddress();
-    const auto loader = VertexLoader(memory, pipeline);
+    const auto loader = VertexLoader(memory, pipeline, is_indexed);
     regs.internal.rasterizer.ValidateSemantics();
 
     // Locate index buffer.
@@ -1812,11 +1813,13 @@ void PicaCore::LoadVertices(bool is_indexed) {
                 highest = std::max(highest, vertex);
             }
         }
-        for (const auto& attribute_loader : pipeline.vertex_attributes.attribute_loaders) {
+        for (std::size_t i = 0; i < std::size(pipeline.vertex_attributes.attribute_loaders); ++i) {
+            const auto& attribute_loader = pipeline.vertex_attributes.attribute_loaders[i];
             if (attribute_loader.component_count != 0 && attribute_loader.byte_count != 0) {
+                const u32 stride = pipeline.vertex_attributes.GetLoaderStride(i, is_indexed);
                 memory.NoteGpuReference(base_address + attribute_loader.data_offset +
-                                            lowest * attribute_loader.byte_count,
-                                        (highest - lowest + 1) * attribute_loader.byte_count,
+                                            lowest * stride,
+                                        (highest - lowest + 1) * stride,
                                         Memory::GpuReference::VertexData);
             }
         }
@@ -1973,6 +1976,15 @@ PicaCore::RenderPropertiesGuess PicaCore::GuessCmdRenderProperties(PAddr list, u
     }
 
     return find_info;
+}
+
+bool PicaCore::CommandList::LoadRunAhead(Core::RunAheadReader& r, Memory::MemorySystem& mem) {
+    if (!r.ReadPod(addr) || !r.ReadPod(length) || !r.ReadPod(current_index)) {
+        return false;
+    }
+    const u8* ptr = mem.GetPhysicalPointer(addr);
+    head = reinterpret_cast<const u32*>(ptr);
+    return true;
 }
 
 template <class Archive>

@@ -56,6 +56,11 @@ public:
     /// Reinterprets a 16-bit RGBA4 surface as RGB5A1 on the GPU when either format is emulated.
     bool ConvertRGBA4ToRGB5A1(Surface& source, Surface& dest, const VideoCore::TextureCopy& copy);
 
+    /// Truncating PICA200 GX_DisplayTransfer 2x1/1x2/2x2 box-filter downsample and narrow-format
+    /// bit truncation (RGBA8/RGB8 -> RGBA8/RGB8/RGB565/RGB5A1/RGBA4).
+    bool BlitDisplayTransferAveraged(Surface& source, Surface& dest,
+                                     const VideoCore::TextureBlit& blit);
+
     /// Fills part of dest from source, which holds the same guest bytes with another layout
     bool Relayout(Surface& source, Surface& dest, const VideoCore::TextureRelayout& relayout);
 
@@ -166,6 +171,7 @@ private:
     vk::ShaderModule rgba8_to_d24s8_frag{};
     vk::Pipeline rgba8_to_d24s8_pipeline{};
     vk::ShaderModule rgba4_to_rgb5a1_frag{};
+    vk::ShaderModule display_transfer_avg_frag{};
 
     /// Cache of texture filter pipelines (keyed by shader+layout+format hash)
     std::unordered_map<std::uint64_t, vk::Pipeline> filter_pipeline_cache;

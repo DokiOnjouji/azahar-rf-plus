@@ -19,8 +19,9 @@ static float LookupLightingLut(const Pica::PicaCore::Lighting& lighting, std::si
 
     const float lut_value = lut.ToFloat();
     const float lut_diff = lut.DiffToFloat();
+    const float qdelta = std::floor(std::clamp(delta, 0.0f, 1.0f) * 16.0f) * (1.0f / 16.0f);
 
-    return lut_value + lut_diff * delta;
+    return lut_value + lut_diff * qdelta;
 }
 
 std::pair<Common::Vec4<u8>, Common::Vec4<u8>> ComputeFragmentsColors(
@@ -43,8 +44,9 @@ std::pair<Common::Vec4<u8>, Common::Vec4<u8>> ComputeFragmentsColors(
 
     if (lighting.config0.bump_mode != LightingRegs::LightingBumpMode::None) {
         Common::Vec3f perturbation =
-            texture_color[lighting.config0.bump_selector].xyz().Cast<float>() / 127.5f -
-            Common::MakeVec(1.0f, 1.0f, 1.0f);
+            (texture_color[lighting.config0.bump_selector].xyz().Cast<float>() -
+             Common::MakeVec(128.0f, 128.0f, 128.0f)) /
+            128.0f;
         if (lighting.config0.bump_mode == LightingRegs::LightingBumpMode::NormalMap) {
             if (!lighting.config0.disable_bump_renorm) {
                 const f32 z_square = 1 - perturbation.xy().Length2();
@@ -129,7 +131,7 @@ std::pair<Common::Vec4<u8>, Common::Vec4<u8>> ComputeFragmentsColors(
             case LightingRegs::LightingLutInput::SP: {
                 Common::Vec3<s32> spot_dir{light_config.spot_x.Value(), light_config.spot_y.Value(),
                                            light_config.spot_z.Value()};
-                result = Common::Dot(light_vector, spot_dir.Cast<float>() / 2047.0f);
+                result = Common::Dot(light_vector, spot_dir.Cast<float>() / 2048.0f);
                 break;
             }
             case LightingRegs::LightingLutInput::CP:

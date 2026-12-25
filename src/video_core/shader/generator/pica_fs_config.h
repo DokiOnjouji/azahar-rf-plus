@@ -545,7 +545,8 @@ struct FSConfig {
     ProcTexConfig proctex;
 
     static consteval u64 StructHash() {
-        constexpr u64 STRUCT_VERSION = 0;
+        // v4: 4-bit lighting LUT fractional delta quantization (8.4 fixed-point input).
+        constexpr u64 STRUCT_VERSION = 4;
 
         using T = FSConfig;
         return Common::HashCombine(STRUCT_VERSION,

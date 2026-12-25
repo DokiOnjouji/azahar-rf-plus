@@ -3935,7 +3935,12 @@ void GMainWindow::UpdateStatusBar() {
                                      .arg(results.emulation_speed * 100.0, 0, 'f', 0)
                                      .arg(Settings::GetFrameLimit()));
     }
-    game_fps_label->setText(tr("App: %1 FPS").arg(results.game_fps, 0, 'f', 0));
+    if (results.run_ahead_depth > 0) {
+        game_fps_label->setText(
+            tr("App: %1 FPS (%2f)").arg(results.game_fps, 0, 'f', 0).arg(results.run_ahead_depth));
+    } else {
+        game_fps_label->setText(tr("App: %1 FPS").arg(results.game_fps, 0, 'f', 0));
+    }
     if (UISettings::values.show_advanced_frametime_info) {
         emu_frametime_label->setText(
             tr("Frame: %1 ms (GPU: [CMD: %2 ms, SWP: %3 ms], IPC: %4 ms, SVC: %5 ms, Rem: %6 ms)")
@@ -4204,6 +4209,13 @@ void GMainWindow::OnCoreError(Core::System::ResultStatus result, std::string det
         message = tr("The savestate could not be created or restored.<br/><br/>%1")
                       .arg(QString::fromStdString(details).toHtmlEscaped());
         error_severity_icon = QMessageBox::Icon::Warning;
+    } else if (result == Core::System::ResultStatus::ErrorSavestateUnrecoverable) {
+        title = tr("Save/load Error");
+        message = tr("The savestate could not be restored, and the game cannot continue from "
+                     "here. Start it again to keep playing.<br/><br/>%1")
+                      .arg(QString::fromStdString(details).toHtmlEscaped());
+        error_severity_icon = QMessageBox::Icon::Critical;
+        can_continue = false;
     } else if (result == Core::System::ResultStatus::ErrorArticDisconnected) {
         title = tr("Artic Server");
         message =

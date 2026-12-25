@@ -5,6 +5,7 @@
 #pragma once
 
 #include <array>
+#include "common/alignment.h"
 #include "common/assert.h"
 #include "common/bit_field.h"
 #include "common/common_funcs.h"
@@ -106,6 +107,32 @@ struct PipelineRegs {
 
         u32 GetNumTotalAttributes() const {
             return max_attribute_index + 1;
+        }
+
+        /// Returns the effective per-vertex stride for an attribute loader.
+        /// Real PICA200 hardware streams non-indexed DrawArrays sequentially by the sum of
+        /// mapped attribute bytes plus 0xC..0xF padding nibbles (ignoring trailing byte_count
+        /// slack), whereas indexed DrawElements steps by loader.byte_count.
+        u32 GetLoaderStride(std::size_t loader_index, bool is_indexed) const {
+            const auto& loader = attribute_loaders[loader_index];
+            if (is_indexed) {
+                return static_cast<u32>(loader.byte_count);
+            }
+            u32 offset = 0;
+            for (u32 comp = 0; comp < loader.component_count && comp < 12; ++comp) {
+                const u32 attribute_index = loader.GetComponent(comp);
+                if (attribute_index >= 12) {
+                    offset = Common::AlignUp(offset, 4);
+                    offset += (attribute_index - 11) * 4;
+                    continue;
+                }
+                if (GetNumElements(attribute_index) == 0) {
+                    continue;
+                }
+                offset = Common::AlignUp(offset, GetElementSizeInBytes(attribute_index));
+                offset += GetStride(attribute_index);
+            }
+            return offset > 0 ? offset : static_cast<u32>(loader.byte_count);
         }
 
         // Attribute loaders map the source vertex data to input attributes

@@ -28,6 +28,9 @@ struct DrawSite {
     const void* shader_cache{};
     /// Pica::PicaCore::DrawsWide
     bool wide{};
+    /// Per-active-light zero-color mask (Pica::LightColorZeroMask); keeps cached FS specialization
+    /// exact when a light term transitions between black and non-black without hashing exact RGB.
+    u32 light_zero_mask{};
     Pica::Shader::UserConfig user_config{};
     PipelineCache::ChosenShader vs;
     PipelineCache::ChosenShader gs;

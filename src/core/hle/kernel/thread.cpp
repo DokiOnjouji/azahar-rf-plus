@@ -81,7 +81,9 @@ void Thread::serialize(Archive& ar, const unsigned int file_version) {
             ar & wakeup_callback;
         }
     }
-    ar & wakeup_callback;
+    if (file_version == 0) {
+        ar & wakeup_callback;
+    }
     ar & unschedule_mode;
     if constexpr (Archive::is_loading::value) {
         has_wakeup_event.store(true, std::memory_order_relaxed);
@@ -563,7 +565,7 @@ void ThreadManager::Reschedule() {
     // whole context, queued the thread, took it out of the queue again and loaded the context
     // back. What a switch does besides is still done: the exclusive monitor is cleared, the
     // time the thread last ran is noted, and a wake-up still outstanding for it is cancelled.
-    if (next == cur) {
+    if (next == cur && cur->status == ThreadStatus::Running) {
         cpu->ClearExclusiveState();
         cur->last_running_ticks = cpu->GetTimer().GetTicks();
         if (cur->has_wakeup_event.exchange(false, std::memory_order_acq_rel)) {

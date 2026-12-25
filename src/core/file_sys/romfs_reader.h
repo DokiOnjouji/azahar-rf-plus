@@ -5,6 +5,7 @@
 #pragma once
 
 #include <array>
+#include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <boost/serialization/array.hpp>

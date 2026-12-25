@@ -44,6 +44,7 @@
 #include "common/trace_markers.h"
 #include "core/core.h"
 #include "core/file_sys/bundled_mods.h"
+#include "core/heuristics/run_ahead_policy.h"
 #include "core/frontend/applets/default_applets.h"
 #include "core/frontend/camera/factory.h"
 #include "core/hle/service/am/am.h"
@@ -83,6 +84,12 @@
 #include "video_core/gpu.h"
 #include "video_core/renderer_vulkan/ui_hd.h"
 #include "video_core/post_processing.h"
+
+#ifdef ENABLE_VULKAN
+namespace Vulkan {
+void SetDisplayRefreshRates(f32 active_hz, f32 max_supported_hz, bool is_secondary = false);
+}
+#endif
 #include "video_core/renderer_base.h"
 
 namespace {
@@ -113,6 +120,7 @@ jlong ptm_current_title_id = std::numeric_limits<jlong>::max(); // Arbitrary def
 std::atomic<bool> stop_run{true};
 std::atomic<bool> pause_emulation{false};
 std::atomic<int> startup_load_state_slot{-1};
+std::atomic<bool> startup_load_state_force{false};
 
 std::mutex paused_mutex;
 std::mutex running_mutex;
@@ -154,6 +162,7 @@ static jobject ToJavaCoreError(Core::System::ResultStatus result) {
         {Core::System::ResultStatus::ErrorCoreExceptionRaised, "ErrorCoreExceptionRaised"},
         {Core::System::ResultStatus::ErrorSavestateBuildMismatch, "ErrorSavestateBuildMismatch"},
         {Core::System::ResultStatus::ErrorShaderCacheCrash, "ErrorShaderCacheCrash"},
+        {Core::System::ResultStatus::ErrorSavestateUnrecoverable, "ErrorSavestateUnrecoverable"},
         {Core::System::ResultStatus::ErrorUnknown, "ErrorUnknown"},
     };
 
@@ -176,10 +185,12 @@ static bool HandleCoreError(Core::System::ResultStatus result, const std::string
 static void LoadDiskCacheProgress(VideoCore::LoadCallbackStage stage, int progress, int max,
                                   const std::string& object) {
     JNIEnv* env = IDCache::GetEnvForThread();
+    jstring j_object = env->NewStringUTF(object.c_str());
     env->CallStaticVoidMethod(IDCache::GetDiskCacheProgressClass(),
                               IDCache::GetDiskCacheLoadProgress(),
                               IDCache::GetJavaLoadCallbackStage(stage), static_cast<jint>(progress),
-                              static_cast<jint>(max), env->NewStringUTF(object.c_str()));
+                              static_cast<jint>(max), j_object);
+    env->DeleteLocalRef(j_object);
 }
 
 static Camera::NDK::Factory* g_ndk_factory{};
@@ -435,6 +446,7 @@ static Core::System::ResultStatus RunCitra(const std::string& filepath) {
 
     if (load_result != Core::System::ResultStatus::Success) {
         startup_load_state_slot.store(-1, std::memory_order_release);
+        startup_load_state_force.store(false, std::memory_order_release);
         return load_result;
     }
 
@@ -455,6 +467,7 @@ static Core::System::ResultStatus RunCitra(const std::string& filepath) {
 
     SCOPE_EXIT({
         startup_load_state_slot.store(-1, std::memory_order_release);
+        startup_load_state_force.store(false, std::memory_order_release);
         TryShutdown();
     });
 
@@ -465,9 +478,13 @@ static Core::System::ResultStatus RunCitra(const std::string& filepath) {
     system.RegisterCoreLoopThreadId();
 
     const int startup_slot = startup_load_state_slot.exchange(-1, std::memory_order_acq_rel);
+    const bool startup_force = startup_load_state_force.exchange(false, std::memory_order_acq_rel);
     if (startup_slot >= 0) {
-        LOG_INFO(Frontend, "Loading startup save state slot {}", startup_slot);
-        system.SendSignal(Core::System::Signal::Load, static_cast<u32>(startup_slot));
+        LOG_INFO(Frontend, "Loading startup save state slot {}{}", startup_slot,
+                 startup_force ? " (risk acknowledged)" : "");
+        system.SendSignal(startup_force ? Core::System::Signal::LoadForce
+                                        : Core::System::Signal::Load,
+                          static_cast<u32>(startup_slot));
     }
 
     // Start running emulation
@@ -713,6 +730,23 @@ void Java_org_citra_citra_1emu_NativeLibrary_swapScreens([[maybe_unused]] JNIEnv
     Camera::NDK::g_rotation = rotation;
 }
 
+void Java_org_citra_citra_1emu_NativeLibrary_setDisplayRefreshInfo([[maybe_unused]] JNIEnv* env,
+                                                                   [[maybe_unused]] jobject obj,
+                                                                   jfloat active_hz,
+                                                                   jfloat max_supported_hz) {
+#ifdef ENABLE_VULKAN
+    Vulkan::SetDisplayRefreshRates(active_hz, max_supported_hz, false);
+#endif
+}
+
+void Java_org_citra_citra_1emu_NativeLibrary_setSecondaryDisplayRefreshInfo(
+    [[maybe_unused]] JNIEnv* env, [[maybe_unused]] jobject obj, jfloat active_hz,
+    jfloat max_supported_hz) {
+#ifdef ENABLE_VULKAN
+    Vulkan::SetDisplayRefreshRates(active_hz, max_supported_hz, true);
+#endif
+}
+
 void Java_org_citra_citra_1emu_NativeLibrary_setScreenUpscaling([[maybe_unused]] JNIEnv* env,
                                                                 [[maybe_unused]] jobject obj,
                                                                 jint upscaling, jint sharpness,
@@ -727,6 +761,22 @@ void Java_org_citra_citra_1emu_NativeLibrary_setScreenUpscaling([[maybe_unused]]
              "Screen upscaling set to {} at {}%{}, output resolution to {}%, supersampling {}",
              upscaling, sharpness, bottom != JNI_FALSE ? ", the bottom screen too" : "", output,
              supersampling != JNI_FALSE ? "on" : "off");
+}
+
+void Java_org_citra_citra_1emu_NativeLibrary_setLatencySettings([[maybe_unused]] JNIEnv* env,
+                                                                [[maybe_unused]] jobject obj,
+                                                                jint latency_mode,
+                                                                jint run_ahead_frames) {
+    const jint clamped_latency = std::clamp(
+        latency_mode, static_cast<jint>(Settings::LatencyMode::Standard),
+        static_cast<jint>(Settings::LatencyMode::DirectFrontBuffer));
+    const int clamped_run_ahead = std::clamp(
+        static_cast<int>(run_ahead_frames), 0,
+        static_cast<int>(Core::RunAheadPolicy::Thresholds::MAX_RUN_AHEAD_FRAMES));
+    Settings::values.latency_mode = static_cast<Settings::LatencyMode>(clamped_latency);
+    Settings::values.run_ahead_frames = clamped_run_ahead;
+    LOG_INFO(Frontend, "Latency mode set to {}, run-ahead frames set to {}", clamped_latency,
+             clamped_run_ahead);
 }
 
 jboolean Java_org_citra_citra_1emu_NativeLibrary_areKeysAvailable([[maybe_unused]] JNIEnv* env,
@@ -877,9 +927,17 @@ jobjectArray Java_org_citra_citra_1emu_NativeLibrary_getInstalledGamePathsImpl(
                                                          const std::string& virtual_name) {
         std::string path = directory + virtual_name;
         if (FileUtil::IsDirectory(path)) {
+            // Save data directories under title/<high>/<low>/data never contain installed titles.
+            if (virtual_name == "data") {
+                return true;
+            }
             path += '/';
             FileUtil::ForeachDirectoryEntry(nullptr, path, ScanDir);
         } else {
+            // Installed titles are always .app contents; skip .tmd/.cmd/save files without probing.
+            if (!virtual_name.ends_with(".app") && !virtual_name.ends_with(".APP")) {
+                return true;
+            }
             if (!FileUtil::Exists(path))
                 return false;
             auto loader = Loader::GetLoader(path);
@@ -1162,19 +1220,24 @@ void Java_org_citra_citra_1emu_NativeLibrary_reloadSettings([[maybe_unused]] JNI
 jdoubleArray Java_org_citra_citra_1emu_NativeLibrary_getPerfStats(JNIEnv* env,
                                                                   [[maybe_unused]] jobject obj) {
     auto& core = Core::System::GetInstance();
-    jdoubleArray j_stats = env->NewDoubleArray(9);
+    jdoubleArray j_stats = env->NewDoubleArray(10);
 
     if (core.IsPoweredOn()) {
         auto results = core.GetAndResetPerfStats();
 
         // Converting the structure into an array makes it easier to pass it to the frontend
-        double stats[9] = {results.system_fps,      results.game_fps,
-                           results.emulation_speed, results.time_vblank_interval,
-                           results.time_hle_svc,    results.time_hle_ipc,
-                           results.time_gpu,        results.time_swap,
-                           results.time_remaining};
+        double stats[10] = {results.system_fps,
+                            results.game_fps,
+                            results.emulation_speed,
+                            results.time_vblank_interval,
+                            results.time_hle_svc,
+                            results.time_hle_ipc,
+                            results.time_gpu,
+                            results.time_swap,
+                            results.time_remaining,
+                            static_cast<double>(results.run_ahead_depth)};
 
-        env->SetDoubleArrayRegion(j_stats, 0, 9, stats);
+        env->SetDoubleArrayRegion(j_stats, 0, 10, stats);
     }
 
     return j_stats;
@@ -1399,6 +1462,9 @@ static jobjectArray BuildSavestateInfoArray(JNIEnv* env,
     const jclass savestate_info_class = IDCache::GetSavestateInfoClass();
     const auto slot_field = env->GetFieldID(savestate_info_class, "slot", "I");
     const auto date_field = env->GetFieldID(savestate_info_class, "time", "Ljava/util/Date;");
+    const auto risk_flags_field = env->GetFieldID(savestate_info_class, "riskFlags", "I");
+    const auto warning_summary_field =
+        env->GetFieldID(savestate_info_class, "warningSummary", "Ljava/lang/String;");
 
     const jobjectArray array =
         env->NewObjectArray(static_cast<jsize>(savestates.size()), savestate_info_class, nullptr);
@@ -1408,6 +1474,9 @@ static jobjectArray BuildSavestateInfoArray(JNIEnv* env,
         env->SetObjectField(object, date_field,
                             env->NewObject(date_class, date_constructor,
                                            static_cast<jlong>(savestates[i].time * 1000)));
+        env->SetIntField(object, risk_flags_field, static_cast<jint>(savestates[i].risk_flags));
+        env->SetObjectField(object, warning_summary_field,
+                            ToJString(env, savestates[i].warning_summary));
 
         env->SetObjectArrayElement(array, i, object);
     }
@@ -1442,6 +1511,20 @@ jobjectArray Java_org_citra_citra_1emu_NativeLibrary_getSavestateInfoForTitle(
 void Java_org_citra_citra_1emu_NativeLibrary_setStartupLoadStateSlot(
     [[maybe_unused]] JNIEnv* env, [[maybe_unused]] jobject obj, jint slot) {
     startup_load_state_slot.store(slot, std::memory_order_release);
+    if (slot < 0) {
+        startup_load_state_force.store(false, std::memory_order_release);
+    }
+}
+
+void Java_org_citra_citra_1emu_NativeLibrary_setStartupLoadStateForce(
+    [[maybe_unused]] JNIEnv* env, [[maybe_unused]] jobject obj, jboolean allow_risky) {
+    startup_load_state_force.store(allow_risky == JNI_TRUE, std::memory_order_release);
+}
+
+jboolean Java_org_citra_citra_1emu_NativeLibrary_consumeStartupLoadStateForce(
+    [[maybe_unused]] JNIEnv* env, [[maybe_unused]] jobject obj) {
+    return startup_load_state_force.exchange(false, std::memory_order_acq_rel) ? JNI_TRUE
+                                                                               : JNI_FALSE;
 }
 
 void Java_org_citra_citra_1emu_NativeLibrary_saveState([[maybe_unused]] JNIEnv* env,
@@ -1452,6 +1535,12 @@ void Java_org_citra_citra_1emu_NativeLibrary_saveState([[maybe_unused]] JNIEnv* 
 void Java_org_citra_citra_1emu_NativeLibrary_loadState([[maybe_unused]] JNIEnv* env,
                                                        [[maybe_unused]] jobject obj, jint slot) {
     Core::System::GetInstance().SendSignal(Core::System::Signal::Load, slot);
+}
+
+void Java_org_citra_citra_1emu_NativeLibrary_loadStateForce([[maybe_unused]] JNIEnv* env,
+                                                            [[maybe_unused]] jobject obj,
+                                                            jint slot) {
+    Core::System::GetInstance().SendSignal(Core::System::Signal::LoadForce, slot);
 }
 
 void Java_org_citra_citra_1emu_NativeLibrary_logDeviceInfo([[maybe_unused]] JNIEnv* env,

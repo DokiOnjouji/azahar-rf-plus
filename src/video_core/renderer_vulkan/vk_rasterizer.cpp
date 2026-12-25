@@ -21,6 +21,8 @@
 #include "video_core/frame_state_dump.h"
 #include "video_core/heuristics/texture_sampling.h"
 #include "video_core/pica/pica_core.h"
+#include "video_core/pica/texture_usage_policy.h"
+#include "video_core/pica/used_of_light.h"
 #include "video_core/renderer_vulkan/pica_to_vk.h"
 #include "video_core/renderer_vulkan/renderer_vulkan.h"
 #include "video_core/renderer_vulkan/ui_hd.h"
@@ -48,8 +50,6 @@ using VideoCore::SurfaceType;
 using namespace Common::Literals;
 using namespace Pica::Shader::Generator;
 
-constexpr u64 STREAM_BUFFER_SIZE = 64_MiB;
-constexpr u64 UNIFORM_BUFFER_SIZE = 8_MiB;
 constexpr u64 TEXTURE_BUFFER_SIZE = 2_MiB;
 
 constexpr vk::BufferUsageFlags BUFFER_USAGE =
@@ -81,11 +81,12 @@ RasterizerVulkan::RasterizerVulkan(Memory::MemorySystem& memory, Pica::PicaCore&
     : RasterizerAccelerated{memory, pica}, instance{instance}, scheduler{scheduler},
       renderpass_cache{renderpass_cache}, update_queue{update_queue_},
       pipeline_cache{instance, scheduler, renderpass_cache, update_queue},
-      runtime{instance, scheduler, renderpass_cache, update_queue, image_count},
+      runtime{memory, instance, scheduler, renderpass_cache, update_queue, image_count},
       res_cache{memory, custom_tex_manager, runtime, regs, renderer},
-      stream_buffer{instance, scheduler, BUFFER_USAGE, STREAM_BUFFER_SIZE},
+      stream_buffer{instance, scheduler, BUFFER_USAGE,
+                    instance.GetMemoryBudget().stream_buffer_bytes},
       uniform_buffer{instance, scheduler, vk::BufferUsageFlagBits::eUniformBuffer,
-                     UNIFORM_BUFFER_SIZE},
+                     instance.GetMemoryBudget().uniform_buffer_bytes},
       texture_buffer{instance, scheduler, vk::BufferUsageFlagBits::eUniformTexelBuffer,
                      TextureBufferSize(instance)},
       texture_lf_buffer{instance, scheduler, vk::BufferUsageFlagBits::eUniformTexelBuffer,
@@ -417,7 +418,7 @@ void RasterizerVulkan::SyncDrawState() {
     pipeline_info.state.depth_stencil.depth_write_enable.Assign(write_enable);
 }
 
-void RasterizerVulkan::SetupVertexArray() {
+void RasterizerVulkan::SetupVertexArray(bool is_indexed) {
     const auto [vs_input_index_min, vs_input_index_max, vs_input_size] = vertex_info;
     auto [array_ptr, array_offset, invalidate] = stream_buffer.Map(vs_input_size, 16);
 
@@ -481,10 +482,15 @@ void RasterizerVulkan::SetupVertexArray() {
             offset += vertex_attributes.GetStride(attribute_index);
         }
 
+        // Real PICA200 streams DrawArrays sequentially at the mapped attribute byte sum,
+        // ignoring trailing loader.byte_count slack, while DrawElements steps by byte_count.
+        const u32 stride =
+            (!is_indexed && offset > 0) ? offset : static_cast<u32>(loader.byte_count);
+
         const PAddr data_addr =
-            base_address + loader.data_offset + (vs_input_index_min * loader.byte_count);
+            base_address + loader.data_offset + (vs_input_index_min * stride);
         const u32 vertex_num = vs_input_index_max - vs_input_index_min + 1;
-        u32 data_size = loader.byte_count * vertex_num;
+        const u32 data_size = stride * vertex_num;
         memory.NoteGpuReference(data_addr, data_size, Memory::GpuReference::VertexData);
         res_cache.FlushRegion(data_addr, data_size);
 
@@ -500,18 +506,18 @@ void RasterizerVulkan::SetupVertexArray() {
         binding.binding.Assign(layout.binding_count);
         binding.fixed.Assign(0);
         // Will be adjusted on pipeline build, to keep the info transferable.
-        binding.byte_count.Assign(loader.byte_count);
+        binding.byte_count.Assign(stride);
 
         // Align stride up if required by Vulkan implementation.
-        const u32 aligned_stride =
-            Common::AlignUp(static_cast<u32>(loader.byte_count), stride_alignment);
+        const u32 aligned_stride = Common::AlignUp(stride, stride_alignment);
+        const u32 tail_pad = (stride % 4 != 0) ? 4u : 0u;
 
         if (src_ptr == nullptr) {
             // Memory the game has not mapped (an array set up from stale state): zeros, not a
             // read through a null pointer
-            std::memset(dst_ptr, 0, aligned_stride * vertex_num);
+            std::memset(dst_ptr, 0, aligned_stride * vertex_num + tail_pad);
             binding_offsets[layout.binding_count++] = static_cast<u32>(array_offset + buffer_offset);
-            buffer_offset += Common::AlignUp(aligned_stride * vertex_num, 4);
+            buffer_offset += Common::AlignUp(aligned_stride * vertex_num + tail_pad, 4);
             continue;
         }
 
@@ -520,7 +526,7 @@ void RasterizerVulkan::SetupVertexArray() {
         // address the copy below would not put it at either: one that is no multiple of four,
         // which a device may refuse for an attribute of that size.
         std::optional<u32> in_place;
-        if (aligned_stride == loader.byte_count) {
+        if (aligned_stride == stride && stride % 4 == 0) {
             in_place = guest_memory.Offset(src_ptr, data_size);
             // And only what the game leaves alone: the GPU reads it later than now
             if (in_place && (*in_place % 4 != 0 || !MayReadInPlace(data_addr, data_size))) {
@@ -537,18 +543,20 @@ void RasterizerVulkan::SetupVertexArray() {
             continue;
         }
 
-        if (aligned_stride == loader.byte_count) {
+        if (aligned_stride == stride) {
             std::memcpy(dst_ptr, src_ptr, data_size);
         } else {
             for (std::size_t vertex = 0; vertex < vertex_num; vertex++) {
-                std::memcpy(dst_ptr + vertex * aligned_stride, src_ptr + vertex * loader.byte_count,
-                            loader.byte_count);
+                std::memcpy(dst_ptr + vertex * aligned_stride, src_ptr + vertex * stride, stride);
             }
+        }
+        if (tail_pad != 0) {
+            std::memset(dst_ptr + aligned_stride * vertex_num, 0, tail_pad);
         }
 
         // Keep track of the binding offsets so we can bind the vertex buffer later
         binding_offsets[layout.binding_count++] = static_cast<u32>(array_offset + buffer_offset);
-        buffer_offset += Common::AlignUp(aligned_stride * vertex_num, 4);
+        buffer_offset += Common::AlignUp(aligned_stride * vertex_num + tail_pad, 4);
     }
 
     stream_buffer.Commit(buffer_offset);
@@ -629,15 +637,17 @@ void RasterizerVulkan::LookUpDrawSite() {
     const u64 swizzle_hash = pica.vs_setup.GetSwizzleDataHash();
     const void* const shader_cache = pipeline_cache.DiskCacheIdentity();
     const bool wide = pica.DrawsWide();
-    const u64 slot =
-        (shaping ^ (code_hash * 0x9E3779B97F4A7C15ull) ^ (swizzle_hash * 0xC2B2AE3D27D4EB4Full)) *
-        0xD6E8FEB86659FD93ull;
+    const u32 light_zero_mask = Pica::LightColorZeroMask(regs.lighting);
+    const u64 slot = (shaping ^ (code_hash * 0x9E3779B97F4A7C15ull) ^
+                      (swizzle_hash * 0xC2B2AE3D27D4EB4Full) ^
+                      (u64{light_zero_mask} * 0x94D049BB133111EBull)) *
+                     0xD6E8FEB86659FD93ull;
     DrawSite& entry = draw_sites[slot >> (64 - DRAW_SITE_BITS)];
     site = &entry;
 
     if (entry.filled && entry.shaping == shaping && entry.vs_code_hash == code_hash &&
         entry.vs_swizzle_hash == swizzle_hash && entry.shader_cache == shader_cache &&
-        entry.wide == wide &&
+        entry.wide == wide && entry.light_zero_mask == light_zero_mask &&
         std::memcmp(&entry.user_config, &user_config, sizeof(user_config)) == 0) {
         site_matches = true;
         return;
@@ -649,6 +659,7 @@ void RasterizerVulkan::LookUpDrawSite() {
     entry.vs_swizzle_hash = swizzle_hash;
     entry.shader_cache = shader_cache;
     entry.wide = wide;
+    entry.light_zero_mask = light_zero_mask;
     entry.user_config = user_config;
 }
 
@@ -819,7 +830,7 @@ bool RasterizerVulkan::AccelerateDrawBatch(bool is_indexed, const VideoCore::Dra
         res_cache.FlushRegion(index_addr, index_size);
         if (site->index_generation == in_place_data.Generation()) {
             vertex_info = MakeVertexArrayInfo(site->index_min, site->index_max,
-                                              instance.GetMinVertexStrideAlignment());
+                                              instance.GetMinVertexStrideAlignment(), true);
             scan = false;
         }
     }
@@ -839,7 +850,7 @@ bool RasterizerVulkan::AccelerateDrawBatch(bool is_indexed, const VideoCore::Dra
         site_matches = false;
         return true;
     }
-    SetupVertexArray();
+    SetupVertexArray(is_indexed);
 
     if (!SetupVertexShader() || !SetupGeometryShader()) {
         site = nullptr;
@@ -1320,21 +1331,26 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed, const VideoCore::D
     // colour buffer held there, unless it reads the buffer it goes into: a texture unit that
     // takes its memory (a filter over the picture, done in place) reads it before it is
     // written. What the cache makes of that: GetFramebufferSurfaces.
+    const u32 sampled_units = Pica::TextureUsagePolicy::SampledUnits(regs);
     const bool color_overwritten = hints.overwrites_color && needs_color_fb &&
                                    !shadow_rendering && [&] {
+        if (sampled_units == 0) {
+            return true;
+        }
         const auto textures = regs.texturing.GetTextures();
         using TextureType = Pica::TexturingRegs::TextureConfig::TextureType;
-        if (textures[0].enabled && (textures[0].config.type == TextureType::ShadowCube ||
-                                    textures[0].config.type == TextureType::TextureCube)) {
+        if (((sampled_units & 1u) != 0) && (textures[0].config.type == TextureType::ShadowCube ||
+                                            textures[0].config.type == TextureType::TextureCube)) {
             return false;
         }
         // (At the most four bytes a pixel, of the buffer and of a texture)
         const u64 begin = target.color_addr;
         const u64 end = begin + u64{target.width} * target.height * 4;
-        for (const auto& texture : textures) {
-            if (!texture.enabled) {
+        for (u32 unit = 0; unit < textures.size(); ++unit) {
+            if (((sampled_units >> unit) & 1u) == 0) {
                 continue;
             }
+            const auto& texture = textures[unit];
             const u64 first = texture.config.GetPhysicalAddress();
             const u64 bytes = static_cast<u64>(texture.config.width.Value()) *
                               static_cast<u64>(texture.config.height.Value()) * 4;
@@ -1674,6 +1690,16 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed, const VideoCore::D
         }
     }
 
+    // Snap squeezed 16:9 flat-2D Y coordinates to whole host pixel boundaries so integer guest
+    // quad edges cannot land on Vulkan half-integer pixel centers (N + 0.5).
+    const auto draw_viewport = fb_helper.Viewport();
+    const f32 flat_snap = Pica::WideScreenPolicy::FlatSnapHalfHeight(
+        pica.GetWideScales(), draw_viewport.y, draw_viewport.height);
+    if (vs_data.wide.w != flat_snap) {
+        vs_data.wide.w = flat_snap;
+        vs_data_dirty = true;
+    }
+
     // Sync the LUTs within the texture buffer
     SyncAndUploadLUTs();
     UploadUniforms(accelerate);
@@ -1952,9 +1978,10 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
     // draw before them had, and then that draw's set is used again instead of a new one being
     // taken and written; the writing alone was 2% of the emulation thread in one game. Not
     // with a cube in unit 0, which fills its bindings itself and needs the set for that.
+    const u32 sampled_units = Pica::TextureUsagePolicy::SampledUnits(regs);
     const bool cube =
-        pica_textures[0].enabled && (pica_textures[0].config.type == TextureType::ShadowCube ||
-                                     pica_textures[0].config.type == TextureType::TextureCube);
+        ((sampled_units & 1u) != 0) && (pica_textures[0].config.type == TextureType::ShadowCube ||
+                                        pica_textures[0].config.type == TextureType::TextureCube);
     std::array<TextureBinding, 4> wanted{};
     bool reusable = !cube;
     draw_reads_known = !cube;
@@ -1973,12 +2000,12 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
     for (u32 texture_index = 0; texture_index < pica_textures.size(); ++texture_index) {
         const auto& texture = pica_textures[texture_index];
 
-        // If the texture unit is disabled bind a null surface to it. (With the null sampler: a
-        // surface id is no sampler id, though both are slot ids. The cube's, 1, named a sampler
-        // a fresh cache has not made yet, and what its slot held went to the driver as one,
-        // right after a save state was loaded: Fire Emblem Awakening, which leaves a cube in
-        // a unit it switches off.)
-        if (!texture.enabled) {
+        // If the texture unit is disabled or unreferenced by TEV/bump/shadow, bind a null surface
+        // to it without touching the rasterizer cache. (With the null sampler: a surface id is no
+        // sampler id, though both are slot ids. The cube's, 1, named a sampler a fresh cache has
+        // not made yet, and what its slot held went to the driver as one, right after a save state
+        // was loaded: Fire Emblem Awakening, which leaves a cube in a unit it switches off.)
+        if (((sampled_units >> texture_index) & 1u) == 0) {
             if (texture_index == 1 && ui_hd == Pica::Shader::TextureConfig::FilteredSprite) {
                 continue; // Already bound to the sprite's unfiltered edges.
             }

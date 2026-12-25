@@ -385,6 +385,20 @@
     <string name="use_skip_duplicate_frames_description">Skips the presentation of frames that are not unique. It also allows external frame generation tools to work correctly with 30fps games</string>
     <string name="use_limit_frames_ahead_of_gpu">Limit frames ahead of GPU</string>
     <string name="use_limit_frames_ahead_of_gpu_description">Limits how many frames ahead of the GPU the emulation thread can be. Enabling can decrease input latency, but may reduce performance.</string>
+    <string name="latency_and_run_ahead">Latency &amp; Run-Ahead</string>
+    <string name="latency_mode">Latency Mode</string>
+    <string name="latency_mode_description">Balances input lag against hitch tolerance. Low-latency uses Auto Frame Delay on all screens; Ultra-low-latency bypasses Android’s display queue at 60 Hz on 120 Hz+ screens (Android 13+) and falls back automatically when unsupported.</string>
+    <string name="latency_mode_standard">Standard</string>
+    <string name="latency_mode_low_latency">Low-latency (Auto Frame Delay)</string>
+    <string name="latency_mode_direct_front_buffer">Ultra-low-latency (Direct front-buffer, Experimental)</string>
+    <string name="latency_mode_low_short">Low</string>
+    <string name="latency_mode_ultra_short">Ultra</string>
+    <string name="run_ahead_short">Run-Ahead</string>
+    <string name="run_ahead_frames">Run-Ahead (Experimental)</string>
+    <string name="run_ahead_frames_description">Speculatively advances emulation 1–2 frames ahead and rolls back only when input changes, cutting game-internal input latency. Set at or below the game\'s internal delay (usually 1–2 frames) to avoid visual snap-back. Independent of Latency Mode; auto-disengages if CPU headroom is tight or when 60/120 FPS mods are active.</string>
+    <string name="run_ahead_frames_off">Off</string>
+    <string name="run_ahead_frames_1">1 Frame</string>
+    <string name="run_ahead_frames_2">2 Frames</string>
     <string name="shaders_accurate_mul">Accurate Multiplication</string>
     <string name="shaders_accurate_mul_description">Uses more accurate multiplication in hardware shaders, which may fix some graphical bugs. When enabled, performance will be reduced.</string>
     <string name="asynchronous_gpu">Enable Asynchronous GPU Emulation</string>
@@ -608,6 +622,7 @@
     <string name="no_savestates">No save states found</string>
     <string name="emulation_empty_state_slot">Slot %1$d</string>
     <string name="emulation_occupied_state_slot">Slot %1$d - %2$tF %2$tR</string>
+    <string name="emulation_occupied_state_slot_warning">⚠ Slot %1$d - %2$tF %2$tR</string>
     <string name="emulation_show_fps">Show FPS</string>
     <string name="emulation_haptic_feedback">Haptic Feedback</string>
     <string name="emulation_overlay_options">Overlay Options</string>
@@ -719,6 +734,10 @@
     <string name="copy_complete">Copy Complete</string>
     <string name="savestates">Save States</string>
     <string name="savestate_warning_message">Warning: Savestates are NOT a replacement for in-game saves, and are not meant to be reliable.\n\nUse at your own risk!</string>
+    <string name="savestate_risk_dialog_title">Savestate may be incompatible</string>
+    <string name="savestate_risk_dialog_message">This save state may cause instability or crashes:\n\n%1$s\n\nIf possible, use an in-game save instead. Load it anyway at your own risk?</string>
+    <string name="savestate_risk_default_reason">This save state was created under a different build or configuration.</string>
+    <string name="savestate_load_anyway">Load anyway</string>
 
     <!-- Software Keyboard -->
     <string name="software_keyboard">Software Keyboard</string>
@@ -751,6 +770,7 @@
     <string name="system_archive_general">A system archive</string>
     <string name="save_load_error">Save/Load Error</string>
     <string name="savestate_error_message"><![CDATA[The savestate could not be created or restored.<br/><br/>%1$s]]></string>
+    <string name="savestate_unrecoverable_message"><![CDATA[The savestate could not be restored, and the game cannot continue from here. Start it again to keep playing.<br/><br/>%1$s]]></string>
     <string name="fatal_error">Fatal Error</string>
     <string name="fatal_error_message">A fatal error occurred. Check the log for details.\nContinuing emulation may result in crashes and bugs.</string>
     <string name="unsupported_encrypted">Unsupported encrypted application</string>
@@ -1127,6 +1147,7 @@
     <string name="emulation_quicksave">Quicksave</string>
     <string name="emulation_quickload">Quickload</string>
     <string name="emulation_occupied_quicksave_slot">Quicksave - %1$tF %1$tR</string>
+    <string name="emulation_occupied_quicksave_slot_warning">⚠ Quicksave - %1$tF %1$tR</string>
     <string name="quickload_not_found">No Quicksave available.</string>
 
     <!-- File Compression -->

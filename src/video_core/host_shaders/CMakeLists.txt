@@ -10,6 +10,7 @@ set(SHADER_FILES
     format_reinterpreter/vulkan_d16_to_rg8.comp
     format_reinterpreter/vulkan_d24s8_to_rgba8.comp
     format_reinterpreter/vulkan_d24s8_to_rgba8_ms.comp
+    format_reinterpreter/vulkan_display_transfer_avg.frag
     format_reinterpreter/vulkan_relayout.comp
     format_reinterpreter/vulkan_rg8_to_d16.frag
     format_reinterpreter/vulkan_rgba4_to_rgb5a1.frag

@@ -118,6 +118,9 @@ public:
 
     std::unique_ptr<IOFileBase> OpenCopy() const override;
 
+    [[nodiscard]] bool CanUnwrapUncompressedChild() const;
+    std::unique_ptr<IOFileBase> ReleaseChild();
+
 protected:
     bool Open() override;
     std::size_t ReadImpl(void* data, std::size_t length, std::size_t elem_size) override;
@@ -131,6 +134,7 @@ private:
     static bool IsReplaceOpenMode(const char* openmode);
     [[nodiscard]] std::size_t BytesRemaining() const;
     void Swap(SubIOFile& other) noexcept;
+    void ReconcileChildCompression();
 
     std::size_t m_sub_file_offset = 0;   // Offset of the fragment inside the child file.
     std::size_t m_sub_file_capacity = 0; // Original (maximum) size given at construction.
@@ -143,6 +147,9 @@ private:
         ar & m_sub_file_offset;
         ar & m_sub_file_capacity;
         ar & m_sub_file_size;
+        if constexpr (Archive::is_loading::value) {
+            ReconcileChildCompression();
+        }
     }
     friend class boost::serialization::access;
 };
@@ -174,6 +181,9 @@ public:
     bool Resize(u64 size) override;
 
     std::unique_ptr<IOFileBase> OpenCopy() const override;
+
+    [[nodiscard]] bool CanUnwrapUncompressedChild() const;
+    std::unique_ptr<IOFileBase> ReleaseChild();
 
 private:
     bool Open() override;
@@ -316,6 +326,9 @@ public:
 
     std::unique_ptr<IOFileBase> OpenCopy() const override;
 
+    [[nodiscard]] bool CanUnwrapUncompressedChild() const;
+    std::unique_ptr<IOFileBase> ReleaseChild();
+
 private:
     struct Z3DSWriteIOFileImpl;
     bool Open() override;
@@ -366,6 +379,9 @@ public:
     u64 Tell() const override;
 
     std::unique_ptr<IOFileBase> OpenCopy() const override;
+
+    [[nodiscard]] bool CanUnwrapUncompressedChild() const;
+    std::unique_ptr<IOFileBase> ReleaseChild();
 
 private:
     struct Z3DSReadIOFileImpl;

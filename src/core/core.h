@@ -16,10 +16,13 @@
 #include "common/vector_math.h"
 #include "core/arm/arm_interface.h"
 #include "core/cheats/cheats.h"
+#include "core/heuristics/savestate_compatibility_policy.h"
 #include "core/hle/service/apt/applet_manager.h"
 #include "core/hle/service/plgldr/plgldr.h"
+#include "core/loader/boot_code.h"
 #include "core/movie.h"
 #include "core/perf_stats.h"
+#include "core/run_ahead_controller.h"
 
 namespace Frontend {
 class EmuWindow;
@@ -116,7 +119,9 @@ public:
         ShutdownRequested,           ///< Emulated program requested a system shutdown
         ErrorShaderCacheCrash,       ///< The emulator crashed the last time it built the disk
                                      ///< shader cache
-        ErrorUnknown                 ///< Any other error
+        ErrorUnknown,                ///< Any other error
+        ErrorSavestateUnrecoverable  ///< Loading a savestate failed after the running game was torn
+                                     ///< down: there is nothing left to go on with
     };
 
     explicit System();
@@ -166,7 +171,7 @@ public:
     /// Shutdown and then load again
     void Reset();
 
-    enum class Signal : u32 { None, Shutdown, Reset, Save, Load };
+    enum class Signal : u32 { None, Shutdown, Reset, Save, Load, LoadForce };
 
     bool SendSignal(Signal signal, u32 param = 0);
 
@@ -357,12 +362,11 @@ public:
         return ahead_translation.get();
     }
 
-    void SetStatus(ResultStatus new_status, const char* details = nullptr) {
-        status = new_status;
-        if (details) {
-            status_details = details;
-        }
-    }
+    void SetStatus(ResultStatus new_status, const char* details = nullptr);
+
+    [[nodiscard]] u8 GetCurrentMemoryMode() const;
+
+    [[nodiscard]] std::string CheckSaveStateCrashAttribution() const;
 
     [[nodiscard]] ResultStatus GetStatus() const {
         return status;
@@ -437,7 +441,7 @@ public:
 
     void SaveState(u32 slot) const;
 
-    void LoadState(u32 slot);
+    void LoadState(u32 slot, bool allow_risky = false);
 
     std::vector<u8> SaveStateBuffer() const;
 
@@ -505,6 +509,39 @@ public:
         return core_loop_thread_id;
     }
 
+    /// Called by GPU::VBlankCallback at the end of each emulated VBlank period.
+    void NoteRunAheadFrameBoundary() {
+        run_ahead.NoteFrameBoundary();
+    }
+
+    /// True while executing a speculative Run-Ahead frame (side effects like disk writes or
+    /// VMA remaps must defer/abort speculation rather than committing irreversible state).
+    bool IsRunAheadSpeculating() const {
+        return run_ahead.MustLeaveOutSideEffects();
+    }
+
+    /// True whenever Run-Ahead is actively engaged (speculating or replaying canonical).
+    bool IsRunAheadActive() const {
+        return run_ahead.IsActive();
+    }
+
+    /// Marks the active speculative Run-Ahead frame as aborted and stops the game: the frame is
+    /// rolled back and executed canonically before the game acts on the result it was given.
+    void NoteRunAheadSpeculationAbort() {
+        run_ahead.NoteSpeculationAbort();
+    }
+
+    /// Signals that a process VMA / page table was mutated during a Run-Ahead speculative frame,
+    /// requesting both speculation abort and full VMA + page-table restoration on rollback.
+    void NoteRunAheadVmaMutation() {
+        run_ahead.NoteVmaMutation();
+    }
+
+    /// Recommended ADPF work-duration floor in microseconds for Run-Ahead >= 2f (0 when off/idle).
+    [[nodiscard]] s64 GetRunAheadAdpfWorkFloorUs() const noexcept {
+        return run_ahead.AdpfWorkFloorUs();
+    }
+
 private:
     /**
      * Initialize the emulated system.
@@ -519,6 +556,10 @@ private:
 
     /// Reschedule the core emulation
     void Reschedule();
+
+    /// Lets emulated time pass without running the game, for as long as Run-Ahead waits for file
+    /// operations to finish before it can roll back.
+    void PassTimeWithoutGame();
 
     /// Registers the bundle being run, if any, and scans the installed titles in AM. Done at boot
     /// and after a savestate load, which creates AM again.
@@ -610,8 +651,13 @@ private:
 
     SaveStateStatus save_state_status = SaveStateStatus::NONE;
     SaveStateStatus save_state_request_status = SaveStateStatus::NONE;
+    /// Set from when loading a state tears the running game down until the state is all there.
+    bool state_load_incomplete = false;
     u32 save_state_slot = 0;
+    bool save_state_allow_risky = false;
     std::chrono::steady_clock::time_point save_state_request_time{};
+    Loader::BootCode::RestoreReport last_boot_code_restore_report{};
+    SaveStateCompatibilityPolicy savestate_compat_policy{};
 
     ResultStatus status = ResultStatus::Success;
     std::string status_details = "";
@@ -621,7 +667,7 @@ private:
     std::string m_filepath;
     std::string m_chainloadpath;
     std::optional<u8> m_mem_mode;
-    u64 title_id;
+    u64 title_id = 0;
 
     std::atomic<bool> has_pending_signal{false};
     std::mutex signal_mutex;
@@ -648,6 +694,9 @@ private:
     int override_gdb_port = -1;
 
     std::thread::id core_loop_thread_id{};
+
+    friend class RunAheadController;
+    RunAheadController run_ahead;
 
     friend class boost::serialization::access;
     template <typename Archive>

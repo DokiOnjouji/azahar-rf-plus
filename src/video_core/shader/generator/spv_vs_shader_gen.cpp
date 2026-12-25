@@ -1907,9 +1907,18 @@ private:
                 const Id new_x = OpSelect(
                     f32_id, is_flat, cx,
                     OpFMul(f32_id, cx, OpCompositeExtract(f32_id, wide_vec, 0u)));
+                const Id flat_y = OpFMul(f32_id, cy, OpCompositeExtract(f32_id, wide_vec, 2u));
+                const Id snap_h = OpCompositeExtract(f32_id, wide_vec, 3u);
+                const Id do_snap = OpFOrdGreaterThan(bool_id, snap_h, ConstF32(0.f));
+                const Id safe_h = OpSelect(f32_id, do_snap, snap_h, ConstF32(1.f));
+                const Id snapped_flat_y = OpFDiv(
+                    f32_id,
+                    OpFloor(f32_id,
+                            OpFAdd(f32_id, OpFMul(f32_id, flat_y, safe_h), ConstF32(0.5f))),
+                    safe_h);
+                const Id final_flat_y = OpSelect(f32_id, do_snap, snapped_flat_y, flat_y);
                 const Id new_y = OpSelect(
-                    f32_id, is_flat,
-                    OpFMul(f32_id, cy, OpCompositeExtract(f32_id, wide_vec, 2u)),
+                    f32_id, is_flat, final_flat_y,
                     OpFMul(f32_id, cy, OpCompositeExtract(f32_id, wide_vec, 1u)));
                 clip_pos = OpCompositeInsert(vec4_id, new_x, clip_pos, 0u);
                 clip_pos = OpCompositeInsert(vec4_id, new_y, clip_pos, 1u);
@@ -1949,8 +1958,14 @@ private:
                 vec4_id, semantic(VSOutputAttributes::COLOR_R),
                 semantic(VSOutputAttributes::COLOR_G), semantic(VSOutputAttributes::COLOR_B),
                 semantic(VSOutputAttributes::COLOR_A));
+            // Real PICA200 quantizes vertex output color to 8-bit via min(floor(abs(c) * 256), 255).
+            const Id color_u8 = OpFMin(
+                vec4_id,
+                OpFloor(vec4_id,
+                        OpVectorTimesScalar(vec4_id, OpFAbs(vec4_id, vtx_color), ConstF32(256.f))),
+                ConstVec4(255.f, 255.f, 255.f, 255.f));
             OpStore(out_primary_color_id,
-                    OpFMin(vec4_id, OpFAbs(vec4_id, vtx_color), ConstVec4(1.f, 1.f, 1.f, 1.f)));
+                    OpVectorTimesScalar(vec4_id, color_u8, ConstF32(1.f / 255.f)));
 
             OpStore(out_texcoord0_id,
                     OpCompositeConstruct(vec2_id, semantic(VSOutputAttributes::TEXCOORD0_U),
@@ -2289,9 +2304,17 @@ protected:
                 bool_id, OpFAbs(f32_id, OpFSub(f32_id, cw, ConstF32(1.f))), ConstF32(0.0001f));
             const Id new_x = OpSelect(f32_id, is_flat, cx,
                                       OpFMul(f32_id, cx, OpCompositeExtract(f32_id, wide_vec, 0u)));
+            const Id flat_y = OpFMul(f32_id, cy, OpCompositeExtract(f32_id, wide_vec, 2u));
+            const Id snap_h = OpCompositeExtract(f32_id, wide_vec, 3u);
+            const Id do_snap = OpFOrdGreaterThan(bool_id, snap_h, ConstF32(0.f));
+            const Id safe_h = OpSelect(f32_id, do_snap, snap_h, ConstF32(1.f));
+            const Id snapped_flat_y = OpFDiv(
+                f32_id,
+                OpFloor(f32_id, OpFAdd(f32_id, OpFMul(f32_id, flat_y, safe_h), ConstF32(0.5f))),
+                safe_h);
+            const Id final_flat_y = OpSelect(f32_id, do_snap, snapped_flat_y, flat_y);
             const Id new_y =
-                OpSelect(f32_id, is_flat,
-                         OpFMul(f32_id, cy, OpCompositeExtract(f32_id, wide_vec, 2u)),
+                OpSelect(f32_id, is_flat, final_flat_y,
                          OpFMul(f32_id, cy, OpCompositeExtract(f32_id, wide_vec, 1u)));
             clip_pos = OpCompositeInsert(vec4_id, new_x, clip_pos, 0u);
             clip_pos = OpCompositeInsert(vec4_id, new_y, clip_pos, 1u);
@@ -2381,7 +2404,14 @@ public:
             OpFunction(void_id, spv::FunctionControlMask::MaskNone, TypeFunction(void_id));
         AddLabel(OpLabel());
 
-        OpStore(out_primary_color_id, OpLoad(vec4_id, in_color));
+        const Id in_color_val = OpLoad(vec4_id, in_color);
+        const Id color_u8 = OpFMin(
+            vec4_id,
+            OpFloor(vec4_id,
+                    OpVectorTimesScalar(vec4_id, OpFAbs(vec4_id, in_color_val), ConstF32(256.f))),
+            ConstVec4(255.f, 255.f, 255.f, 255.f));
+        OpStore(out_primary_color_id,
+                OpVectorTimesScalar(vec4_id, color_u8, ConstF32(1.f / 255.f)));
         OpStore(out_texcoord0_id, OpLoad(vec2_id, in_tc0));
         OpStore(out_texcoord1_id, OpLoad(vec2_id, in_tc1));
         OpStore(out_texcoord2_id, OpLoad(vec2_id, in_tc2));
@@ -2484,8 +2514,13 @@ public:
                 semantic(vtx, VSOutputAttributes::COLOR_G),
                 semantic(vtx, VSOutputAttributes::COLOR_B),
                 semantic(vtx, VSOutputAttributes::COLOR_A));
+            const Id color_u8 = OpFMin(
+                vec4_id,
+                OpFloor(vec4_id,
+                        OpVectorTimesScalar(vec4_id, OpFAbs(vec4_id, vtx_color), ConstF32(256.f))),
+                ConstVec4(255.f, 255.f, 255.f, 255.f));
             OpStore(out_primary_color_id,
-                    OpFMin(vec4_id, OpFAbs(vec4_id, vtx_color), ConstVec4(1.f, 1.f, 1.f, 1.f)));
+                    OpVectorTimesScalar(vec4_id, color_u8, ConstF32(1.f / 255.f)));
 
             OpStore(out_texcoord0_id,
                     OpCompositeConstruct(vec2_id, semantic(vtx, VSOutputAttributes::TEXCOORD0_U),

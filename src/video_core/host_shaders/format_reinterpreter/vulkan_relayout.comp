@@ -7,20 +7,19 @@
 // DEPTH_SOURCE) depth and stencil, or (with RGB8_SOURCE) three bytes to a pixel.
 
 #version 450 core
-#extension GL_EXT_samplerless_texture_functions : require
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 #ifdef DEPTH_SOURCE
-layout(set = 0, binding = 0) uniform highp texture2D depth;
+layout(set = 0, binding = 0) uniform highp sampler2D depth;
 #ifdef STENCIL_BYTES
 // The stencil, copied into a buffer a byte a texel (an image whose stencil is sampled could not
 // be compressed on every GPU): stencil_at is where the copy begins and its row length
-layout(set = 0, binding = 3) uniform lowp utextureBuffer stencil_bytes;
+layout(set = 0, binding = 3) uniform lowp usamplerBuffer stencil_bytes;
 #else
-layout(set = 0, binding = 1) uniform lowp utexture2D stencil;
+layout(set = 0, binding = 1) uniform lowp usampler2D stencil;
 #endif
 #else
-layout(set = 0, binding = 0) uniform highp texture2D source;
+layout(set = 0, binding = 0) uniform highp sampler2D source;
 #endif
 layout(set = 0, binding = 2, rgba8) uniform highp writeonly image2D dest;
 
@@ -154,16 +153,17 @@ void main() {
     highp ivec2 src_coord = SourceTexel(src_index, in_pixel, pixel_size);
 
 #ifdef DEPTH_SOURCE
-    highp uint depth_val = uint(texelFetch(depth, src_coord, 0).x * (exp2(32.0) - 1.0));
+    highp uint depth_val =
+        min(uint(round(texelFetch(depth, src_coord, 0).x * 16777215.0)), 0x00FFFFFFu);
 #ifdef STENCIL_BYTES
     lowp uint stencil_val =
         texelFetch(stencil_bytes, stencil_at.x + src_coord.y * stencil_at.y + src_coord.x).x;
 #else
     lowp uint stencil_val = texelFetch(stencil, src_coord, 0).x;
 #endif
-    highp uvec4 components =
-        uvec4(stencil_val, (uvec3(depth_val) >> uvec3(24u, 16u, 8u)) & 0x000000FFu);
-    imageStore(dest, dst_coord, vec4(components) / (exp2(8.0) - 1.0));
+    highp uvec4 components = uvec4(stencil_val, (depth_val >> 16u) & 0xFFu,
+                                   (depth_val >> 8u) & 0xFFu, depth_val & 0xFFu);
+    imageStore(dest, dst_coord, vec4(components) / 255.0);
 #else
     imageStore(dest, dst_coord, texelFetch(source, src_coord, 0));
 #endif

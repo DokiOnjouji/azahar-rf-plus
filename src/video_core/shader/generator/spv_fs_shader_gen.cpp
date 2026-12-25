@@ -43,9 +43,15 @@ void FragmentModule::Generate() {
     AddLabel(OpLabel());
 
     legacy_rounding = false;
-    relaxed = half_combiners;
-    rounded_primary_color = Byteround(OpLoad(vec_ids.Get(4), primary_color_id), 4);
-    relaxed = false;
+    // Real PICA200 truncates interpolated primary_color to 8-bit in FP32 before TEV stages.
+    const Id raw_primary_color{OpLoad(vec_ids.Get(4), primary_color_id)};
+    const Id primary_u8{OpFloor(
+        vec_ids.Get(4),
+        OpFAdd(vec_ids.Get(4),
+               OpVectorTimesScalar(vec_ids.Get(4), raw_primary_color, ConstF32(255.f)),
+               ConstF32(1e-4f, 1e-4f, 1e-4f, 1e-4f)))};
+    rounded_primary_color =
+        Snapped(OpVectorTimesScalar(vec_ids.Get(4), primary_u8, ConstF32(1.f / 255.f)));
     // Without lighting both of its colours stay this zero, which the combiner stages that
     // take them then know
     primary_fragment_color = Note(ConstF32(0.f, 0.f, 0.f, 0.f), KnownZero | KnownRounded);
@@ -221,16 +227,20 @@ void FragmentModule::WriteFog() {
     Id fog_factor{OpFma(f32_id, fog_f, fog_lut_g, fog_lut_r)};
     fog_factor = OpFClamp(f32_id, fog_factor, ConstF32(0.f), ConstF32(1.f));
 
-    // Blend the fog
-    relaxed = half_combiners;
+    // Blend the fog and truncate to 8-bit (matching PICA200 hardware and SW rasterizer).
     const Id tex_env_rgb{
         OpVectorShuffle(vec_ids.Get(3), combiner_output, combiner_output, 0, 1, 2)};
     const Id fog_color{GetShaderDataMember(vec_ids.Get(3), ConstS32(19))};
     const Id fog_factor_rgb{
         OpCompositeConstruct(vec_ids.Get(3), fog_factor, fog_factor, fog_factor)};
-    const Id fog_result{OpFMix(vec_ids.Get(3), fog_color, tex_env_rgb, fog_factor_rgb)};
-    combiner_output = OpVectorShuffle(vec_ids.Get(4), fog_result, combiner_output, 0, 1, 2, 6);
-    relaxed = false;
+    const Id fog_mixed{OpFMix(vec_ids.Get(3), fog_color, tex_env_rgb, fog_factor_rgb)};
+    const Id fog_u8{OpFloor(
+        vec_ids.Get(3),
+        OpFAdd(vec_ids.Get(3), OpVectorTimesScalar(vec_ids.Get(3), fog_mixed, ConstF32(255.f)),
+               ConstF32(1e-4f, 1e-4f, 1e-4f)))};
+    const Id fog_result{OpVectorTimesScalar(vec_ids.Get(3), fog_u8, ConstF32(1.f / 255.f))};
+    combiner_output =
+        Snapped(OpVectorShuffle(vec_ids.Get(4), fog_result, combiner_output, 0, 1, 2, 6));
 }
 
 void FragmentModule::WriteGas() {
@@ -284,8 +294,11 @@ void FragmentModule::WriteLighting() {
         const Id texel{
             OpFunctionCall(vec_ids.Get(4), sample_tex_unit_func[lighting.bump_selector])};
         const Id texel_rgb{OpVectorShuffle(vec_ids.Get(3), texel, texel, 0, 1, 2)};
-        const Id rgb_mul_two{OpVectorTimesScalar(vec_ids.Get(3), texel_rgb, ConstF32(2.f))};
-        return OpFSub(vec_ids.Get(3), rgb_mul_two, ConstF32(1.f, 1.f, 1.f));
+        // Real PICA200 decodes 8-bit bump texels as (tex_u8 - 128) / 128 = tex * (255/128) - 1,
+        // so neutral 0x80 maps to exact 0.0 (verified on N3DS hardware).
+        const Id rgb_scaled{
+            OpVectorTimesScalar(vec_ids.Get(3), texel_rgb, ConstF32(255.f / 128.f))};
+        return OpFSub(vec_ids.Get(3), rgb_scaled, ConstF32(1.f, 1.f, 1.f));
     };
 
     if (lighting.bump_mode == LightingRegs::LightingBumpMode::NormalMap) {
@@ -857,8 +870,12 @@ void FragmentModule::WriteTevStage(s32 index) {
         Id color_output{Byteround(AppendColorCombiner(stage.color_op), 3)};
         Id alpha_output{};
 
-        if (stage.color_op == TevStageConfig::Operation::Dot3_RGBA) {
-            // result of Dot3_RGBA operation is also placed to the alpha component
+        if (stage.color_op == TevStageConfig::Operation::Dot3_RGBA ||
+            (stage.color_op == TevStageConfig::Operation::Dot3_RGB &&
+             (stage.alpha_op == TevStageConfig::Operation::Dot3_RGB ||
+              stage.alpha_op == TevStageConfig::Operation::Dot3_RGBA))) {
+            // Real PICA200 hardware outputs the RGB dot3 result to alpha both when color_op is
+            // Dot3_RGBA and when alpha_op itself is set to Dot3_RGB/Dot3_RGBA.
             alpha_output = Snapped(OpCompositeExtract(f32_id, color_output, 0));
         } else {
             alpha_results_1 =
@@ -1117,8 +1134,10 @@ Id FragmentModule::AppendProcTexCombineAndMap(ProcTexCombiner combiner, Id u, Id
         case TexturingRegs::ProcTexCombiner::Max:
             return OpFMax(f32_id, u, v);
         case TexturingRegs::ProcTexCombiner::RMax: {
-            const Id r{OpFma(f32_id, OpFAdd(f32_id, u, v), ConstF32(0.5f), OpSqrt(f32_id, u2v2))};
-            return OpFMin(f32_id, OpFMul(f32_id, r, ConstF32(0.5f)), ConstF32(1.f));
+            // Real PICA200 clamps sqrt(u^2 + v^2) to 1.0 before averaging with (u + v) * 0.5.
+            const Id clamped_sqrt{OpFMin(f32_id, OpSqrt(f32_id, u2v2), ConstF32(1.f))};
+            const Id r{OpFma(f32_id, OpFAdd(f32_id, u, v), ConstF32(0.5f), clamped_sqrt)};
+            return OpFMul(f32_id, r, ConstF32(0.5f));
         }
         default:
             LOG_CRITICAL(Render, "Unknown combiner {}", combiner);
@@ -1698,7 +1717,13 @@ Id FragmentModule::LookupLightingLUT(Id lut_index, Id index, Id delta) {
     const Id entry{OpImageFetch(vec_ids.Get(4), texture_buffer_lut_lf, coord)};
     const Id entry_r{OpCompositeExtract(f32_id, entry, 0)};
     const Id entry_g{OpCompositeExtract(f32_id, entry, 1)};
-    return OpFma(f32_id, entry_g, delta, entry_r);
+    // PICA200 lighting LUTs interpolate with a 4-bit fractional delta (8.4 fixed-point input,
+    // verified on real N3DS spotlight cone edge in pica200_tests 12_normalquat/03).
+    const Id clamped_delta{OpFClamp(f32_id, delta, ConstF32(0.f), ConstF32(1.f))};
+    const Id quant_delta{OpFMul(
+        f32_id, OpFloor(f32_id, OpFMul(f32_id, clamped_delta, ConstF32(16.f))),
+        ConstF32(1.f / 16.f))};
+    return OpFma(f32_id, entry_g, quant_delta, entry_r);
 }
 
 Id FragmentModule::GetSource(TevStageConfig::Source source, s32 index) {
@@ -1929,12 +1954,16 @@ Id FragmentModule::AppendColorCombiner(Pica::TexturingRegs::TevStageConfig::Oper
         }
         break;
     case Operation::Dot3_RGB:
-    case Operation::Dot3_RGBA:
-        color = OpDot(f32_id, OpFSub(vec_ids.Get(3), color_results_1, half_vec),
-                      OpFSub(vec_ids.Get(3), color_results_2, half_vec));
-        color = OpFMul(f32_id, color, ConstF32(4.f));
+    case Operation::Dot3_RGBA: {
+        // Real PICA200 centers 8-bit DOT3 operands at 128 (0x80) and divides by 64:
+        // ((a - 128) * (b - 128)) / 64 in [0, 255] == dot(a - 128/255, b - 128/255) * (255/64).
+        const Id dot3_bias{ConstF32(128.f / 255.f, 128.f / 255.f, 128.f / 255.f)};
+        color = OpDot(f32_id, OpFSub(vec_ids.Get(3), color_results_1, dot3_bias),
+                      OpFSub(vec_ids.Get(3), color_results_2, dot3_bias));
+        color = OpFMul(f32_id, color, ConstF32(255.f / 64.f));
         color = OpCompositeConstruct(vec_ids.Get(3), color, color, color);
         break;
+    }
     default:
         color = zero_vec;
         LOG_CRITICAL(Render, "Unknown color combiner operation: {}", operation);
@@ -2020,6 +2049,14 @@ Id FragmentModule::AppendAlphaCombiner(TevStageConfig::Operation operation) {
             color = OpFMul(f32_id, color, alpha_results_3);
         }
         break;
+    case Operation::Dot3_RGB:
+    case Operation::Dot3_RGBA: {
+        const Id dot3_bias{ConstF32(128.f / 255.f, 128.f / 255.f, 128.f / 255.f)};
+        color = OpDot(f32_id, OpFSub(vec_ids.Get(3), color_results_1, dot3_bias),
+                      OpFSub(vec_ids.Get(3), color_results_2, dot3_bias));
+        color = OpFMul(f32_id, color, ConstF32(255.f / 64.f));
+        break;
+    }
     default:
         color = ConstF32(0.f);
         LOG_CRITICAL(Render, "Unknown alpha combiner operation: {}", operation);

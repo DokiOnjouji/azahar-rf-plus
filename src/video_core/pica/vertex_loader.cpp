@@ -8,7 +8,8 @@
 
 namespace Pica {
 
-VertexLoader::VertexLoader(Memory::MemorySystem& memory_, const PipelineRegs& regs)
+VertexLoader::VertexLoader(Memory::MemorySystem& memory_, const PipelineRegs& regs,
+                           bool is_indexed)
     : memory{memory_} {
     const auto& attribute_config = regs.vertex_attributes;
     num_total_attributes = attribute_config.GetNumTotalAttributes();
@@ -22,6 +23,7 @@ VertexLoader::VertexLoader(Memory::MemorySystem& memory_, const PipelineRegs& re
     // Setup attribute data from loaders
     for (u32 loader = 0; loader < 12; ++loader) {
         const auto& loader_config = attribute_config.attribute_loaders[loader];
+        const u32 effective_stride = attribute_config.GetLoaderStride(loader, is_indexed);
 
         u32 offset = 0;
 
@@ -39,8 +41,7 @@ VertexLoader::VertexLoader(Memory::MemorySystem& memory_, const PipelineRegs& re
                 offset = Common::AlignUp(offset,
                                          attribute_config.GetElementSizeInBytes(attribute_index));
                 vertex_attribute_sources[attribute_index] = loader_config.data_offset + offset;
-                vertex_attribute_strides[attribute_index] =
-                    static_cast<u32>(loader_config.byte_count);
+                vertex_attribute_strides[attribute_index] = effective_stride;
                 vertex_attribute_formats[attribute_index] =
                     attribute_config.GetFormat(attribute_index);
                 vertex_attribute_elements[attribute_index] =

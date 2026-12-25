@@ -566,11 +566,23 @@ class GameAdapter(
         } else {
             loadStateButton.setOnClickListener {
                 val labels = savestates.map { info ->
+                    val risky = info.riskFlags != 0
                     if (info.slot == NativeLibrary.QUICKSAVE_SLOT) {
-                        context.getString(R.string.emulation_occupied_quicksave_slot, info.time)
+                        context.getString(
+                            if (risky) {
+                                R.string.emulation_occupied_quicksave_slot_warning
+                            } else {
+                                R.string.emulation_occupied_quicksave_slot
+                            },
+                            info.time
+                        )
                     } else {
                         context.getString(
-                            R.string.emulation_occupied_state_slot,
+                            if (risky) {
+                                R.string.emulation_occupied_state_slot_warning
+                            } else {
+                                R.string.emulation_occupied_state_slot
+                            },
                             info.slot,
                             info.time
                         )
@@ -581,15 +593,38 @@ class GameAdapter(
                     .setTitle(R.string.emulation_load_state)
                     .setItems(labels) { _, which ->
                         val chosen = savestates[which]
-                        preferences.edit()
-                            .putLong(holder.game.keyLastPlayedTime, System.currentTimeMillis())
-                            .apply()
-                        bottomSheetDialog.dismiss()
-                        val action = HomeNavigationDirections.actionGlobalEmulationActivity(
-                            holder.game,
-                            chosen.slot
-                        )
-                        view.findNavController().navigate(action)
+                        val launchSlot: (Boolean) -> Unit = { allowRisky ->
+                            NativeLibrary.setStartupLoadStateForce(allowRisky)
+                            preferences.edit()
+                                .putLong(holder.game.keyLastPlayedTime, System.currentTimeMillis())
+                                .apply()
+                            bottomSheetDialog.dismiss()
+                            val action = HomeNavigationDirections.actionGlobalEmulationActivity(
+                                holder.game,
+                                chosen.slot
+                            )
+                            view.findNavController().navigate(action)
+                        }
+                        if (chosen.riskFlags != 0) {
+                            val reason = chosen.warningSummary.ifEmpty {
+                                context.getString(R.string.savestate_risk_default_reason)
+                            }
+                            MaterialAlertDialogBuilder(context)
+                                .setTitle(R.string.savestate_risk_dialog_title)
+                                .setMessage(
+                                    context.getString(
+                                        R.string.savestate_risk_dialog_message,
+                                        reason
+                                    )
+                                )
+                                .setNegativeButton(android.R.string.cancel, null)
+                                .setPositiveButton(R.string.savestate_load_anyway) { _, _ ->
+                                    launchSlot(true)
+                                }
+                                .show()
+                        } else {
+                            launchSlot(false)
+                        }
                     }
                     .setNegativeButton(android.R.string.cancel, null)
                     .show()

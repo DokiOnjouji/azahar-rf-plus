@@ -93,6 +93,18 @@ struct PicaCore::ListRepeat : ListRepeatPolicy::Thresholds {
     /// geometry shader; the default attributes; the tables; the vertex data; the textures
     static constexpr u32 KEY_PARTS = 26;
     using KeyParts = std::array<u64, KEY_PARTS>;
+    /// Target framebuffer & rasterizer registers from the first draw of a kept run.
+    /// Command lists can write new framebuffer/viewport registers after their final draw
+    /// before the list ends (e.g. Animal Crossing: New Leaf's shadow-map list switches back
+    /// to the main color buffer after its last shadow draw), or between the last kept prefix
+    /// draw and the next draw. Restoring these registers around rasterizer list-result calls
+    /// ensures RasterizerCache::GetFramebufferSurfaces resolves the target the kept draws
+    /// actually rendered into rather than a subsequent pass's target.
+    struct TargetRegs {
+        FramebufferRegs framebuffer{};
+        RasterizerRegs rasterizer{};
+    };
+
     struct Record {
         PAddr addr{};
         u32 size{};
@@ -135,6 +147,8 @@ struct PicaCore::ListRepeat : ListRepeatPolicy::Thresholds {
         /// The draws at the start found the same as the run before, the last time it differed:
         /// the next recorded run keeps its image there, if they are enough (MIN_PREFIX)
         u32 stable{};
+        /// Target framebuffer & rasterizer registers of the kept draws (see TargetRegs)
+        TargetRegs target_regs{};
         /// What the geometry shader's draws up to the kept image left that a draw carried out
         /// changes and the registers do not tell: b15, which the pipeline sets after every
         /// invocation, and the shader unit, whose registers last from one invocation to the
@@ -216,6 +230,7 @@ struct PicaCore::ListRepeat : ListRepeatPolicy::Thresholds {
     }
 
     Common::Rectangle<s32> area{};
+    TargetRegs target_regs{};
     PAddr color{};
     PAddr depth{};
     u32 color_bytes{};
@@ -496,22 +511,16 @@ public:
             Cover();
             return covers;
         }
-        // A mesh: looked at only where it would reset the depth buffer (a backdrop drawn
-        // with the depth test at always), which is what makes it worth shading hundreds
-        // of vertices here
-        if (!large_known) {
-            large_covers = !immediate && May().depth_values &&
-                           pica.LargeMeshCoversPixels(is_indexed, StateHash(false));
-            large_known = true;
-        }
+        LargeCover();
         return large_covers;
     }
     bool CoversViewportExactly() override {
-        if (IsLarge()) {
-            return false;
+        if (!IsLarge()) {
+            Cover();
+            return covers && exactly;
         }
-        Cover();
-        return covers && exactly;
+        LargeCover();
+        return large_covers && large_exact;
     }
     bool CoverTestIsCostly() const override {
         return !immediate && IsLarge();
@@ -586,6 +595,13 @@ private:
             cover_known = true;
         }
     }
+    void LargeCover() {
+        if (!large_known) {
+            large_covers = !immediate && (May().color || May().depth_values) &&
+                           pica.LargeMeshCoversPixels(is_indexed, StateHash(false), &large_exact);
+            large_known = true;
+        }
+    }
 
     PicaCore& pica;
     bool is_indexed;
@@ -596,6 +612,7 @@ private:
     bool exactly{};
     bool large_known{};
     bool large_covers{};
+    bool large_exact{};
     bool output_known{};
     bool output_ok{};
     u64 output_hash{};

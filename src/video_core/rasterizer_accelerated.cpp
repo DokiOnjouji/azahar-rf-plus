@@ -146,18 +146,21 @@ RasterizerAccelerated::VertexArrayInfo RasterizerAccelerated::AnalyzeVertexArray
         vertex_max = regs.pipeline.vertex_offset + regs.pipeline.num_vertices - 1;
     }
 
-    return MakeVertexArrayInfo(vertex_min, vertex_max, stride_alignment);
+    return MakeVertexArrayInfo(vertex_min, vertex_max, stride_alignment, is_indexed);
 }
 
 RasterizerAccelerated::VertexArrayInfo RasterizerAccelerated::MakeVertexArrayInfo(
-    u32 vertex_min, u32 vertex_max, u32 stride_alignment) const {
+    u32 vertex_min, u32 vertex_max, u32 stride_alignment, bool is_indexed) const {
+    const auto& vertex_attributes = regs.pipeline.vertex_attributes;
     const u32 vertex_num = vertex_max - vertex_min + 1;
     u32 vs_input_size = 0;
-    for (const auto& loader : regs.pipeline.vertex_attributes.attribute_loaders) {
-        if (loader.component_count != 0) {
-            const u32 aligned_stride =
-                Common::AlignUp(static_cast<u32>(loader.byte_count), stride_alignment);
-            vs_input_size += Common::AlignUp(aligned_stride * vertex_num, 4);
+    for (std::size_t i = 0; i < std::size(vertex_attributes.attribute_loaders); ++i) {
+        const auto& loader = vertex_attributes.attribute_loaders[i];
+        if (loader.component_count != 0 && loader.byte_count != 0) {
+            const u32 stride = vertex_attributes.GetLoaderStride(i, is_indexed);
+            const u32 aligned_stride = Common::AlignUp(stride, stride_alignment);
+            const u32 tail_pad = (stride % 4 != 0) ? 4u : 0u;
+            vs_input_size += Common::AlignUp(aligned_stride * vertex_num + tail_pad, 4);
         }
     }
 
@@ -259,7 +262,8 @@ void RasterizerAccelerated::SyncDrawUniforms() {
 
     // How this draw is scaled for a top screen shown at another shape than the console's
     const auto& wide = pica.GetWideScales();
-    if (const Common::Vec4f scales{wide.x, wide.y, wide.flat, 0.f}; scales != vs_data.wide) {
+    const f32 snap_w = wide.snap_flat ? vs_data.wide.w : 0.f;
+    if (const Common::Vec4f scales{wide.x, wide.y, wide.flat, snap_w}; scales != vs_data.wide) {
         vs_data.wide = scales;
         vs_data_dirty = true;
     }
@@ -360,8 +364,9 @@ void RasterizerAccelerated::SyncDrawUniforms() {
         }
         fs_data.light_src[light_index].position = position;
         fs_data.light_src[light_index].position_length = position_length;
+        // GPUREG_LIGHTi_SPOTDIR is signed 13-bit 1.1.11 fixed-point (11 fractional bits -> /2048).
         fs_data.light_src[light_index].spot_direction = {
-            light.spot_x / 2047.0f, light.spot_y / 2047.0f, light.spot_z / 2047.0f};
+            light.spot_x / 2048.0f, light.spot_y / 2048.0f, light.spot_z / 2048.0f};
         fs_data.light_src[light_index].dist_atten_bias =
             Pica::f20::FromRaw(light.dist_atten_bias).ToFloat32();
         fs_data.light_src[light_index].dist_atten_scale =

@@ -50,6 +50,27 @@ struct Segment {
 /// A stretch of the code as mapped: where it begins in it and how many bytes it has
 using Stretch = std::pair<u32, u32>;
 
+/// Lightweight fingerprint of the currently booted game's code & mod configuration for save states.
+struct SnapshotInfo {
+    bool valid = false;
+    u64 base_code_hash = 0;
+    u64 patched_code_hash = 0;
+    u32 extra_bss_size = 0;
+    bool has_external_code_patch = false;
+    bool has_external_exheader = false;
+    std::string mod_name{};
+};
+
+/// Summary of what Restore() had to modify when reconciling a loaded save state's code/data.
+struct RestoreReport {
+    bool attempted = false;
+    bool refused = false;
+    std::string refusal_reason{};
+    std::size_t code_rewritten_bytes = 0;
+    std::size_t data_rewritten_bytes = 0;
+    u32 mapped_bss_bytes = 0;
+};
+
 /// The stretches an IPS patch writes
 std::vector<Stretch> IpsStretches(const std::vector<u8>& ips);
 
@@ -65,9 +86,13 @@ std::vector<Stretch> IpsStretches(const std::vector<u8>& ips);
  */
 void Keep(u64 program_id, const std::array<Segment, 3>& segments, std::vector<u8> made,
           std::vector<u8> cartridge, u32 own_data_size, std::string patch,
-          std::vector<Stretch> written);
+          std::vector<Stretch> written, bool has_external_code_patch = false,
+          bool has_external_exheader = false);
+
+/// Returns the boot-code snapshot metadata if the currently kept boot matches `program_id`.
+SnapshotInfo CurrentSnapshot(u64 program_id);
 
 /// After a save state was loaded: gives the game's process the code this boot made, see above
-void Restore(Core::System& system);
+RestoreReport Restore(Core::System& system);
 
 } // namespace Loader::BootCode

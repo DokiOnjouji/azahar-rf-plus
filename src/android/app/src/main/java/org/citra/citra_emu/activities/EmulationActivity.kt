@@ -183,8 +183,16 @@ class EmulationActivity : AppCompatActivity() {
         ) {
             val requestedSlot = intent.getIntExtra("loadStateSlot", -1)
             if (requestedSlot >= 0) {
-                Log.info("[EmulationActivity] Loading save state slot $requestedSlot on running game")
-                NativeLibrary.loadState(requestedSlot)
+                val force = NativeLibrary.consumeStartupLoadStateForce()
+                Log.info(
+                    "[EmulationActivity] Loading save state slot $requestedSlot on running game" +
+                        if (force) " (risk acknowledged)" else ""
+                )
+                if (force) {
+                    NativeLibrary.loadStateForce(requestedSlot)
+                } else {
+                    NativeLibrary.loadState(requestedSlot)
+                }
                 return
             }
             Log.info("[EmulationActivity] Ignoring relaunch of the running game")
@@ -285,6 +293,7 @@ class EmulationActivity : AppCompatActivity() {
     // onWindowFocusChanged to prevent the unwanted status bar state.
     override fun onResume() {
         enableFullscreenImmersive()
+        RefreshRateUtil.reportDisplayRefreshInfo(this)
         if (isEmulationReady) {
             // If emulation is ready then unblock rotation
             isRotationBlocked = false

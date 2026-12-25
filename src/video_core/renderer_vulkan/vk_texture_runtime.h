@@ -23,6 +23,10 @@
 
 VK_DEFINE_HANDLE(VmaAllocation)
 
+namespace Memory {
+class MemorySystem;
+}
+
 namespace VideoCore {
 struct Material;
 }
@@ -142,10 +146,14 @@ class TextureRuntime {
     friend class Surface;
 
 public:
-    explicit TextureRuntime(const Instance& instance, Scheduler& scheduler,
-                            RenderManager& renderpass_cache, DescriptorUpdateQueue& update_queue,
-                            u32 num_swapchain_images);
+    explicit TextureRuntime(Memory::MemorySystem& memory, const Instance& instance,
+                            Scheduler& scheduler, RenderManager& renderpass_cache,
+                            DescriptorUpdateQueue& update_queue, u32 num_swapchain_images);
     ~TextureRuntime();
+
+    Memory::MemorySystem& GetMemory() const {
+        return memory;
+    }
 
     const Instance& GetInstance() const {
         return instance;
@@ -371,6 +379,7 @@ private:
                            std::span<const VideoCore::TextureCopy> copies);
 
 private:
+    Memory::MemorySystem& memory;
     const Instance& instance;
     Scheduler& scheduler;
     RenderManager& renderpass_cache;

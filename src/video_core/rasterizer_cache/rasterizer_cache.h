@@ -397,7 +397,17 @@ bool RasterizerCache<T>::AccelerateTextureCopy(const Pica::DisplayTransferConfig
     if (split_copy) {
         dst_params.levels = 1;
     }
-    dst_params.res_scale = src_info.res_scale;
+    const bool stepped_downscale = texel_stepped_policy.ShouldDownscaleTextureCopy({
+        .dst_addr = dst_params.addr,
+        .dst_width = dst_params.width,
+        .dst_height = dst_params.height,
+        .src_is_native = src_info.res_scale.IsNative(),
+        .dst_is_tiled = dst_params.is_tiled,
+        .dst_levels = dst_params.levels,
+        .output_gap = output_gap,
+        .frame = late_frame,
+    });
+    dst_params.res_scale = stepped_downscale ? Common::ResolutionScale{} : src_info.res_scale;
     dst_params.UpdateParams();
 
     // A game copies its finished picture of 240x400 into a texture of 256x512 and draws it
@@ -409,7 +419,7 @@ bool RasterizerCache<T>::AccelerateTextureCopy(const Pica::DisplayTransferConfig
     // with the most rows its buffer was sampled with of late, at the scale of what is copied,
     // and the texture is that surface.
     SurfaceId tall_id{};
-    if (dst_params.is_tiled && dst_params.levels == 1) {
+    if (!stepped_downscale && dst_params.is_tiled && dst_params.levels == 1) {
         SurfaceParams whole = dst_params;
         whole.width = whole.stride;
         whole.UpdateParams();
@@ -436,7 +446,8 @@ bool RasterizerCache<T>::AccelerateTextureCopy(const Pica::DisplayTransferConfig
     const int screen = ScreenOfBuffer(dst_params.GetInterval());
     NoteCopiedOut(SurfaceInterval{src_params.addr, src_params.end}, screen);
     const ScaleMatch dst_match =
-        screen == 1 && ScreensDiffer() ? ScaleMatch::Exact : ScaleMatch::Upscale;
+        (stepped_downscale || (screen == 1 && ScreensDiffer())) ? ScaleMatch::Exact
+                                                                : ScaleMatch::Upscale;
     auto [dst_surface_id, dst_rect] =
         tall_id ? std::make_pair(tall_id, slot_surfaces[tall_id].GetScaledSubRect(dst_params))
                 : GetSurfaceSubRect(dst_params, dst_match, false);
@@ -506,7 +517,24 @@ bool RasterizerCache<T>::AccelerateTextureCopy(const Pica::DisplayTransferConfig
     const u32 src_level = split_copy ? split_copy->level : src_surface.LevelOf(src_params.addr);
     const u32 dst_level = dst_surface.LevelOf(dst_params.addr);
     const auto emit_rect = [&](const Common::Rectangle<u32>& src_r,
-                               const Common::Rectangle<u32>& dst_r) -> bool {
+                               const Common::Rectangle<u32>& dst_r, u32 detail_w,
+                               u32 detail_h) -> bool {
+        if (stepped_downscale && dst_surface.res_scale.IsNative() &&
+            !src_surface.res_scale.IsNative()) {
+            const TextureBlit texture_blit = {
+                .src_level = src_level,
+                .dst_level = dst_level,
+                .src_rect = src_r,
+                .dst_rect = dst_r,
+                .averages = true,
+                .detail_width = detail_w,
+                .detail_height = detail_h,
+            };
+            if (!runtime.BlitTextures(src_surface, dst_surface, texture_blit)) {
+                return false;
+            }
+            return true;
+        }
         // Both rectangles describe the same guest pixels. A cached destination can have
         // a different host scale on either axis. A raw copy would write the wrong extent.
         if (!src_r.GetWidth() || !src_r.GetHeight() || !dst_r.GetWidth() || !dst_r.GetHeight()) {
@@ -554,6 +582,7 @@ bool RasterizerCache<T>::AccelerateTextureCopy(const Pica::DisplayTransferConfig
     if (split_copy) {
         const Common::Rectangle<u32> dst_unscaled = dst_surface.GetSubRect(dst_params);
         const u32 left_w = split_copy->dst_left_width;
+        const u32 right_w = split_copy->copy_width - left_w;
         const Common::Rectangle<u32> src_left =
             src_surface.Scaling().Rect(split_copy->src_left_strip);
         const Common::Rectangle<u32> src_right =
@@ -563,18 +592,22 @@ bool RasterizerCache<T>::AccelerateTextureCopy(const Pica::DisplayTransferConfig
         const Common::Rectangle<u32> dst_right = dst_surface.Scaling().Rect(
             {dst_unscaled.left + left_w, dst_unscaled.top, dst_unscaled.right,
              dst_unscaled.bottom});
+        const bool downscale_blit = stepped_downscale && dst_surface.res_scale.IsNative() &&
+                                    !src_surface.res_scale.IsNative();
         const bool same_scale = src_surface.Scaling() == dst_surface.Scaling();
-        const bool ok_left = same_scale || HasSameSize(src_left, dst_left);
-        const bool ok_right = same_scale || HasSameSize(src_right, dst_right);
-        if (!ok_left || !ok_right || src_surface.sample_count != dst_surface.sample_count) {
+        const bool ok_left = downscale_blit || same_scale || HasSameSize(src_left, dst_left);
+        const bool ok_right = downscale_blit || same_scale || HasSameSize(src_right, dst_right);
+        if (!ok_left || !ok_right ||
+            (!downscale_blit && src_surface.sample_count != dst_surface.sample_count)) {
             return false;
         }
-        if (!emit_rect(src_left, dst_left) || !emit_rect(src_right, dst_right)) {
+        if (!emit_rect(src_left, dst_left, left_w, split_copy->copy_height) ||
+            !emit_rect(src_right, dst_right, right_w, split_copy->copy_height)) {
             return false;
         }
     } else {
         const Common::Rectangle<u32> src_rect = src_info.Scaling().Rect(src_subrect);
-        if (!emit_rect(src_rect, dst_rect)) {
+        if (!emit_rect(src_rect, dst_rect, dst_params.width, dst_params.height)) {
             return false;
         }
     }
@@ -1286,6 +1319,10 @@ FramebufferHelper<T> RasterizerCache<T>::GetFramebufferSurfaces(bool using_color
                                                    late_frame)) {
             color_params.res_scale = Common::ResolutionScale{};
         }
+        if (using_depth_fb) {
+            texel_stepped_policy.NoteDepthUse(color_params.addr, color_params.width,
+                                              color_params.height, late_frame);
+        }
     }
     color_params.UpdateParams();
 
@@ -1421,7 +1458,27 @@ FramebufferHelper<T> RasterizerCache<T>::GetFramebufferSurfaces(bool using_color
         // clear, 4 million pixels a frame, more than drawing the bottom screen at 7x costs.)
         // A scale change inside the same composition does not start another screen.
         // Keep the existing full-overwrite optimization, but preserve partial draws.
-        const bool brings_color = !(color_overwritten && ScreensDiffer());
+        bool mismatched_stride_only = false;
+        if (color_overwritten && !ScreensDiffer() && !boost::icl::is_empty(color_vp_interval)) {
+            bool saw_mismatched = false;
+            bool saw_fill_or_matching = false;
+            ForEachSurfaceInRegion(
+                boost::icl::first(color_vp_interval), boost::icl::length(color_vp_interval),
+                [&](SurfaceId sid, Surface& other) {
+                    const SurfaceInterval overlap = other.GetInterval() & color_vp_interval;
+                    if (sid == color_id || boost::icl::is_empty(overlap) ||
+                        boost::icl::contains(other.invalid_regions, overlap)) {
+                        return;
+                    }
+                    if (other.type == SurfaceType::Fill || other.stride == color_params.stride) {
+                        saw_fill_or_matching = true;
+                    } else {
+                        saw_mismatched = true;
+                    }
+                });
+            mismatched_stride_only = saw_mismatched && !saw_fill_or_matching;
+        }
+        const bool brings_color = !(color_overwritten && (ScreensDiffer() || mismatched_stride_only));
         ValidateSurface(color_id, boost::icl::first(color_vp_interval),
                         boost::icl::length(color_vp_interval), true, brings_color,
                         ScreensDiffer() && !shadow_rendering && !mixed_color);
@@ -1758,7 +1815,7 @@ SurfaceId RasterizerCache<T>::FindMatch(const SurfaceParams& params, ScaleMatch 
     SurfaceInterval match_interval{};
     const bool valid_first =
         match_scale_type == ScaleMatch::Ignore &&
-        (ScreensDiffer() || IsNativeScaleBlurTarget(params));
+        (ScreensDiffer() || IsNativeScaleBlurTarget(params) || IsTexelStepped(params));
 
     ForEachSurfaceInRegion(params.addr, params.size, [&](SurfaceId surface_id, Surface& surface) {
         // A surface with half the scale along an axis only stands in for a request that asks
@@ -2343,6 +2400,7 @@ void RasterizerCache<T>::DownloadSurface(Surface& surface, SurfaceInterval inter
         return;
     }
 
+    memory.RecordRunAheadWritePAddr(flush_start, flush_end - flush_start);
     const auto download_dest = dest_ptr.GetWriteBytes(flush_end - flush_start);
     EncodeTexture(flush_info, flush_start, flush_end, staging.mapped, download_dest,
                   runtime.NeedsConversion(surface));
@@ -2454,37 +2512,20 @@ bool RasterizerCache<T>::ValidateByRelayout(SurfaceId surface_id, const SurfaceI
 
 template <class T>
 void RasterizerCache<T>::NoteTexelStepped(PAddr addr, u32 width, u32 height) {
-    if (width * height > MAX_TEXEL_STEPPED_PIXELS || resolution_scale_factor.IsNative()) {
+    if (resolution_scale_factor.IsNative()) {
         return;
     }
-    const auto known = std::ranges::find_if(texel_stepped_buffers, [&](const auto& buffer) {
-        return buffer.addr == addr && buffer.width == width && buffer.height == height;
-    });
-    if (known != texel_stepped_buffers.end()) {
-        known->seen = late_frame;
-        return;
+    if (texel_stepped_policy.NoteBuffer(addr, width, height, late_frame)) {
+        LOG_INFO(HW_GPU,
+                 "A filter steps through the {}x{} picture at {:08X} by its texels: what a "
+                 "transfer that halves puts there is given the detail the console has there",
+                 width, height, addr);
     }
-    // (In place of the one not seen for the longest, once there are this many)
-    static constexpr std::size_t MAX_BUFFERS = 16;
-    const TexelSteppedBuffer buffer{addr, width, height, late_frame};
-    if (texel_stepped_buffers.size() < MAX_BUFFERS) {
-        texel_stepped_buffers.push_back(buffer);
-    } else {
-        *std::ranges::min_element(texel_stepped_buffers, {}, &TexelSteppedBuffer::seen) = buffer;
-    }
-    LOG_INFO(HW_GPU,
-             "A filter steps through the {}x{} picture at {:08X} by its texels: what a transfer "
-             "that halves puts there is given the detail the console has there",
-             width, height, addr);
 }
 
 template <class T>
 bool RasterizerCache<T>::IsTexelStepped(const SurfaceParams& params) const {
-    return std::ranges::any_of(texel_stepped_buffers, [&](const auto& buffer) {
-        return buffer.addr == params.addr && buffer.width == params.width &&
-               buffer.height == params.height &&
-               late_frame - buffer.seen <= BUFFER_MEMORY_VBLANKS;
-    });
+    return texel_stepped_policy.IsTracked(params.addr, params.width, params.height, late_frame);
 }
 
 template <class T>
@@ -2659,6 +2700,7 @@ void RasterizerCache<T>::ClearAll(bool flush) {
         late_readback_states = {};
         downscaled_target_policy.Reset();
         blur_target_policy.Reset();
+        texel_stepped_policy.Reset();
         scale_policy.Reset();
         runtime.Finish();
         RunGarbageCollector(true);

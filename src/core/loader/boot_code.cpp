@@ -7,6 +7,7 @@
 #include <optional>
 #include <utility>
 #include <fmt/format.h>
+#include "common/cityhash.h"
 #include "common/logging/log.h"
 #include "core/arm/arm_interface.h"
 #include "core/core.h"
@@ -32,6 +33,10 @@ struct Kept {
     std::vector<u8> made;
     std::vector<u8> cartridge;
     u32 own_data_size = 0;
+    u64 base_code_hash = 0;
+    u64 patched_code_hash = 0;
+    bool has_external_code_patch = false;
+    bool has_external_exheader = false;
     std::string patch;
     std::vector<Stretch> written;
 };
@@ -129,7 +134,20 @@ std::vector<Stretch> IpsStretches(const std::vector<u8>& ips) {
 
 void Keep(u64 program_id, const std::array<Segment, 3>& segments, std::vector<u8> made,
           std::vector<u8> cartridge, u32 own_data_size, std::string patch,
-          std::vector<Stretch> written) {
+          std::vector<Stretch> written, bool has_external_code_patch,
+          bool has_external_exheader) {
+    const std::size_t code_ro_end =
+        std::max(segments[0].offset + segments[0].size, segments[1].offset + segments[1].size);
+    const auto hash_code_ro = [code_ro_end](const std::vector<u8>& buf) -> u64 {
+        const std::size_t len = std::min(buf.size(), code_ro_end);
+        if (len == 0) {
+            return 0;
+        }
+        return Common::CityHash64(reinterpret_cast<const char*>(buf.data()), len);
+    };
+    const u64 base_hash = hash_code_ro(cartridge);
+    const u64 patched_hash = hash_code_ro(made);
+
     std::scoped_lock lock{mutex};
     kept = Kept{
         .program_id = program_id,
@@ -137,15 +155,37 @@ void Keep(u64 program_id, const std::array<Segment, 3>& segments, std::vector<u8
         .made = std::move(made),
         .cartridge = std::move(cartridge),
         .own_data_size = own_data_size,
+        .base_code_hash = base_hash,
+        .patched_code_hash = patched_hash,
+        .has_external_code_patch = has_external_code_patch,
+        .has_external_exheader = has_external_exheader,
         .patch = std::move(patch),
         .written = std::move(written),
     };
 }
 
-void Restore(Core::System& system) {
+SnapshotInfo CurrentSnapshot(u64 program_id) {
+    std::scoped_lock lock{mutex};
+    if (kept.program_id == 0 || kept.program_id != program_id) {
+        return {};
+    }
+    const Segment& data = kept.segments[2];
+    return SnapshotInfo{
+        .valid = true,
+        .base_code_hash = kept.base_code_hash,
+        .patched_code_hash = kept.patched_code_hash,
+        .extra_bss_size = data.size > kept.own_data_size ? (data.size - kept.own_data_size) : 0,
+        .has_external_code_patch = kept.has_external_code_patch,
+        .has_external_exheader = kept.has_external_exheader,
+        .mod_name = kept.patch,
+    };
+}
+
+RestoreReport Restore(Core::System& system) {
+    RestoreReport report{};
     std::scoped_lock lock{mutex};
     if (kept.program_id == 0) {
-        return;
+        return report;
     }
     std::shared_ptr<Kernel::Process> process;
     for (const auto& candidate : system.Kernel().GetProcessList()) {
@@ -155,12 +195,20 @@ void Restore(Core::System& system) {
         }
     }
     if (!process) {
-        return;
+        return report;
     }
+    report.attempted = true;
     Kernel::CodeSet& state = *process->codeset;
     const Segment& text = kept.segments[0];
     const Segment& ro = kept.segments[1];
     const Segment& data = kept.segments[2];
+
+    const auto refuse_with = [&](const std::string& why) -> RestoreReport {
+        Refuse(why);
+        report.refused = true;
+        report.refusal_reason = why;
+        return report;
+    };
 
     // The same version of the game: its code laid out as this boot's, and the same but for what
     // patches wrote
@@ -168,20 +216,17 @@ void Restore(Core::System& system) {
         if (state.segments[i].addr != kept.segments[i].addr ||
             state.segments[i].size != kept.segments[i].size ||
             state.segments[i].offset != kept.segments[i].offset) {
-            Refuse("it was saved with another version of the game");
-            return;
+            return refuse_with("it was saved with another version of the game");
         }
     }
     if (state.DataSegment().addr != data.addr || state.DataSegment().offset != data.offset) {
-        Refuse("it was saved with another version of the game");
-        return;
+        return refuse_with("it was saved with another version of the game");
     }
     const std::size_t differing =
         CountDiffering(state.memory, kept.cartridge, text.offset, text.size) +
         CountDiffering(state.memory, kept.cartridge, ro.offset, ro.size);
     if (differing > MAX_PATCHED_BYTES) {
-        Refuse("it was saved with another version of the game");
-        return;
+        return refuse_with("it was saved with another version of the game");
     }
 
     auto& memory = system.Memory();
@@ -195,8 +240,7 @@ void Restore(Core::System& system) {
             &out, data.addr + state_data_size, data.size - state_data_size,
             Kernel::VMAPermission::ReadWrite, Kernel::MemoryState::Private, true);
         if (result != ResultSuccess) {
-            Refuse("the memory it needs is not free in it");
-            return;
+            return refuse_with("the memory it needs is not free in it");
         }
         mapped = data.size - state_data_size;
     }
@@ -373,6 +417,9 @@ void Restore(Core::System& system) {
     const std::size_t total = std::max(kept.made.size(), state.memory.size());
     state.memory.resize(total, 0);
     std::copy(kept.made.begin(), kept.made.end(), state.memory.begin());
+    if (kept.made.size() < state.memory.size()) {
+        std::fill(state.memory.begin() + kept.made.size(), state.memory.end(), 0);
+    }
     state.DataSegment().size = std::max(state_data_size, data.size);
 
     for (const auto& [address, size] : rewritten) {
@@ -380,6 +427,10 @@ void Restore(Core::System& system) {
             system.GetCore(core).InvalidateCacheRange(address, size);
         }
     }
+
+    report.code_rewritten_bytes = rewritten_bytes;
+    report.data_rewritten_bytes = data_bytes;
+    report.mapped_bss_bytes = mapped;
 
     // (What the game wrote into its code itself stays as the state has it)
     const std::string own_note =
@@ -390,13 +441,14 @@ void Restore(Core::System& system) {
     if (rewritten_bytes == 0 && data_bytes == 0 && mapped == 0 && values_changed == 0) {
         LOG_INFO(Loader, "Save state: the game's code is this boot's ({}){}",
                  kept.patch.empty() ? "no patch" : kept.patch, own_note);
-        return;
+        return report;
     }
     LOG_INFO(Loader,
              "Save state: the game's code made as this boot made it ({}): {} bytes of code in {} "
              "places rewritten, {} bytes of data, {} bytes of memory mapped for the mod{}",
              kept.patch.empty() ? "no patch" : kept.patch, rewritten_bytes, code_places,
              data_bytes, mapped, own_note);
+    return report;
 }
 
 } // namespace Loader::BootCode

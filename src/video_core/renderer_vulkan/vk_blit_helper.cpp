@@ -16,6 +16,7 @@
 #include "video_core/host_shaders/format_reinterpreter/vulkan_d16_to_rg8_comp.h"
 #include "video_core/host_shaders/format_reinterpreter/vulkan_d24s8_to_rgba8_comp.h"
 #include "video_core/host_shaders/format_reinterpreter/vulkan_d24s8_to_rgba8_ms_comp.h"
+#include "video_core/host_shaders/format_reinterpreter/vulkan_display_transfer_avg_frag.h"
 #include "video_core/host_shaders/format_reinterpreter/vulkan_relayout_comp.h"
 #include "video_core/host_shaders/format_reinterpreter/vulkan_rg8_to_d16_frag.h"
 #include "video_core/host_shaders/format_reinterpreter/vulkan_rgba4_to_rgb5a1_frag.h"
@@ -90,8 +91,8 @@ inline constexpr vk::PushConstantRange RELAYOUT_PUSH_CONSTANT_RANGE{
 // (The last binding of the first three is the stencil copied into a buffer, see CopyStencil.
 // The one before it stays for the multisampled conversion, which samples the stencil.)
 constexpr std::array<vk::DescriptorSetLayoutBinding, 4> COMPUTE_BINDINGS = {{
-    {0, vk::DescriptorType::eSampledImage, 1, vk::ShaderStageFlagBits::eCompute},
-    {1, vk::DescriptorType::eSampledImage, 1, vk::ShaderStageFlagBits::eCompute},
+    {0, vk::DescriptorType::eCombinedImageSampler, 1, vk::ShaderStageFlagBits::eCompute},
+    {1, vk::DescriptorType::eCombinedImageSampler, 1, vk::ShaderStageFlagBits::eCompute},
     {2, vk::DescriptorType::eStorageImage, 1, vk::ShaderStageFlagBits::eCompute},
     {3, vk::DescriptorType::eUniformTexelBuffer, 1, vk::ShaderStageFlagBits::eCompute},
 }};
@@ -469,7 +470,7 @@ BlitHelper::~BlitHelper() {
     for (const vk::ShaderModule module :
          {d24s8_to_rgba8_bytes_comp, depth_to_buffer_bytes_comp, relayout_depth_bytes_comp,
           blit_depth_stencil_bytes_frag, rg8_to_d16_frag, rgba8_to_d24s8_frag,
-          rgba4_to_rgb5a1_frag}) {
+          rgba4_to_rgb5a1_frag, display_transfer_avg_frag}) {
         if (module) {
             device.destroyShaderModule(module);
         }
@@ -658,12 +659,12 @@ bool BlitHelper::ConvertDS24S8ToRGBA8(Surface& source, Surface& dest,
 
     const auto descriptor_set = compute_provider.Commit();
     update_queue.AddImageSampler(descriptor_set, 0, 0, source.ImageView(ViewType::Depth, src_type),
-                                 VK_NULL_HANDLE, vk::ImageLayout::eDepthStencilReadOnlyOptimal);
+                                 nearest_sampler, vk::ImageLayout::eDepthStencilReadOnlyOptimal);
     if (stencil_at) {
         update_queue.AddTexelBuffer(descriptor_set, 3, stencil_view);
     } else {
         update_queue.AddImageSampler(descriptor_set, 1, 0,
-                                     source.ImageView(ViewType::Stencil, src_type), VK_NULL_HANDLE,
+                                     source.ImageView(ViewType::Stencil, src_type), nearest_sampler,
                                      vk::ImageLayout::eDepthStencilReadOnlyOptimal);
     }
     update_queue.AddStorageImage(descriptor_set, 2, dest.ImageView(ViewType::Sample, src_type));
@@ -744,7 +745,8 @@ bool BlitHelper::ConvertDS24S8ToRGBA8(Surface& source, Surface& dest,
                 },
             }};
         cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eEarlyFragmentTests |
-                                   vk::PipelineStageFlagBits::eLateFragmentTests,
+                                   vk::PipelineStageFlagBits::eLateFragmentTests |
+                                   vk::PipelineStageFlagBits::eTransfer,
                                vk::PipelineStageFlagBits::eComputeShader,
                                vk::DependencyFlagBits::eByRegion, {}, {}, pre_barriers);
 
@@ -791,7 +793,7 @@ bool BlitHelper::ConvertD16ToRG8(Surface& source, Surface& dest,
 
     const auto descriptor_set = compute_provider.Commit();
     // (An image of depth alone: its one view is the depth's)
-    update_queue.AddImageSampler(descriptor_set, 0, 0, source.ImageView(), VK_NULL_HANDLE,
+    update_queue.AddImageSampler(descriptor_set, 0, 0, source.ImageView(), nearest_sampler,
                                  src_layout);
     update_queue.AddStorageImage(descriptor_set, 2, dest.ImageView());
 
@@ -997,6 +999,150 @@ bool BlitHelper::ConvertRGBA4ToRGB5A1(Surface& source, Surface& dest,
     return ReinterpretColorPass(source, dest, copy, pipeline, renderpass);
 }
 
+bool BlitHelper::BlitDisplayTransferAveraged(Surface& source, Surface& dest,
+                                             const VideoCore::TextureBlit& blit) {
+    if (&source == &dest || source.sample_count > 1 || dest.sample_count > 1 ||
+        blit.src_level != 0 || blit.dst_level != 0 || blit.src_layer != 0 || blit.dst_layer != 0 ||
+        !dest.traits.attachment_support) {
+        return false;
+    }
+
+    const u32 src_w = blit.src_rect.GetWidth();
+    const u32 src_h = blit.src_rect.GetHeight();
+    const u32 dst_w = blit.dst_rect.GetWidth();
+    const u32 dst_h = blit.dst_rect.GetHeight();
+    if (dst_w == 0 || dst_h == 0) {
+        return false;
+    }
+    const bool avg_x = src_w == dst_w * 2u;
+    const bool avg_y = src_h == dst_h * 2u;
+    if ((!avg_x && src_w != dst_w) || (!avg_y && src_h != dst_h)) {
+        return false;
+    }
+
+    u32 dst_fmt = 0;
+    switch (dest.pixel_format) {
+    case PixelFormat::RGBA8:
+    case PixelFormat::RGB8:
+        dst_fmt = 0;
+        break;
+    case PixelFormat::RGB565:
+        dst_fmt = 1;
+        break;
+    case PixelFormat::RGB5A1:
+        dst_fmt = 2;
+        break;
+    case PixelFormat::RGBA4:
+        dst_fmt = 3;
+        break;
+    default:
+        return false;
+    }
+
+    if (!display_transfer_avg_frag) {
+        display_transfer_avg_frag = Compile(HostShaders::VULKAN_DISPLAY_TRANSFER_AVG_FRAG,
+                                            vk::ShaderStageFlagBits::eFragment, device);
+    }
+
+    const auto pipeline = MakeFilterPipeline(display_transfer_avg_frag,
+                                             single_texture_pipeline_layout, dest.pixel_format);
+    const auto renderpass =
+        renderpass_cache.GetRenderpass(dest.pixel_format, PixelFormat::Invalid, false);
+
+    renderpass_cache.EndRendering();
+
+    scheduler.Record([src_image = source.Image(), src_aspect = source.Aspect(),
+                      src_access = source.AccessFlags(),
+                      src_stages = source.PipelineStageFlags()](vk::CommandBuffer cmdbuf) {
+        const vk::ImageMemoryBarrier barrier{
+            .srcAccessMask = src_access,
+            .dstAccessMask = vk::AccessFlagBits::eShaderRead,
+            .oldLayout = vk::ImageLayout::eGeneral,
+            .newLayout = vk::ImageLayout::eGeneral,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = src_image,
+            .subresourceRange{
+                .aspectMask = src_aspect,
+                .baseMipLevel = 0,
+                .levelCount = 1,
+                .baseArrayLayer = 0,
+                .layerCount = 1,
+            },
+        };
+        cmdbuf.pipelineBarrier(src_stages, vk::PipelineStageFlagBits::eFragmentShader,
+                               vk::DependencyFlagBits::eByRegion, {}, {}, barrier);
+    });
+
+    const auto descriptor_set = single_texture_provider.Commit();
+    update_queue.AddImageSampler(descriptor_set, 0, 0, source.ImageView(), nearest_sampler,
+                                 vk::ImageLayout::eGeneral);
+
+    const RenderPass pass{
+        .framebuffer = dest.Framebuffer(),
+        .render_pass = renderpass,
+        .render_area =
+            {
+                .offset = {0, 0},
+                .extent = {dest.GetScaledWidth(), dest.GetScaledHeight()},
+            },
+    };
+    renderpass_cache.BeginRendering(pass);
+
+    const bool flip_x = (blit.src_rect.left > blit.src_rect.right) !=
+                        (blit.dst_rect.left > blit.dst_rect.right);
+    const bool flip_y = (blit.src_rect.bottom > blit.src_rect.top) !=
+                        (blit.dst_rect.bottom > blit.dst_rect.top);
+    const float src_x0 = static_cast<float>(std::min(blit.src_rect.left, blit.src_rect.right));
+    const float src_x1 = static_cast<float>(std::max(blit.src_rect.left, blit.src_rect.right));
+    const float src_y0 = static_cast<float>(std::min(blit.src_rect.bottom, blit.src_rect.top));
+    const float src_y1 = static_cast<float>(std::max(blit.src_rect.bottom, blit.src_rect.top));
+    const u32 mode_bits = (avg_x ? 1u : 0u) | (avg_y ? 2u : 0u) | (dst_fmt << 2);
+
+    const FilterPushConstants push_constants{
+        .tex_scale = {flip_x ? -(src_x1 - src_x0) : (src_x1 - src_x0),
+                      flip_y ? -(src_y1 - src_y0) : (src_y1 - src_y0)},
+        .tex_offset = {flip_x ? src_x1 : src_x0, flip_y ? src_y1 : src_y0},
+        .res_scale = static_cast<float>(mode_bits),
+    };
+    const vk::Offset2D dst_offset{
+        .x = static_cast<s32>(std::min(blit.dst_rect.left, blit.dst_rect.right)),
+        .y = static_cast<s32>(std::min(blit.dst_rect.bottom, blit.dst_rect.top)),
+    };
+    const vk::Extent2D dst_extent{
+        .width = dst_w,
+        .height = dst_h,
+    };
+
+    const vk::PipelineLayout layout = single_texture_pipeline_layout;
+    scheduler.Record([pipeline, layout, descriptor_set, push_constants, dst_offset,
+                      dst_extent](vk::CommandBuffer cmdbuf) {
+        const vk::Viewport viewport{
+            .x = static_cast<float>(dst_offset.x),
+            .y = static_cast<float>(dst_offset.y),
+            .width = static_cast<float>(dst_extent.width),
+            .height = static_cast<float>(dst_extent.height),
+            .minDepth = 0.0f,
+            .maxDepth = 1.0f,
+        };
+        const vk::Rect2D scissor{
+            .offset = dst_offset,
+            .extent = dst_extent,
+        };
+        cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline);
+        cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, layout, 0, descriptor_set, {});
+        cmdbuf.pushConstants(layout, FILTER_PUSH_CONSTANT_RANGE.stageFlags,
+                             FILTER_PUSH_CONSTANT_RANGE.offset, FILTER_PUSH_CONSTANT_RANGE.size,
+                             &push_constants);
+        cmdbuf.setViewport(0, viewport);
+        cmdbuf.setScissor(0, scissor);
+        cmdbuf.draw(3, 1, 0, 0);
+    });
+    renderpass_cache.EndRendering();
+    scheduler.MakeDirty(StateFlags::Pipeline);
+    return true;
+}
+
 bool BlitHelper::Relayout(Surface& source, Surface& dest,
                           const VideoCore::TextureRelayout& relayout) {
     const bool depth_source = source.type == VideoCore::SurfaceType::DepthStencil;
@@ -1012,19 +1158,19 @@ bool BlitHelper::Relayout(Surface& source, Surface& dest,
     const auto descriptor_set = compute_provider.Commit();
     if (depth_source) {
         update_queue.AddImageSampler(descriptor_set, 0, 0, source.ImageView(ViewType::Depth),
-                                     VK_NULL_HANDLE, src_layout);
+                                     nearest_sampler, src_layout);
         if (stencil_at) {
             update_queue.AddTexelBuffer(descriptor_set, 3, stencil_view);
         } else {
             update_queue.AddImageSampler(descriptor_set, 1, 0,
-                                         source.ImageView(ViewType::Stencil), VK_NULL_HANDLE,
+                                         source.ImageView(ViewType::Stencil), nearest_sampler,
                                          src_layout);
         }
     } else {
         // The second texture is not used; give it something valid all the same.
-        update_queue.AddImageSampler(descriptor_set, 0, 0, source.ImageView(), VK_NULL_HANDLE,
+        update_queue.AddImageSampler(descriptor_set, 0, 0, source.ImageView(), nearest_sampler,
                                      src_layout);
-        update_queue.AddImageSampler(descriptor_set, 1, 0, source.ImageView(), VK_NULL_HANDLE,
+        update_queue.AddImageSampler(descriptor_set, 1, 0, source.ImageView(), nearest_sampler,
                                      src_layout);
     }
     update_queue.AddStorageImage(descriptor_set, 2, dest.ImageView());
@@ -1161,7 +1307,8 @@ bool BlitHelper::DepthToBuffer(Surface& source, vk::Buffer buffer,
             },
         };
         cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eEarlyFragmentTests |
-                                   vk::PipelineStageFlagBits::eLateFragmentTests,
+                                   vk::PipelineStageFlagBits::eLateFragmentTests |
+                                   vk::PipelineStageFlagBits::eTransfer,
                                vk::PipelineStageFlagBits::eComputeShader,
                                vk::DependencyFlagBits::eByRegion, {}, {}, pre_barrier);
 
