@@ -1681,12 +1681,13 @@ InstallStatus CheckCIAToInstall(const std::string& path, bool& is_compressed, bo
         const FileSys::TitleMetadata& tmd = container.GetTitleMetadata();
 
         const bool title_key_available = container.GetTicket().GetTitleKey().has_value();
-
-        // Encrypted CIAs can be installed if their ticket contains the title key that is needed
-        // to decrypt the contents.
-        if (tmd.HasEncryptedContent(container.GetHeader()) && !title_key_available) {
+        const bool tmd_encrypted = tmd.HasEncryptedContent(container.GetHeader());
+        // Encrypted CIAs can be installed when their ticket has the title key that is needed
+        // to decrypt the contents (the installer authorizes decryption only in that case).
+        if (tmd_encrypted && !title_key_available) {
             return InstallStatus::ErrorEncrypted;
         }
+        const bool decryption_authorized = tmd_encrypted && title_key_available;
 
         for (size_t i = 0; i < tmd.GetContentCount(); i++) {
             if (container.GetContentSize(i) == 0) {
@@ -1701,7 +1702,7 @@ InstallStatus CheckCIAToInstall(const std::string& path, bool& is_compressed, bo
             if (ncch.magic != FileUtil::MakeMagic('N', 'C', 'C', 'H')) {
                 return InstallStatus::ErrorInvalid;
             }
-            if (!ncch.no_crypto && !title_key_available) {
+            if (!ncch.no_crypto && !decryption_authorized) {
                 return InstallStatus::ErrorEncrypted;
             }
         }
