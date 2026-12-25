@@ -75,7 +75,7 @@ void RunAheadRamDelta::Configure(std::span<const Region> new_regions,
     max_undo_pages = std::max<std::uint32_t>(max_undo_pages_, 1);
     max_hot_pages = max_hot_pages_;
 
-    for (auto& slot : slots) {
+    for (auto& slot : undo_slots) {
         slot.slab.clear();
         slot.entries.clear();
         slot.count = 0;
@@ -83,14 +83,14 @@ void RunAheadRamDelta::Configure(std::span<const Region> new_regions,
         slot.overflowed = false;
     }
     // Pre-allocate slot 0 upfront; slots 1..MAX_SLOTS-1 allocate lazily only when depth > 1.
-    slots[0].slab.resize(static_cast<std::size_t>(max_undo_pages) * PAGE_SIZE);
-    slots[0].entries.resize(max_undo_pages);
+    undo_slots[0].slab.resize(static_cast<std::size_t>(max_undo_pages) * PAGE_SIZE);
+    undo_slots[0].entries.resize(max_undo_pages);
     ring_head = 0;
     ring_count = 0;
     active_slot_idx = 0;
     has_active_slot = false;
-    active_slab_ptr = slots[0].slab.data();
-    active_entries_ptr = slots[0].entries.data();
+    active_slab_ptr = undo_slots[0].slab.data();
+    active_entries_ptr = undo_slots[0].entries.data();
 
     unprotected_view_pages.resize(max_undo_pages * MAX_SLOTS);
     dirty_flags = std::make_unique<std::atomic<u8>[]>(total_pages);
@@ -207,7 +207,7 @@ bool RunAheadRamDelta::Overflowed() const {
         return true;
     }
     for (std::uint32_t s = 0; s < ring_count; ++s) {
-        if (slots[(ring_head + s) % MAX_SLOTS].overflowed) {
+        if (undo_slots[(ring_head + s) % MAX_SLOTS].overflowed) {
             return true;
         }
     }
@@ -265,7 +265,7 @@ void RunAheadRamDelta::BeginSpeculation() {
     ++ring_count;
     has_active_slot = true;
 
-    auto& slot = slots[active_slot_idx];
+    auto& slot = undo_slots[active_slot_idx];
     const std::size_t required_slab = static_cast<std::size_t>(max_undo_pages) * PAGE_SIZE;
     if (slot.slab.size() != required_slab) {
         slot.slab.resize(required_slab);
@@ -755,7 +755,7 @@ void RunAheadRamDelta::SealActiveSlot() {
     }
     tracking.store(false, std::memory_order_release);
     last_fault_count = frame_faults.load(std::memory_order_relaxed);
-    auto& slot = slots[active_slot_idx];
+    auto& slot = undo_slots[active_slot_idx];
     slot.count = std::min(undo_count.load(std::memory_order_acquire), max_undo_pages);
     slot.pre_captured_count = std::min(pre_captured_count, slot.count);
     slot.overflowed = overflowed.load(std::memory_order_acquire);
@@ -864,7 +864,7 @@ void RunAheadRamDelta::Commit(bool keep_armed) {
     }
     if (has_active_slot) {
         last_fault_count = frame_faults.load(std::memory_order_relaxed);
-        auto& slot = slots[active_slot_idx];
+        auto& slot = undo_slots[active_slot_idx];
         slot.count = std::min(undo_count.load(std::memory_order_acquire), max_undo_pages);
         slot.pre_captured_count = std::min(pre_captured_count, slot.count);
         slot.overflowed = overflowed.load(std::memory_order_acquire);
@@ -877,7 +877,7 @@ void RunAheadRamDelta::Commit(bool keep_armed) {
     overflowed.store(false, std::memory_order_relaxed);
 
     if (!keep_armed) {
-        for (auto& slot : slots) {
+        for (auto& slot : undo_slots) {
             slot.count = 0;
             slot.pre_captured_count = 0;
             slot.overflowed = false;
@@ -887,7 +887,7 @@ void RunAheadRamDelta::Commit(bool keep_armed) {
         unprotected_view_count.store(0, std::memory_order_relaxed);
     } else if (ring_count > 0) {
         // O(1) discard of the oldest committed slot; newer sealed slots stay intact for N > 1.
-        auto& oldest = slots[ring_head];
+        auto& oldest = undo_slots[ring_head];
         oldest.count = 0;
         oldest.pre_captured_count = 0;
         oldest.overflowed = false;
@@ -900,7 +900,7 @@ void RunAheadRamDelta::Rollback(std::vector<RestoredPage>* out_restored, bool ke
     tracking.store(false, std::memory_order_release);
     if (has_active_slot) {
         last_fault_count = frame_faults.load(std::memory_order_relaxed);
-        auto& slot = slots[active_slot_idx];
+        auto& slot = undo_slots[active_slot_idx];
         slot.count = std::min(undo_count.load(std::memory_order_acquire), max_undo_pages);
         slot.pre_captured_count = std::min(pre_captured_count, slot.count);
         slot.overflowed = overflowed.load(std::memory_order_acquire);
@@ -921,7 +921,7 @@ void RunAheadRamDelta::Rollback(std::vector<RestoredPage>* out_restored, bool ke
         out_restored->clear();
         std::size_t total_entries = 0;
         for (std::uint32_t s = 0; s < ring_count; ++s) {
-            total_entries += slots[(ring_head + s) % MAX_SLOTS].count;
+            total_entries += undo_slots[(ring_head + s) % MAX_SLOTS].count;
         }
         out_restored->reserve(total_entries);
     }
@@ -931,7 +931,7 @@ void RunAheadRamDelta::Rollback(std::vector<RestoredPage>* out_restored, bool ke
     // pre-speculation bytes; any newer slot's copy of the same page is superseded and skipped
     // without touching RAM or running a redundant memcmp/memcpy (cuts 2f rollback RAM work ~2x).
     for (std::uint32_t s = 0; s < ring_count; ++s) {
-        auto& slot = slots[(ring_head + s) % MAX_SLOTS];
+        auto& slot = undo_slots[(ring_head + s) % MAX_SLOTS];
         for (std::uint32_t i = 0; i < slot.count; ++i) {
             const auto& e = slot.entries[i];
             if (dirty_flags[e.global_page].load(std::memory_order_relaxed) != 0) {
@@ -959,7 +959,7 @@ void RunAheadRamDelta::Rollback(std::vector<RestoredPage>* out_restored, bool ke
     }
     // Clear the temporary restored markers and reset all slots.
     for (std::uint32_t s = 0; s < ring_count; ++s) {
-        auto& slot = slots[(ring_head + s) % MAX_SLOTS];
+        auto& slot = undo_slots[(ring_head + s) % MAX_SLOTS];
         for (std::uint32_t i = 0; i < slot.count; ++i) {
             dirty_flags[slot.entries[i].global_page].store(0, std::memory_order_relaxed);
         }
@@ -997,7 +997,7 @@ void RunAheadRamDelta::Reset() {
             dirty_flags[p].store(0, std::memory_order_relaxed);
         }
     }
-    for (auto& slot : slots) {
+    for (auto& slot : undo_slots) {
         slot.count = 0;
         slot.pre_captured_count = 0;
         slot.overflowed = false;

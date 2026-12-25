@@ -16,6 +16,7 @@
 #include "common/settings.h"
 #include "core/file_sys/bundled_mods.h"
 #include "core/file_sys/ncch_container.h"
+#include "core/file_sys/patch.h"
 
 namespace {
 

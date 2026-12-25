@@ -191,7 +191,7 @@ private:
     std::uint32_t max_hot_pages{};
 
     /// Pre-allocated N-slot undo ring (lazily allocated per slot so N=1 uses only 1 slot).
-    std::array<UndoSlot, MAX_SLOTS> slots;
+    std::array<UndoSlot, MAX_SLOTS> undo_slots;
     std::uint32_t ring_head{};
     std::uint32_t ring_count{};
     std::uint32_t active_slot_idx{};
