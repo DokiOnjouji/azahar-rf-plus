@@ -16,10 +16,10 @@
 
 | | 版本 |
 | --- | --- |
-| 本 fork | **v0.05-rc1** |
-| 对应 RF 上游 | **`b4888ba34`**（RF `experimental`，2026-12-17） |
+| 本 fork | **v0.06-rc1** |
+| 对应 RF 上游 | **`097eb754f`**（RF `experimental`，2026-12-23） |
 | RF 上一版（部分整合包基于） | `9399f2793` |
-| 当前内置 Mods | 沿用 RF `b4888ba34` 的列表，见 [README.md](README.md#built-in-mods) |
+| 当前内置 Mods | 沿用 RF `097eb754f` 的列表，见 [README.md](README.md#built-in-mods) |
 
 ## 一、加密游戏直接运行
 
