@@ -9,6 +9,9 @@ name: android-apk
 #
 # The app shows the nearest tag as its version, so the build of a release is made after its tag
 # exists (the tag is moved to the commit that carried the last change).
+# A build started right after its tag was pushed therefore still shows the previous tag (the
+# version name is read from git at configure time): move the tag to a commit pushed after the
+# tag exists (this file is a build input) and push it again to get the right version name.
 #
 # Without an ANDROID_KEYSTORE_B64 secret the release build falls back to the debug keystore, which
 # is fine for sideloading the result, but every build then has a different signature, so it cannot
