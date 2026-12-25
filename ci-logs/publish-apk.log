@@ -1,0 +1,12 @@
+APK to publish: /home/runner/work/azahar-rf-plus/azahar-rf-plus/src/src/android/app/build/outputs/apk/rfplus/release/app-rfplus-release.apk
+Cloning into '/tmp/apk-repo'...
+Switched to a new branch 'apk-android'
+APK (rfplus): /home/runner/work/azahar-rf-plus/azahar-rf-plus/src/src/android/app/build/outputs/apk/rfplus/release/app-rfplus-release.apk (40532631 bytes, sha256 8576843dfdb927f24e0a8ce96d2a601d27d84dd7f3c98d3ac7442bb8ad9ee294)
+apk/rfplus/azahar.apk.part00
+apk/rfplus/info.txt
+[apk-android (root-commit) b3eb145] APK for 71d39ec076245eff4a97cbc5a06683451dad3532
+ 2 files changed, 8 insertions(+)
+ create mode 100644 apk/rfplus/azahar.apk.part00
+ create mode 100644 apk/rfplus/info.txt
+To https://github.com/DokiOnjouji/azahar-rf-plus.git
+ + 15b5fd0...b3eb145 apk-android -> apk-android (forced update)
