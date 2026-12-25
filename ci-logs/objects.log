@@ -1,0 +1,186 @@
+[0/2] Re-checking globbed directories...
+[1/186] Generating include/SDL2/SDL_bits.h
+[2/186] Generating include/SDL2/SDL_assert.h
+[3/186] Generating include/SDL2/SDL.h
+[4/186] Generating include/SDL2/SDL_atomic.h
+[5/186] Generating include/SDL2/SDL_blendmode.h
+[6/186] Generating include/SDL2/SDL_audio.h
+[7/186] Generating include/SDL2/SDL_copying.h
+[8/186] Generating include/SDL2/SDL_clipboard.h
+[9/186] Generating include/SDL2/SDL_error.h
+[10/186] Generating include/SDL2/SDL_cpuinfo.h
+[11/186] Generating include/SDL2/SDL_egl.h
+[12/186] Generating include/SDL2/SDL_events.h
+[13/186] Generating include/SDL2/SDL_endian.h
+[14/186] Generating include/SDL2/SDL_filesystem.h
+[15/186] Generating include/SDL2/SDL_guid.h
+[16/186] Generating include/SDL2/SDL_gamecontroller.h
+[17/186] Generating include/SDL2/SDL_gesture.h
+[18/186] Generating include/SDL2/SDL_hints.h
+[19/186] Generating include/SDL2/SDL_keyboard.h
+[20/186] Generating include/SDL2/SDL_haptic.h
+[21/186] Generating include/SDL2/SDL_hidapi.h
+[22/186] Generating include/SDL2/SDL_joystick.h
+[23/186] Generating include/SDL2/SDL_locale.h
+[24/186] Generating include/SDL2/SDL_keycode.h
+[25/186] Generating include/SDL2/SDL_loadso.h
+[26/186] Generating include/SDL2/SDL_main.h
+[27/186] Generating include/SDL2/SDL_log.h
+[28/186] Generating include/SDL2/SDL_metal.h
+[29/186] Generating include/SDL2/SDL_mutex.h
+[30/186] Generating include/SDL2/SDL_messagebox.h
+[31/186] Generating include/SDL2/SDL_mouse.h
+[32/186] Generating include/SDL2/SDL_opengl.h
+[33/186] Generating include/SDL2/SDL_name.h
+[34/186] Generating include/SDL2/SDL_misc.h
+[35/186] Generating include/SDL2/SDL_opengles2_gl2.h
+[36/186] Generating include/SDL2/SDL_opengles2.h
+[37/186] Generating include/SDL2/SDL_opengles2_gl2ext.h
+[38/186] Generating include/SDL2/SDL_opengl_glext.h
+[39/186] Generating include/SDL2/SDL_opengles.h
+[40/186] Generating include/SDL2/SDL_opengles2_khrplatform.h
+[41/186] Generating include/SDL2/SDL_pixels.h
+[42/186] Generating include/SDL2/SDL_opengles2_gl2platform.h
+[43/186] Generating include/SDL2/SDL_platform.h
+[44/186] Generating include/SDL2/SDL_rect.h
+[45/186] Generating include/SDL2/SDL_quit.h
+[46/186] Generating include/SDL2/SDL_power.h
+[47/186] Generating include/SDL2/SDL_scancode.h
+[48/186] Generating include/SDL2/SDL_sensor.h
+[49/186] Generating include/SDL2/SDL_render.h
+[50/186] Generating include/SDL2/SDL_rwops.h
+[51/186] Generating include/SDL2/SDL_shape.h
+[52/186] Generating include/SDL2/SDL_surface.h
+[53/186] Generating include/SDL2/SDL_stdinc.h
+[54/186] Generating include/SDL2/SDL_syswm.h
+[55/186] Generating include/SDL2/SDL_system.h
+[56/186] Generating include/SDL2/SDL_test.h
+[57/186] Generating include/SDL2/SDL_test_assert.h
+[58/186] Generating include/SDL2/SDL_test_crc32.h
+[59/186] Generating include/SDL2/SDL_test_fuzzer.h
+[60/186] Generating include/SDL2/SDL_test_common.h
+[61/186] Generating include/SDL2/SDL_test_compare.h
+[62/186] Generating include/SDL2/SDL_test_font.h
+[63/186] Generating include/SDL2/SDL_test_images.h
+[64/186] Generating include/SDL2/SDL_test_harness.h
+[65/186] Generating include/SDL2/SDL_test_log.h
+[66/186] Generating include/SDL2/SDL_test_md5.h
+[67/186] Generating include/SDL2/SDL_thread.h
+[68/186] Generating include/SDL2/SDL_test_memory.h
+[69/186] Generating include/SDL2/SDL_test_random.h
+[70/186] Generating include/SDL2/SDL_types.h
+[71/186] Generating include/SDL2/SDL_touch.h
+[72/186] Generating include/SDL2/SDL_timer.h
+[73/186] Generating include/SDL2/SDL_video.h
+[74/186] Generating include/SDL2/SDL_version.h
+[75/186] Generating wayland-generated-protocols/cursor-shape-v1-client-protocol.h
+[76/186] Generating wayland-generated-protocols/idle-inhibit-unstable-v1-client-protocol.h
+[77/186] Generating wayland-generated-protocols/pointer-constraints-unstable-v1-client-protocol.h
+[78/186] Generating include/SDL2/SDL_vulkan.h
+[79/186] Generating wayland-generated-protocols/fractional-scale-v1-client-protocol.h
+[80/186] Generating wayland-generated-protocols/keyboard-shortcuts-inhibit-unstable-v1-client-protocol.h
+[81/186] Generating include/SDL2/begin_code.h
+[82/186] Generating wayland-generated-protocols/primary-selection-unstable-v1-client-protocol.h
+[83/186] Generating wayland-generated-protocols/relative-pointer-unstable-v1-client-protocol.h
+[84/186] Generating include/SDL2/close_code.h
+[85/186] Generating wayland-generated-protocols/tablet-unstable-v2-client-protocol.h
+[86/186] Generating wayland-generated-protocols/viewporter-client-protocol.h
+[87/186] Generating wayland-generated-protocols/text-input-unstable-v3-client-protocol.h
+[88/186] Generating wayland-generated-protocols/xdg-activation-v1-client-protocol.h
+[89/186] Generating wayland-generated-protocols/wayland-client-protocol.h
+[90/186] Generating wayland-generated-protocols/xdg-decoration-unstable-v1-client-protocol.h
+[91/186] Generating wayland-generated-protocols/xdg-output-unstable-v1-client-protocol.h
+[92/186] Generating wayland-generated-protocols/xdg-shell-client-protocol.h
+[93/186] Generating wayland-generated-protocols/xdg-toplevel-icon-v1-client-protocol.h
+[94/186] Generating version_witness.txt
+[95/186] Generate extended instruction tables for spv-amd-gcn-shader.
+[96/186] Generate extended instruction tables for spv-amd-shader-explicit-vertex-parameter.
+[97/186] Generate extended instruction tables for spv-amd-shader-trinary-minmax.
+[98/186] Generate extended instruction tables for spv-amd-shader-ballot.
+[99/186] Generate extended instruction tables for debuginfo.
+[100/186] Generate language specific header for DebugInfo.
+[101/186] Generate extended instruction tables for nonsemantic.shader.debuginfo.100.
+[102/186] Generating wayland-generated-protocols/cursor-shape-v1-protocol.c
+[103/186] Generate language specific header for OpenCLDebugInfo100.
+[104/186] Generate extended instruction tables for opencl.debuginfo.100.
+[105/186] Generating wayland-generated-protocols/fractional-scale-v1-protocol.c
+[106/186] Generate extended instruction tables for nonsemantic.clspvreflection.
+[107/186] Generating wayland-generated-protocols/idle-inhibit-unstable-v1-protocol.c
+[108/186] Generating wayland-generated-protocols/keyboard-shortcuts-inhibit-unstable-v1-protocol.c
+[109/186] Generating wayland-generated-protocols/pointer-constraints-unstable-v1-protocol.c
+[110/186] Generating wayland-generated-protocols/primary-selection-unstable-v1-protocol.c
+[111/186] Generating wayland-generated-protocols/relative-pointer-unstable-v1-protocol.c
+[112/186] Generating wayland-generated-protocols/tablet-unstable-v2-protocol.c
+[113/186] Generating wayland-generated-protocols/text-input-unstable-v3-protocol.c
+[114/186] Generate extended instruction tables for nonsemantic.vkspreflection.
+[115/186] Generating wayland-generated-protocols/viewporter-protocol.c
+[116/186] Generating wayland-generated-protocols/xdg-activation-v1-protocol.c
+[117/186] Generating wayland-generated-protocols/xdg-decoration-unstable-v1-protocol.c
+[118/186] Generating wayland-generated-protocols/xdg-output-unstable-v1-protocol.c
+[119/186] Generating wayland-generated-protocols/xdg-shell-protocol.c
+[120/186] Generating wayland-generated-protocols/wayland-protocol.c
+[121/186] Generating wayland-generated-protocols/xdg-toplevel-icon-v1-protocol.c
+[122/186] Generate language specific header for NonSemanticShaderDebugInfo100.
+[123/186] Generate enum-string mapping for SPIR-V vunified1.
+[124/186] Generate info tables for GLSL extended instructions and operands vunified1.
+[125/186] Generate tables based on the SPIR-V XML registry.
+[126/186] Update build-version.inc in the SPIRV-Tools build directory (if necessary).
+[127/186] Generating include/video_core/host_shaders/format_reinterpreter/d24s8_to_rgba8_frag.h
+[128/186] Generating include/video_core/host_shaders/format_reinterpreter/d24s8_to_rgba8_ms_frag.h
+[129/186] Generate info tables for SPIR-V vunified1 core instructions and operands.
+[130/186] Generating include/video_core/host_shaders/format_reinterpreter/rgba4_to_rgb5a1_frag.h
+[131/186] Generating include/video_core/host_shaders/format_reinterpreter/rgba4_to_rgb5a1_ms_frag.h
+[132/186] Generating include/video_core/host_shaders/format_reinterpreter/vulkan_d16_to_rg8_comp.h
+[133/186] Generate info tables for OpenCL extended instructions and operands vunified1.
+[134/186] Generating include/video_core/host_shaders/format_reinterpreter/vulkan_d24s8_to_rgba8_comp.h
+[135/186] Generating include/video_core/host_shaders/format_reinterpreter/vulkan_d24s8_to_rgba8_ms_comp.h
+[136/186] Generating include/video_core/host_shaders/format_reinterpreter/vulkan_rgba8_to_d24s8_frag.h
+[137/186] Generating include/video_core/host_shaders/format_reinterpreter/vulkan_relayout_comp.h
+[138/186] Generating include/video_core/host_shaders/format_reinterpreter/vulkan_display_transfer_avg_frag.h
+[139/186] Generating include/video_core/host_shaders/format_reinterpreter/vulkan_rg8_to_d16_frag.h
+[140/186] Generating include/video_core/host_shaders/format_reinterpreter/vulkan_rgba4_to_rgb5a1_frag.h
+[141/186] Generating include/video_core/host_shaders/texture_filtering/refine_frag.h
+[142/186] Generating include/video_core/host_shaders/texture_filtering/bicubic_frag.h
+[143/186] Generating include/video_core/host_shaders/texture_filtering/xbrz_freescale_frag.h
+[144/186] Generating include/video_core/host_shaders/texture_filtering/scale_force_frag.h
+[145/186] Generating include/video_core/host_shaders/texture_filtering/mmpx_frag.h
+[146/186] Generating include/video_core/host_shaders/texture_filtering/x_gradient_frag.h
+[147/186] Generating include/video_core/host_shaders/texture_filtering/y_gradient_frag.h
+[148/186] Generating include/video_core/host_shaders/opengl_present_vert.h
+[149/186] Generating include/video_core/host_shaders/opengl_present_interlaced_frag.h
+[150/186] Generating include/video_core/host_shaders/full_screen_triangle_vert.h
+[151/186] Generating include/video_core/host_shaders/vulkan_depth_to_buffer_comp.h
+[152/186] Generating include/video_core/host_shaders/opengl_present_frag.h
+[153/186] Generating include/video_core/host_shaders/vulkan_present_vert.h
+[154/186] Generating include/video_core/host_shaders/opengl_present_anaglyph_frag.h
+[155/186] Generating include/video_core/host_shaders/vulkan_present_anaglyph_frag.h
+[156/186] Generating include/video_core/host_shaders/vulkan_present_frag.h
+[157/186] Generating include/video_core/host_shaders/vulkan_present_cubic_frag.h
+[158/186] Generating include/video_core/host_shaders/vulkan_present_area_frag.h
+[159/186] Generating include/video_core/host_shaders/vulkan_present_interlaced_frag.h
+[160/186] Generating include/video_core/host_shaders/vulkan_present_sgsr1_frag.h
+[161/186] Generating include/video_core/host_shaders/vulkan_present_light_frag.h
+[162/186] Generating include/video_core/host_shaders/vulkan_cursor_vert.h
+[163/186] Generating default_hrtf.txt
+[164/186] Generating include/video_core/host_shaders/vulkan_cursor_frag.h
+[165/186] Generating include/video_core/host_shaders/vulkan_blit_depth_stencil_frag.h
+[166/186] Generating include/video_core/host_shaders/vulkan_stand_in_frag.h
+[167/186] Building CXX object src/core/CMakeFiles/citra_core.dir/cmake_pch.hxx.gch
+[168/186] Building CXX object src/video_core/CMakeFiles/video_core.dir/cmake_pch.hxx.gch
+[169/186] Building CXX object src/core/CMakeFiles/citra_core.dir/file_sys/builtin_seeds.cpp.o
+[170/186] Building CXX object src/core/CMakeFiles/citra_core.dir/file_sys/cia_container.cpp.o
+[171/186] Building CXX object src/core/CMakeFiles/citra_core.dir/file_sys/ivfc_archive.cpp.o
+[172/186] Building CXX object src/core/CMakeFiles/citra_core.dir/file_sys/bundled_mods.cpp.o
+[173/186] Building CXX object src/core/CMakeFiles/citra_core.dir/file_sys/layered_fs.cpp.o
+[174/186] Building CXX object src/core/CMakeFiles/citra_core.dir/file_sys/seed_db.cpp.o
+[175/186] Building CXX object src/core/CMakeFiles/citra_core.dir/file_sys/title_metadata.cpp.o
+[176/186] Building CXX object src/core/CMakeFiles/citra_core.dir/file_sys/romfs_reader.cpp.o
+[177/186] Building CXX object src/core/CMakeFiles/citra_core.dir/file_sys/ncch_container.cpp.o
+[178/186] Building CXX object src/core/CMakeFiles/citra_core.dir/file_sys/archive_ncch.cpp.o
+[179/186] Building CXX object src/core/CMakeFiles/citra_core.dir/core.cpp.o
+[180/186] Building CXX object src/core/CMakeFiles/citra_core.dir/hle/service/am/trust_chain.cpp.o
+[181/186] Building CXX object src/core/CMakeFiles/citra_core.dir/loader/artic.cpp.o
+[182/186] Building CXX object src/core/CMakeFiles/citra_core.dir/loader/ncch.cpp.o
+[183/186] Building CXX object src/video_core/CMakeFiles/video_core.dir/pica/program_analysis.cpp.o
+[184/186] Building CXX object src/core/CMakeFiles/citra_core.dir/hle/service/fs/fs_user.cpp.o
+[185/186] Building CXX object src/core/CMakeFiles/citra_core.dir/hle/service/am/am.cpp.o
