@@ -1,0 +1,447 @@
+Internal ctest changing into directory: /__w/azahar-rf-plus/azahar-rf-plus/src/build
+Test project /__w/azahar-rf-plus/azahar-rf-plus/src/build
+        Start   1: AudioTest-BiquadFilter
+  1/217 Test   #1: AudioTest-BiquadFilter .............................................................................***Skipped   0.32 sec
+        Start   2: RepeatedEyeRule: learns, skips identical right eye, respects gate and verify
+  2/217 Test   #2: RepeatedEyeRule: learns, skips identical right eye, respects gate and verify .......................   Passed    0.01 sec
+        Start   3: RepeatedRunRule: fill-started multi-target runs, gate, and verify
+  3/217 Test   #3: RepeatedRunRule: fill-started multi-target runs, gate, and verify ..................................   Passed    0.01 sec
+        Start   4: TwinPassRule: learns twin pass, defers copy, verifies before second pass
+  4/217 Test   #4: TwinPassRule: learns twin pass, defers copy, verifies before second pass ...........................   Passed    0.01 sec
+        Start   5: WorkRules chain: Redundant notifies other rules via OnDone
+  5/217 Test   #5: WorkRules chain: Redundant notifies other rules via OnDone .........................................   Passed    0.01 sec
+        Start   6: WorkRules chain: unseen mid-run copy does not abort RepeatedEyeRule (order-independent)
+  6/217 Test   #6: WorkRules chain: unseen mid-run copy does not abort RepeatedEyeRule (order-independent) ............   Passed    0.01 sec
+        Start   7: SurfaceScale::X (a host pixel belongs to the guest pixel its centre is in)
+  7/217 Test   #7: SurfaceScale::X (a host pixel belongs to the guest pixel its centre is in) .........................   Passed    0.03 sec
+        Start   8: SurfaceScale::X (whole tiles take up whole host pixels)
+  8/217 Test   #8: SurfaceScale::X (whole tiles take up whole host pixels) ............................................   Passed    0.02 sec
+        Start   9: SurfaceScale::X (before the first pixel)
+  9/217 Test   #9: SurfaceScale::X (before the first pixel) ...........................................................   Passed    0.02 sec
+        Start  10: SurfaceScale::Rect (whole factors)
+ 10/217 Test  #10: SurfaceScale::Rect (whole factors) .................................................................   Passed    0.01 sec
+        Start  11: ResolutionScale::Covering
+ 11/217 Test  #11: ResolutionScale::Covering ..........................................................................   Passed    0.01 sec
+        Start  12: ResolutionScale::Closest
+ 12/217 Test  #12: ResolutionScale::Closest ...........................................................................   Passed    0.01 sec
+        Start  13: Format reinterpretation bit-packing matches Common::Color codecs
+ 13/217 Test  #13: Format reinterpretation bit-packing matches Common::Color codecs ...................................   Passed    0.01 sec
+        Start  14: SurfaceParams::TrySplitTiledTexCopy decomposes tile-aligned row-unaligned copies
+ 14/217 Test  #14: SurfaceParams::TrySplitTiledTexCopy decomposes tile-aligned row-unaligned copies ...................   Passed    0.01 sec
+        Start  15: TextureByteSize matches exact PICA hardware mip-chain byte span
+ 15/217 Test  #15: TextureByteSize matches exact PICA hardware mip-chain byte span ....................................   Passed    0.01 sec
+        Start  16: ADD - ShaderInterpreterTest
+ 16/217 Test  #16: ADD - ShaderInterpreterTest ........................................................................   Passed    0.01 sec
+        Start  17: ADD - ShaderJitTest
+ 17/217 Test  #17: ADD - ShaderJitTest ................................................................................   Passed    0.01 sec
+        Start  18: CALL - ShaderInterpreterTest
+ 18/217 Test  #18: CALL - ShaderInterpreterTest .......................................................................   Passed    0.01 sec
+        Start  19: CALL - ShaderJitTest
+ 19/217 Test  #19: CALL - ShaderJitTest ...............................................................................   Passed    0.01 sec
+        Start  20: DP3 - ShaderInterpreterTest
+ 20/217 Test  #20: DP3 - ShaderInterpreterTest ........................................................................   Passed    0.01 sec
+        Start  21: DP3 - ShaderJitTest
+ 21/217 Test  #21: DP3 - ShaderJitTest ................................................................................   Passed    0.01 sec
+        Start  22: DP4 - ShaderInterpreterTest
+ 22/217 Test  #22: DP4 - ShaderInterpreterTest ........................................................................   Passed    0.01 sec
+        Start  23: DP4 - ShaderJitTest
+ 23/217 Test  #23: DP4 - ShaderJitTest ................................................................................   Passed    0.02 sec
+        Start  24: DPH - ShaderInterpreterTest
+ 24/217 Test  #24: DPH - ShaderInterpreterTest ........................................................................   Passed    0.01 sec
+        Start  25: DPH - ShaderJitTest
+ 25/217 Test  #25: DPH - ShaderJitTest ................................................................................   Passed    0.02 sec
+        Start  26: LG2 - ShaderInterpreterTest
+ 26/217 Test  #26: LG2 - ShaderInterpreterTest ........................................................................   Passed    0.01 sec
+        Start  27: LG2 - ShaderJitTest
+ 27/217 Test  #27: LG2 - ShaderJitTest ................................................................................   Passed    0.01 sec
+        Start  28: EX2 - ShaderInterpreterTest
+ 28/217 Test  #28: EX2 - ShaderInterpreterTest ........................................................................   Passed    0.01 sec
+        Start  29: EX2 - ShaderJitTest
+ 29/217 Test  #29: EX2 - ShaderJitTest ................................................................................   Passed    0.01 sec
+        Start  30: MUL - ShaderInterpreterTest
+ 30/217 Test  #30: MUL - ShaderInterpreterTest ........................................................................   Passed    0.01 sec
+        Start  31: MUL - ShaderJitTest
+ 31/217 Test  #31: MUL - ShaderJitTest ................................................................................   Passed    0.01 sec
+        Start  32: SGE - ShaderInterpreterTest
+ 32/217 Test  #32: SGE - ShaderInterpreterTest ........................................................................   Passed    0.01 sec
+        Start  33: SGE - ShaderJitTest
+ 33/217 Test  #33: SGE - ShaderJitTest ................................................................................   Passed    0.02 sec
+        Start  34: SLT - ShaderInterpreterTest
+ 34/217 Test  #34: SLT - ShaderInterpreterTest ........................................................................   Passed    0.01 sec
+        Start  35: SLT - ShaderJitTest
+ 35/217 Test  #35: SLT - ShaderJitTest ................................................................................   Passed    0.01 sec
+        Start  36: FLR - ShaderInterpreterTest
+ 36/217 Test  #36: FLR - ShaderInterpreterTest ........................................................................   Passed    0.01 sec
+        Start  37: FLR - ShaderJitTest
+ 37/217 Test  #37: FLR - ShaderJitTest ................................................................................   Passed    0.02 sec
+        Start  38: MAX - ShaderInterpreterTest
+ 38/217 Test  #38: MAX - ShaderInterpreterTest ........................................................................   Passed    0.01 sec
+        Start  39: MAX - ShaderJitTest
+ 39/217 Test  #39: MAX - ShaderJitTest ................................................................................   Passed    0.01 sec
+        Start  40: MIN - ShaderInterpreterTest
+ 40/217 Test  #40: MIN - ShaderInterpreterTest ........................................................................   Passed    0.01 sec
+        Start  41: MIN - ShaderJitTest
+ 41/217 Test  #41: MIN - ShaderJitTest ................................................................................   Passed    0.01 sec
+        Start  42: RCP - ShaderInterpreterTest
+ 42/217 Test  #42: RCP - ShaderInterpreterTest ........................................................................   Passed    0.01 sec
+        Start  43: RCP - ShaderJitTest
+ 43/217 Test  #43: RCP - ShaderJitTest ................................................................................   Passed    0.01 sec
+        Start  44: RSQ - ShaderInterpreterTest
+ 44/217 Test  #44: RSQ - ShaderInterpreterTest ........................................................................   Passed    0.01 sec
+        Start  45: RSQ - ShaderJitTest
+ 45/217 Test  #45: RSQ - ShaderJitTest ................................................................................   Passed    0.01 sec
+        Start  46: SETEMIT - ShaderInterpreterTest
+ 46/217 Test  #46: SETEMIT - ShaderInterpreterTest ....................................................................   Passed    0.01 sec
+        Start  47: SETEMIT - ShaderJitTest
+ 47/217 Test  #47: SETEMIT - ShaderJitTest ............................................................................   Passed    0.05 sec
+        Start  48: Uniform Read - ShaderInterpreterTest
+ 48/217 Test  #48: Uniform Read - ShaderInterpreterTest ...............................................................   Passed    0.01 sec
+        Start  49: Uniform Read - ShaderJitTest
+ 49/217 Test  #49: Uniform Read - ShaderJitTest .......................................................................   Passed    0.01 sec
+        Start  50: Address Register Offset - ShaderInterpreterTest
+ 50/217 Test  #50: Address Register Offset - ShaderInterpreterTest ....................................................   Passed    0.01 sec
+        Start  51: Address Register Offset - ShaderJitTest
+ 51/217 Test  #51: Address Register Offset - ShaderJitTest ............................................................   Passed    0.01 sec
+        Start  52: Dest Mask - ShaderInterpreterTest
+ 52/217 Test  #52: Dest Mask - ShaderInterpreterTest ..................................................................   Passed    0.01 sec
+        Start  53: Dest Mask - ShaderJitTest
+ 53/217 Test  #53: Dest Mask - ShaderJitTest ..........................................................................   Passed    0.05 sec
+        Start  54: MAD - ShaderInterpreterTest
+ 54/217 Test  #54: MAD - ShaderInterpreterTest ........................................................................   Passed    0.01 sec
+        Start  55: MAD - ShaderJitTest
+ 55/217 Test  #55: MAD - ShaderJitTest ................................................................................   Passed    0.01 sec
+        Start  56: Nested Loop - ShaderJitTest
+ 56/217 Test  #56: Nested Loop - ShaderJitTest ........................................................................   Passed    0.04 sec
+        Start  57: Conditional - ShaderInterpreterTest
+ 57/217 Test  #57: Conditional - ShaderInterpreterTest ................................................................   Passed    0.01 sec
+        Start  58: Conditional - ShaderJitTest
+ 58/217 Test  #58: Conditional - ShaderJitTest ........................................................................   Passed    0.14 sec
+        Start  59: Source Swizzle - ShaderInterpreterTest
+ 59/217 Test  #59: Source Swizzle - ShaderInterpreterTest .............................................................   Passed    0.01 sec
+        Start  60: Source Swizzle - ShaderJitTest
+ 60/217 Test  #60: Source Swizzle - ShaderJitTest .....................................................................   Passed    0.05 sec
+        Start  61: Tangent Basis Shader Generation
+ 61/217 Test  #61: Tangent Basis Shader Generation ....................................................................   Passed    0.01 sec
+        Start  62: PICA200 ETC1 differential overflow wraps mod 32 and avoids ETC2 modes
+ 62/217 Test  #62: PICA200 ETC1 differential overflow wraps mod 32 and avoids ETC2 modes ..............................   Passed    0.01 sec
+        Start  63: PICA200 fragment shader accuracy: Dot3 alpha, 128-centered bump, ProcTex RMax
+ 63/217 Test  #63: PICA200 fragment shader accuracy: Dot3 alpha, 128-centered bump, ProcTex RMax ......................   Passed    0.01 sec
+        Start  64: DepthFirstPolicy A/B trial turns, win margin, and loss backoff
+ 64/217 Test  #64: DepthFirstPolicy A/B trial turns, win margin, and loss backoff .....................................   Passed    0.01 sec
+        Start  65: MemoryRanges interval merging, cutting, layout compatibility, and line gaps
+ 65/217 Test  #65: MemoryRanges interval merging, cutting, layout compatibility, and line gaps ........................   Passed    0.01 sec
+        Start  66: PacingPolicy render-ahead detection and hold/release lifecycle
+ 66/217 Test  #66: PacingPolicy render-ahead detection and hold/release lifecycle .....................................   Passed    0.01 sec
+        Start  67: ColumnUseTracker and DepthUseTracker standalone behavior
+ 67/217 Test  #67: ColumnUseTracker and DepthUseTracker standalone behavior ...........................................   Passed    0.01 sec
+        Start  68: Vulkan::ConstantDrawColour static TEV evaluation
+ 68/217 Test  #68: Vulkan::ConstantDrawColour static TEV evaluation ...................................................   Passed    0.01 sec
+        Start  69: ScalePolicy per-screen target attribution, scissor inheritance, and expiry
+ 69/217 Test  #69: ScalePolicy per-screen target attribution, scissor inheritance, and expiry .........................   Passed    0.01 sec
+        Start  70: ScalePolicy matches display transfers with leading padded rows
+ 70/217 Test  #70: ScalePolicy matches display transfers with leading padded rows .....................................   Passed    0.01 sec
+        Start  71: DepthStorePolicy unread streak, partial CutOff, miss backoff, and AlwaysStore
+ 71/217 Test  #71: DepthStorePolicy unread streak, partial CutOff, miss backoff, and AlwaysStore ......................   Passed    0.01 sec
+        Start  72: PassSuspendPolicy comes-back learning, other_work interruption, and failure backoff
+ 72/217 Test  #72: PassSuspendPolicy comes-back learning, other_work interruption, and failure backoff ................   Passed    0.01 sec
+        Start  73: ResolutionPolicy: overload step-down, roomy step-up, patience doubling, and model flip
+ 73/217 Test  #73: ResolutionPolicy: overload step-down, roomy step-up, patience doubling, and model flip .............   Passed    0.01 sec
+        Start  74: DownscaledTargetPolicy: half-scale X/XY, stride-safe full-size use, per-viewport split
+ 74/217 Test  #74: DownscaledTargetPolicy: half-scale X/XY, stride-safe full-size use, per-viewport split .............   Passed    0.01 sec
+        Start  75: LateReadbackPolicy: pixel cap, streak promotion, gap reset, and once-only notify
+ 75/217 Test  #75: LateReadbackPolicy: pixel cap, streak promotion, gap reset, and once-only notify ...................   Passed    0.01 sec
+        Start  76: Vulkan::InPlaceData: calm trial promotion, write invalidation, and GPU wait tick
+ 76/217 Test  #76: Vulkan::InPlaceData: calm trial promotion, write invalidation, and GPU wait tick ...................   Passed    0.01 sec
+        Start  77: Vulkan::StandIn::Configure covers Gas, LogicOp, ProcTex, OwnPixel, BlendEmul, CustomNormal
+ 77/217 Test  #77: Vulkan::StandIn::Configure covers Gas, LogicOp, ProcTex, OwnPixel, BlendEmul, CustomNormal .........   Passed    0.01 sec
+        Start  78: SPIRV::GenerateVertexShader emits valid SPIR-V 1.3 across all PICA VS ops and control flow
+ 78/217 Test  #78: SPIRV::GenerateVertexShader emits valid SPIR-V 1.3 across all PICA VS ops and control flow .........   Passed    0.01 sec
+        Start  79: BlurTapDetector recognizes vertex- and UV-shifted multi-draw taps and enforces guards
+ 79/217 Test  #79: BlurTapDetector recognizes vertex- and UV-shifted multi-draw taps and enforces guards ..............   Passed    0.01 sec
+        Start  80: BlurTargetPolicy tracks native-scale blur buffers, depth opt-out, expiry, LRU, and reset
+ 80/217 Test  #80: BlurTargetPolicy tracks native-scale blur buffers, depth opt-out, expiry, LRU, and reset ...........   Passed    0.01 sec
+        Start  81: SubpixelCullPolicy culls flat 2D triangles missing 1x pixel centers and guards boundaries
+ 81/217 Test  #81: SubpixelCullPolicy culls flat 2D triangles missing 1x pixel centers and guards boundaries ..........   Passed    0.01 sec
+        Start  82: RAVU-Lite weights preserve flat colours in all four phases
+ 82/217 Test  #82: RAVU-Lite weights preserve flat colours in all four phases .........................................   Passed    0.01 sec
+        Start  83: Bounded sprite modes survive shader keys and both shader generators
+ 83/217 Test  #83: Bounded sprite modes survive shader keys and both shader generators ................................   Passed    0.01 sec
+        Start  84: Sprite uploads validate the full draw before slicing missing cells
+ 84/217 Test  #84: Sprite uploads validate the full draw before slicing missing cells .................................   Passed    0.01 sec
+        Start  85: Cached CNN sprites require identical pixels and isolated atlas cells
+ 85/217 Test  #85: Cached CNN sprites require identical pixels and isolated atlas cells ...............................   Passed    0.01 sec
+        Start  86: CNN cache bounds memory and protects recently used pages
+ 86/217 Test  #86: CNN cache bounds memory and protects recently used pages ...........................................   Passed    0.01 sec
+        Start  87: Pretrained sprite networks preserve colour and coverage
+ 87/217 Test  #87: Pretrained sprite networks preserve colour and coverage ............................................   Passed    0.01 sec
+        Start  88: Smart 2D classifies each cell independently
+ 88/217 Test  #88: Smart 2D classifies each cell independently ........................................................   Passed    0.01 sec
+        Start  89: Smart Scale2x respects corners, alpha and isolated cell edges
+ 89/217 Test  #89: Smart Scale2x respects corners, alpha and isolated cell edges ......................................   Passed    0.01 sec
+        Start  90: Only GP sampling enables independent enhancements
+ 90/217 Test  #90: Only GP sampling enables independent enhancements ..................................................   Passed    0.01 sec
+        Start  91: Legacy GP presets keep inactive choices dormant
+ 91/217 Test  #91: Legacy GP presets keep inactive choices dormant ....................................................   Passed    0.01 sec
+        Start  92: Clamping a translucent draw does not prove sprite geometry
+ 92/217 Test  #92: Clamping a translucent draw does not prove sprite geometry .........................................   Passed    0.01 sec
+        Start  93: Flat sprites and glyph atlas sampling
+ 93/217 Test  #93: Flat sprites and glyph atlas sampling ..............................................................   Passed    0.01 sec
+        Start  94: HD sprites use geometry to distinguish an atlas from tiling
+ 94/217 Test  #94: HD sprites use geometry to distinguish an atlas from tiling ........................................   Passed    0.01 sec
+        Start  95: Batched UI validates each emitted quad, including rotated glyphs
+ 95/217 Test  #95: Batched UI validates each emitted quad, including rotated glyphs ...................................   Passed    0.01 sec
+        Start  96: Nested lower viewports retain the current image across menu changes
+ 96/217 Test  #96: Nested lower viewports retain the current image across menu changes ................................   Passed    0.01 sec
+        Start  97: Deferred texture regions respect the effective sampler
+ 97/217 Test  #97: Deferred texture regions respect the effective sampler .............................................   Passed    0.01 sec
+        Start  98: Texture overrides and sprite sampling have separate scopes
+ 98/217 Test  #98: Texture overrides and sprite sampling have separate scopes .........................................   Passed    0.01 sec
+        Start  99: Atlas bounds require two triangles mapping one rectangle
+ 99/217 Test  #99: Atlas bounds require two triangles mapping one rectangle ...........................................   Passed    0.01 sec
+        Start 100: HD font packed pages require ordered disjoint Han cells
+100/217 Test #100: HD font packed pages require ordered disjoint Han cells ............................................   Passed    0.02 sec
+        Start 101: HD leader cells preserve the number of dots drawn by the game
+101/217 Test #101: HD leader cells preserve the number of dots drawn by the game ......................................   Passed    0.01 sec
+        Start 102: Only slanted exclamation marks need the extra width for lean
+102/217 Test #102: Only slanted exclamation marks need the extra width for lean .......................................   Passed    0.01 sec
+        Start 103: Shared punctuation sharpens boundaries without losing faint ink
+103/217 Test #103: Shared punctuation sharpens boundaries without losing faint ink ....................................   Passed    0.01 sec
+        Start 104: HD font verifies independent kana and Latin pages before fitting mixed scripts
+104/217 Test #104: HD font verifies independent kana and Latin pages before fitting mixed scripts .....................   Passed    0.01 sec
+        Start 105: HD font metadata supports nonzero first pages and wide sheets
+105/217 Test #105: HD font metadata supports nonzero first pages and wide sheets ......................................   Passed    0.01 sec
+        Start 106: HD font repeat probes leave shader fallback unchanged
+106/217 Test #106: HD font repeat probes leave shader fallback unchanged ..............................................   Passed    0.01 sec
+        Start 107: HD font cache invalidation and LRU eviction
+107/217 Test #107: HD font cache invalidation and LRU eviction ........................................................   Passed    0.01 sec
+        Start 108: HD font discovery backs off on unchanged draws
+108/217 Test #108: HD font discovery backs off on unchanged draws .....................................................   Passed    0.01 sec
+        Start 109: HD font background discovery keeps its full slice before the first page
+109/217 Test #109: HD font background discovery keeps its full slice before the first page ............................   Passed    0.01 sec
+        Start 110: HD font scans make progress after normal waits and during busy composition
+110/217 Test #110: HD font scans make progress after normal waits and during busy composition .........................   Passed    0.01 sec
+        Start 111: HD font keeps five small sheets within the four large sheet budget
+111/217 Test #111: HD font keeps five small sheets within the four large sheet budget .................................   Passed    0.01 sec
+        Start 112: HD font over-capacity draws stabilize and admit a new scene
+112/217 Test #112: HD font over-capacity draws stabilize and admit a new scene ........................................   Passed    0.01 sec
+        Start 113: HD font uploads reuse only the same content and geometry
+113/217 Test #113: HD font uploads reuse only the same content and geometry ...........................................   Passed    0.01 sec
+        Start 114: HD font page eviction does not exhaust verification
+114/217 Test #114: HD font page eviction does not exhaust verification ................................................   Passed    0.01 sec
+        Start 115: HD font allocation deferral preserves resident pages
+115/217 Test #115: HD font allocation deferral preserves resident pages ...............................................   Passed    0.01 sec
+        Start 116: HD font masks reject flat, mismatched and ambiguous samples
+116/217 Test #116: HD font masks reject flat, mismatched and ambiguous samples ........................................   Passed    0.01 sec
+        Start 117: HD font standard sheets require valid TGLP and CMAP bounds
+117/217 Test #117: HD font standard sheets require valid TGLP and CMAP bounds .........................................   Passed    0.01 sec
+        Start 118: MultiUnitFilterDetector identifies blur taps and bloom pyramid combines
+118/217 Test #118: MultiUnitFilterDetector identifies blur taps and bloom pyramid combines ............................   Passed    0.01 sec
+        Start 119: TexelSteppedPolicy tracks small filter targets, expires, evicts LRU, and opts out on depth
+119/217 Test #119: TexelSteppedPolicy tracks small filter targets, expires, evicts LRU, and opts out on depth .........   Passed    0.01 sec
+        Start 120: VulkanMemoryBudgetPolicy tiers and zero impact on >=8 GiB devices
+120/217 Test #120: VulkanMemoryBudgetPolicy tiers and zero impact on >=8 GiB devices ..................................   Passed    0.01 sec
+        Start 121: float24
+121/217 Test #121: float24 ............................................................................................   Passed    0.01 sec
+        Start 122: float20
+122/217 Test #122: float20 ............................................................................................   Passed    0.01 sec
+        Start 123: float16
+123/217 Test #123: float16 ............................................................................................   Passed    0.01 sec
+        Start 124: WideScreenPolicy projection detection, config parsing, and draw decisions
+124/217 Test #124: WideScreenPolicy projection detection, config parsing, and draw decisions ..........................   Passed    0.01 sec
+        Start 125: ProgramAnalysis static bytecode walkers
+125/217 Test #125: ProgramAnalysis static bytecode walkers ............................................................   Passed    0.01 sec
+        Start 126: ListRepeatPolicy bottom-screen, role-move, prefix, and backoff helpers
+126/217 Test #126: ListRepeatPolicy bottom-screen, role-move, prefix, and backoff helpers .............................   Passed    0.01 sec
+        Start 127: TextureUsagePolicy identifies referenced vs unreferenced PICA texture units
+127/217 Test #127: TextureUsagePolicy identifies referenced vs unreferenced PICA texture units ........................   Passed    0.01 sec
+        Start 128: ViewportEdgeCoverage verifies continuous 4-edge boundary coverage for large backdrops
+128/217 Test #128: ViewportEdgeCoverage verifies continuous 4-edge boundary coverage for large backdrops ..............   Passed    0.01 sec
+        Start 129: LightColorZeroMask matches LightConfig zero-color specialization
+129/217 Test #129: LightColorZeroMask matches LightConfig zero-color specialization ...................................   Passed    0.01 sec
+        Start 130: AutoFrameDelayPolicy: eliminates 30 FPS parity sawtooth jitter and backs off on overrun
+130/217 Test #130: AutoFrameDelayPolicy: eliminates 30 FPS parity sawtooth jitter and backs off on overrun ............   Passed    0.01 sec
+        Start 131: AutoFrameDelayPolicy: VSync-blocked pre-poll delay when display pacing is inactive
+131/217 Test #131: AutoFrameDelayPolicy: VSync-blocked pre-poll delay when display pacing is inactive .................   Passed    0.01 sec
+        Start 132: AutoFrameDelayPolicy: Run-Ahead min_work_budget reserves rollback headroom and aligns handover
+132/217 Test #132: AutoFrameDelayPolicy: Run-Ahead min_work_budget reserves rollback headroom and aligns handover .....   Passed    0.01 sec
+        Start 133: LowLatencyPacingPolicy: p95 spike immunity, miss/slip backoff, calm decay, and Reset
+133/217 Test #133: LowLatencyPacingPolicy: p95 spike immunity, miss/slip backoff, calm decay, and Reset ...............   Passed    0.01 sec
+        Start 134: FrontBufferPacingPolicy: primary & secondary eligibility, porch width, and rejection guards
+134/217 Test #134: FrontBufferPacingPolicy: primary & secondary eligibility, porch width, and rejection guards ........   Passed    0.01 sec
+        Start 135: FrontBufferPacingPolicy: phase scheduling, crystal-drift slot tracking, wrap fallback, and Reset
+135/217 Test #135: FrontBufferPacingPolicy: phase scheduling, crystal-drift slot tracking, wrap fallback, and Reset ...   Passed    0.01 sec
+        Start 136: FrontBufferPacingPolicy: secondary CRTC release-fence clock lock, schedule, and timeout fallback
+136/217 Test #136: FrontBufferPacingPolicy: secondary CRTC release-fence clock lock, schedule, and timeout fallback ...   Passed    0.01 sec
+        Start 137: RunAheadGpuSkipPolicy: 60fps gating, 30fps opt-out, cross-frame liveness, and guards
+137/217 Test #137: RunAheadGpuSkipPolicy: 60fps gating, 30fps opt-out, cross-frame liveness, and guards ...............   Passed    0.01 sec
+        Start 138: RunAheadGpuSkipPolicy: distrust exponential backoff, calm reset, eviction, and Reset
+138/217 Test #138: RunAheadGpuSkipPolicy: distrust exponential backoff, calm reset, eviction, and Reset ...............   Passed    0.01 sec
+        Start 139: LivenessGraphSolver: two-frame liveness, dead eye drop, and KeepForLater
+139/217 Test #139: LivenessGraphSolver: two-frame liveness, dead eye drop, and KeepForLater ...........................   Passed    0.01 sec
+        Start 140: LivenessGraphSolver: dual-eye row-mapped buffer and gapped copy line replacement
+140/217 Test #140: LivenessGraphSolver: dual-eye row-mapped buffer and gapped copy line replacement ...................   Passed    0.01 sec
+        Start 141: LivenessTrustPolicy: unneeded streak, exponential distrust backoff, calm reset, expiry
+141/217 Test #141: LivenessTrustPolicy: unneeded streak, exponential distrust backoff, calm reset, expiry .............   Passed    0.01 sec
+        Start 142: LivenessGraphSolver: separate Depth and Stencil layouts and RemoveLayout guards
+142/217 Test #142: LivenessGraphSolver: separate Depth and Stencil layouts and RemoveLayout guards ....................   Passed    0.01 sec
+        Start 143: ColumnUseTracker: tracks depth buffer in-use columns and invalidates on whole write
+143/217 Test #143: ColumnUseTracker: tracks depth buffer in-use columns and invalidates on whole write ................   Passed    0.01 sec
+        Start 144: DSP LLE Sanity
+144/217 Test #144: DSP LLE Sanity .....................................................................................***Skipped   0.17 sec
+        Start 145: Verify SourceStatus::Status::last_buffer_id 1
+145/217 Test #145: Verify SourceStatus::Status::last_buffer_id 1 ......................................................***Skipped   0.32 sec
+        Start 146: Verify SourceStatus::Status::last_buffer_id 2
+146/217 Test #146: Verify SourceStatus::Status::last_buffer_id 2 ......................................................***Skipped   0.31 sec
+        Start 147: DSP LLE vs HLE
+147/217 Test #147: DSP LLE vs HLE .....................................................................................***Skipped   0.31 sec
+        Start 148: Memory Basics
+148/217 Test #148: Memory Basics ......................................................................................   Passed    1.82 sec
+        Start 149: SaveStateCompatibilityPolicy: legacy Azahar RF slots are never flagged
+149/217 Test #149: SaveStateCompatibilityPolicy: legacy Azahar RF slots are never flagged .............................   Passed    0.01 sec
+        Start 150: SaveStateCompatibilityPolicy: foreign mainline and emulator headers are flagged
+150/217 Test #150: SaveStateCompatibilityPolicy: foreign mainline and emulator headers are flagged ....................   Passed    0.01 sec
+        Start 151: SaveStateCompatibilityPolicy: AZRF metadata matching and safe widescreen toggle
+151/217 Test #151: SaveStateCompatibilityPolicy: AZRF metadata matching and safe widescreen toggle ....................   Passed    0.01 sec
+        Start 152: SaveStateCompatibilityPolicy: AZRF metadata mismatches are accurately flagged
+152/217 Test #152: SaveStateCompatibilityPolicy: AZRF metadata mismatches are accurately flagged ......................   Passed    0.01 sec
+        Start 153: SaveStateCompatibilityPolicy: load-time structural hazard evaluation
+153/217 Test #153: SaveStateCompatibilityPolicy: load-time structural hazard evaluation ...............................   Passed    0.01 sec
+        Start 154: SaveStateCompatibilityPolicy: post-load crash attribution window and Reset()
+154/217 Test #154: SaveStateCompatibilityPolicy: post-load crash attribution window and Reset() .......................   Passed    0.01 sec
+        Start 155: SharedPage keeps the console clock across a save state load
+155/217 Test #155: SharedPage keeps the console clock across a save state load ........................................   Passed    0.01 sec
+        Start 156: A damaged save state is found before it is loaded
+156/217 Test #156: A damaged save state is found before it is loaded ..................................................   Passed    0.05 sec
+        Start 157: A failed save or load leaves no save state in progress
+157/217 Test #157: A failed save or load leaves no save state in progress .............................................   Passed    0.01 sec
+        Start 158: SharedPage is restored in place by a Run-Ahead rollback
+158/217 Test #158: SharedPage is restored in place by a Run-Ahead rollback ............................................   Passed    0.01 sec
+        Start 159: Run-Ahead rollback keeps the pages the game has mapped
+159/217 Test #159: Run-Ahead rollback keeps the pages the game has mapped .............................................   Passed    0.15 sec
+        Start 160: Run-Ahead does not hand back a closed file
+160/217 Test #160: Run-Ahead does not hand back a closed file .........................................................   Passed    0.01 sec
+        Start 161: RunAheadPolicy: prime, commit on steady input, rollback on change
+161/217 Test #161: RunAheadPolicy: prime, commit on steady input, rollback on change ..................................   Passed    0.01 sec
+        Start 162: RunAheadPolicy: abort, safety opt-out, overload disengage, and Reset
+162/217 Test #162: RunAheadPolicy: abort, safety opt-out, overload disengage, and Reset ...............................   Passed    0.01 sec
+        Start 163: RunAheadRamDelta: dirty-page undo log commit, rollback, hot-set, and overflow
+163/217 Test #163: RunAheadRamDelta: dirty-page undo log commit, rollback, hot-set, and overflow ......................   Passed    0.01 sec
+        Start 164: RunAheadPolicy: multi-frame depth clamping and live depth switching
+164/217 Test #164: RunAheadPolicy: multi-frame depth clamping and live depth switching ................................   Passed    0.01 sec
+        Start 165: RunAheadPolicy: 2f overload steps down gracefully to 1f and recovers after calm window
+165/217 Test #165: RunAheadPolicy: 2f overload steps down gracefully to 1f and recovers after calm window .............   Passed    0.01 sec
+        Start 166: RunAheadRamDelta: N-slot ring sliding commit and reverse multi-slot rollback
+166/217 Test #166: RunAheadRamDelta: N-slot ring sliding commit and reverse multi-slot rollback .......................   Passed    0.01 sec
+        Start 167: RunAheadPolicy rollback work budget tracks observed rollback spikes and resets cleanly
+167/217 Test #167: RunAheadPolicy rollback work budget tracks observed rollback spikes and resets cleanly .............   Passed    0.01 sec
+        Start 168: RunAheadRamDelta InvalidateFaultView cleanly resets view after VMA rollback
+168/217 Test #168: RunAheadRamDelta InvalidateFaultView cleanly resets view after VMA rollback ........................   Passed    0.01 sec
+        Start 169: RunAheadPolicy: defers intermediate checkpoint during continuous 2f rollback bursts
+169/217 Test #169: RunAheadPolicy: defers intermediate checkpoint during continuous 2f rollback bursts ................   Passed    0.01 sec
+        Start 170: RunAheadPolicy: sync file read helper avoids async disengages on small/cached reads
+170/217 Test #170: RunAheadPolicy: sync file read helper avoids async disengages on small/cached reads ................   Passed    0.01 sec
+        Start 171: RunAheadPolicy: step-down uses exponential backoff and rollback-headroom gate
+171/217 Test #171: RunAheadPolicy: step-down uses exponential backoff and rollback-headroom gate ......................   Passed    0.01 sec
+        Start 172: RunAheadPolicy: ADPF work floor boosts only on heavy >=2f rollbacks and decays cleanly
+172/217 Test #172: RunAheadPolicy: ADPF work floor boosts only on heavy >=2f rollbacks and decays cleanly .............   Passed    0.01 sec
+        Start 173: RunAheadWriter/Reader: round-trip PODs, vectors, zero-copy spans, and bounds checks
+173/217 Test #173: RunAheadWriter/Reader: round-trip PODs, vectors, zero-copy spans, and bounds checks ................   Passed    0.01 sec
+        Start 174: memory.IsValidVirtualAddress
+174/217 Test #174: memory.IsValidVirtualAddress .......................................................................   Passed    0.89 sec
+        Start 175: MemorySystem GPU guard: arm, volatile promotion, snapshot, and stitched reads
+175/217 Test #175: MemorySystem GPU guard: arm, volatile promotion, snapshot, and stitched reads ......................   Passed    0.15 sec
+        Start 176: MemorySystem GPU guard: narrow copies, unheld read feedback, and quiet re-arm
+176/217 Test #176: MemorySystem GPU guard: narrow copies, unheld read feedback, and quiet re-arm ......................   Passed    0.15 sec
+        Start 177: MemorySystem GPU guard: two-thread snapshot isolation under concurrent writes
+177/217 Test #177: MemorySystem GPU guard: two-thread snapshot isolation under concurrent writes ......................   Passed    0.15 sec
+        Start 178: Memory::WriteCounts and LateWrites standalone behavior
+178/217 Test #178: Memory::WriteCounts and LateWrites standalone behavior .............................................   Passed    0.01 sec
+        Start 179: Memory::GuardPolicy and CellMarks standalone behavior
+179/217 Test #179: Memory::GuardPolicy and CellMarks standalone behavior ..............................................   Passed    0.01 sec
+        Start 180: MemorySystem cross-page scalar Read/Write splits cleanly across page boundaries
+180/217 Test #180: MemorySystem cross-page scalar Read/Write splits cleanly across page boundaries ....................   Passed    0.18 sec
+        Start 181: ZstdIStreamBuf streams small and large direct-to-destination reads accurately
+181/217 Test #181: ZstdIStreamBuf streams small and large direct-to-destination reads accurately ......................   Passed    0.01 sec
+        Start 182: Timing::Reset and MemorySystem::ResetForStateLoad cleanly reinitialize state
+182/217 Test #182: Timing::Reset and MemorySystem::ResetForStateLoad cleanly reinitialize state .......................   Passed    0.15 sec
+        Start 183: HLERequestContext::PopulateFromIncomingCommandBuffer
+183/217 Test #183: HLERequestContext::PopulateFromIncomingCommandBuffer ...............................................   Passed    1.72 sec
+        Start 184: HLERequestContext::WriteToOutgoingCommandBuffer
+184/217 Test #184: HLERequestContext::WriteToOutgoingCommandBuffer ....................................................   Passed    1.17 sec
+        Start 185: PathParser
+185/217 Test #185: PathParser .........................................................................................   Passed    0.01 sec
+        Start 186: PathParser - Host file system
+186/217 Test #186: PathParser - Host file system ......................................................................   Passed    0.01 sec
+        Start 187: NCCHContainer - encrypted image
+187/217 Test #187: NCCHContainer - encrypted image ....................................................................   Passed    0.01 sec
+        Start 188: CIA install reports ErrorEncrypted for unencrypted TMD with encrypted inner NCCH
+188/217 Test #188: CIA install reports ErrorEncrypted for unencrypted TMD with encrypted inner NCCH ...................   Passed    0.01 sec
+        Start 189: NCCHCryptoFile flags IsEncryptedError when blocking unauthorized encrypted NCCH
+189/217 Test #189: NCCHCryptoFile flags IsEncryptedError when blocking unauthorized encrypted NCCH ....................   Passed    0.01 sec
+        Start 190: CheckCIAToInstall skips absent contents in partial DLC CIAs
+190/217 Test #190: CheckCIAToInstall skips absent contents in partial DLC CIAs ........................................   Passed    0.01 sec
+        Start 191: BundledMods matches a mod by its exheader or code hash
+191/217 Test #191: BundledMods matches a mod by its exheader or code hash .............................................   Passed    0.01 sec
+        Start 192: BundledMods leaves a mod for another version out, unless forced
+192/217 Test #192: BundledMods leaves a mod for another version out, unless forced ....................................   Passed    0.01 sec
+        Start 193: BundledMods::StateValueChanges handles overlapping IPS records
+193/217 Test #193: BundledMods::StateValueChanges handles overlapping IPS records .....................................   Passed    0.01 sec
+        Start 194: BundledMods::StateValueChanges conditional rule works across mod revisions
+194/217 Test #194: BundledMods::StateValueChanges conditional rule works across mod revisions .........................   Passed    0.01 sec
+        Start 195: BuiltInSeeds
+195/217 Test #195: BuiltInSeeds .......................................................................................   Passed    0.01 sec
+        Start 196: CoreTiming[BasicOrder]
+196/217 Test #196: CoreTiming[BasicOrder] .............................................................................   Passed    0.01 sec
+        Start 197: CoreTiming[SharedSlot]
+197/217 Test #197: CoreTiming[SharedSlot] .............................................................................   Passed    0.01 sec
+        Start 198: CoreTiming[PredictableLateness]
+198/217 Test #198: CoreTiming[PredictableLateness] ....................................................................   Passed    0.01 sec
+        Start 199: CoreTiming[ChainScheduling]
+199/217 Test #199: CoreTiming[ChainScheduling] ........................................................................   Passed    0.01 sec
+        Start 200: ClockGovernorPolicy: N3DS throttle, O3DS burst immunity, floor, and step-up
+200/217 Test #200: ClockGovernorPolicy: N3DS throttle, O3DS burst immunity, floor, and step-up ........................   Passed    0.01 sec
+        Start 201: CoreTiming: AdvanceFast and FireDueEvents match Advance
+201/217 Test #201: CoreTiming: AdvanceFast and FireDueEvents match Advance ............................................   Passed    0.01 sec
+        Start 202: ThreadQueueList: bitmask priority operations and serialization round-trip
+202/217 Test #202: ThreadQueueList: bitmask priority operations and serialization round-trip ..........................   Passed    0.01 sec
+        Start 203: ZstdOStreamBuf round trips through ZstdIStreamBuf
+203/217 Test #203: ZstdOStreamBuf round trips through ZstdIStreamBuf ..................................................   Passed    0.02 sec
+        Start 204: ZstdOStreamBuf streams into ZstdIStreamBuf
+204/217 Test #204: ZstdOStreamBuf streams into ZstdIStreamBuf .........................................................   Passed    0.02 sec
+        Start 205: ZstdOStreamBuf reports sink failures
+205/217 Test #205: ZstdOStreamBuf reports sink failures ...............................................................   Passed    0.01 sec
+        Start 206: ZstdOStreamBuf reports exact-boundary sink failure and stays failed
+206/217 Test #206: ZstdOStreamBuf reports exact-boundary sink failure and stays failed ................................   Passed    0.01 sec
+        Start 207: SlotVector contains
+207/217 Test #207: SlotVector contains ................................................................................   Passed    0.01 sec
+        Start 208: ParamPackage
+208/217 Test #208: ParamPackage .......................................................................................   Passed    0.01 sec
+        Start 209: SplitFilename83 Sanity
+209/217 Test #209: SplitFilename83 Sanity .............................................................................   Passed    0.01 sec
+        Start 210: IOFile IsGood and Sync
+210/217 Test #210: IOFile IsGood and Sync .............................................................................   Passed    0.01 sec
+        Start 211: ZstdIStreamBuf detects corruption, truncation, and IO errors
+211/217 Test #211: ZstdIStreamBuf detects corruption, truncation, and IO errors .......................................   Passed    0.01 sec
+        Start 212: SaveDataArchive read, write, and resize error handling
+212/217 Test #212: SaveDataArchive read, write, and resize error handling .............................................   Passed    0.01 sec
+        Start 213: Z3DSReadIOFile concurrent OpenCopy over dup'd fd:// handles
+213/217 Test #213: Z3DSReadIOFile concurrent OpenCopy over dup'd fd:// handles ........................................   Passed    0.03 sec
+        Start 214: DirectRomFSReader CacheReady accuracy and concurrent thread-safety
+214/217 Test #214: DirectRomFSReader CacheReady accuracy and concurrent thread-safety .................................   Passed    0.02 sec
+        Start 215: SubIOFile serialization reconciles Z3DS compression changes
+215/217 Test #215: SubIOFile serialization reconciles Z3DS compression changes ........................................   Passed    0.01 sec
+        Start 216: BitField
+216/217 Test #216: BitField ...........................................................................................   Passed    0.01 sec
+        Start 217: tests
+217/217 Test #217: tests ..............................................................................................   Passed    7.95 sec
+
+100% tests passed, 0 tests failed out of 217
+
+Total Test time (real) =  18.68 sec
+
+The following tests did not run:
+	  1 - AudioTest-BiquadFilter (Skipped)
+	144 - DSP LLE Sanity (Skipped)
+	145 - Verify SourceStatus::Status::last_buffer_id 1 (Skipped)
+	146 - Verify SourceStatus::Status::last_buffer_id 2 (Skipped)
+	147 - DSP LLE vs HLE (Skipped)
