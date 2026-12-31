@@ -36,6 +36,7 @@
 #include "core/memory.h"
 #include "video_core/debug_utils/debug_utils.h"
 #include "video_core/frame_state_dump.h"
+#include "video_core/heuristics/sprite_policy.h"
 #include "video_core/heuristics/texture_sampling.h"
 #include "video_core/pica/output_vertex.h"
 #include "video_core/pica/pica_core.h"
@@ -1578,16 +1579,17 @@ bool PicaCore::TexelBoundsOfDraw(bool is_indexed, VideoCore::DrawTexelBounds& bo
     const auto mode = Settings::values.texture_sampling.GetValue();
     using Filter = Settings::TextureFilter;
     const auto filter = Settings::values.texture_filter.GetValue();
-    const bool inspect = mode == Mode::Smart || mode == Mode::SharpBilinear ||
-                         mode == Mode::Linear || filter == Filter::Bicubic ||
-                         filter == Filter::ScaleForce || filter == Filter::Anime4K;
-    if (first == last && !inspect) [[likely]] {
+    const bool inspect_sprite = mode == Mode::Smart || mode == Mode::SharpBilinear ||
+                                mode == Mode::Linear || filter != Filter::NoFilter;
+    const auto& pipeline = regs.internal.pipeline;
+    const u32 count = pipeline.num_vertices;
+    const bool hd_candidate = (count == 4 || count == 6) && mode != Mode::NearestNeighbor &&
+                              filter == Filter::NoFilter &&
+                              regs.internal.framebuffer.output_merger.alphablend_enable;
+    if (first == last && !inspect_sprite && !hd_candidate) [[likely]] {
         return false;
     }
-    const auto& pipeline = regs.internal.pipeline;
     const auto& texturing = regs.internal.texturing;
-    const auto& rasterizer_regs = regs.internal.rasterizer;
-    const u32 count = pipeline.num_vertices;
     if (pipeline.use_gs != PipelineRegs::UseGS::No || !primitive_assembler.IsEmpty() || count < 3 ||
         count > 6) {
         return false;
@@ -1598,16 +1600,29 @@ bool PicaCore::TexelBoundsOfDraw(bool is_indexed, VideoCore::DrawTexelBounds& bo
     const auto topology = pipeline.triangle_topology.Value();
     const auto& config = textures[0].config;
     const auto& merger = regs.internal.framebuffer.output_merger;
+    const bool clamped = config.wrap_s == Config::ClampToEdge && config.wrap_t == Config::ClampToEdge;
+    const bool repeat = config.wrap_s == Config::Repeat && config.wrap_t == Config::Repeat;
+    const bool stencil = merger.stencil_test.enable && regs.internal.framebuffer.HasStencil();
+    const bool flat = VideoCore::SpritePolicy::FlatDepth(
+        merger.depth_write_enable, merger.depth_test_enable,
+        merger.depth_test_func == FramebufferRegs::CompareFunc::Always, stencil);
+    // Repeating sprites are bounded only after every UV passes the [0,1] check.
+    const bool ordinary = inspect_sprite && flat && (clamped || repeat);
     const bool candidate =
-        inspect && Settings::values.graphics_api.GetValue() == Settings::GraphicsAPI::Vulkan &&
+        (ordinary || (hd_candidate && (clamped || repeat) && rasterizer->NeedsUiBounds())) &&
+        Settings::values.graphics_api.GetValue() == Settings::GraphicsAPI::Vulkan &&
         ((count == 4 && (topology == Topology::Strip || topology == Topology::Fan)) ||
-         (count == 6 && topology == Topology::List)) &&
+         (count == 6 && (topology == Topology::List || topology == Topology::Shader))) &&
         textures[0].enabled && !textures[1].enabled && !textures[2].enabled &&
         !texturing.main_config.texture3_enable && config.type == Config::Texture2D &&
-        config.wrap_s == Config::ClampToEdge && config.wrap_t == Config::ClampToEdge &&
         !config.lod.max_level && !config.lod.min_level && regs.internal.lighting.disable &&
         merger.fragment_operation_mode == FramebufferRegs::FragmentOperationMode::Default &&
-        !merger.depth_write_enable && !merger.depth_test_enable;
+        (flat || VideoCore::SpritePolicy::OverlayCandidate(
+                     merger.depth_write_enable, merger.depth_test_enable,
+                     regs.internal.framebuffer.framebuffer.allow_depth_stencil_write != 0,
+                     merger.alpha_test.enable &&
+                         merger.alpha_test.func != FramebufferRegs::CompareFunc::Always,
+                     stencil));
     if (!candidate && first == last) {
         return false;
     }
@@ -1663,7 +1678,7 @@ bool PicaCore::TexelBoundsOfDraw(bool is_indexed, VideoCore::DrawTexelBounds& bo
         engine.Run(vs_setup, shader_unit);
         AttributeBuffer output;
         shader_unit.WriteOutput(regs.internal.vs, output);
-        const OutputVertex shaded{rasterizer_regs, output};
+        const OutputVertex shaded{regs.internal.rasterizer, output};
         if (!(shaded.pos.w.ToFloat32() > 0.f)) {
             return false;
         }
@@ -1708,6 +1723,13 @@ bool PicaCore::TexelBoundsOfDraw(bool is_indexed, VideoCore::DrawTexelBounds& bo
                     VideoCore::Sampling::IsSprite(points, count, topology == Topology::Fan,
                                                    bounds.x0[0], bounds.y0[0],
                                                    bounds.x1[0], bounds.y1[0]);
+    if (bounds.sprite) {
+        bounds.x0[0] = VideoCore::Sampling::CellStart(bounds.x0[0]);
+        bounds.y0[0] = VideoCore::Sampling::CellStart(bounds.y0[0]);
+        bounds.x1[0] = VideoCore::Sampling::CellEnd(bounds.x1[0]);
+        bounds.y1[0] = VideoCore::Sampling::CellEnd(bounds.y1[0]);
+    }
+    bounds.hd_only = bounds.sprite && !ordinary;
     return first != last || bounds.sprite;
 }
 

@@ -7,6 +7,7 @@
 #include <array>
 #include <cmath>
 #include "common/settings.h"
+#include "video_core/heuristics/sprite_policy.h"
 #include "video_core/pica/regs_texturing.h"
 
 namespace VideoCore::Sampling {
@@ -63,14 +64,21 @@ struct Vertex {
 // Validate both triangles and the corner correspondence. A bounding box alone
 // would also match diagonal strips, perspective quads and slanted decals.
 inline bool IsSprite(const std::array<Vertex, 6>& points, u32 count, bool fan,
-                     float left, float bottom, float right, float top) {
+                     float left, float bottom, float right, float top, bool emitted = false) {
     const auto integral = [](float v) { return std::abs(v - std::round(v)) < 0.001f; };
-    if ((count != 4 && count != 6) || !integral(left) || !integral(right) ||
-        !integral(bottom) || !integral(top) || right - left < 0.999f || top - bottom < 0.999f) {
+    // Accept texel edges or centres, never a mixture on one axis.
+    const auto aligned = [&](float lo, float hi) {
+        return (integral(lo) && integral(hi)) ||
+               (integral(lo + .5f) && integral(hi + .5f));
+    };
+    if ((count != 4 && count != 6) || !aligned(left, right) || !aligned(bottom, top) ||
+        right - left < 0.999f || top - bottom < 0.999f) {
         return false;
     }
 
     const Vertex& first = points[0];
+    const float drift = emitted ? SpritePolicy::Thresholds::AXIS_EPSILON * first.w : 0.f;
+    const auto different = [drift](float a, float b) { return std::abs(a - b) > drift; };
     float x = first.x, y = first.y;
     std::array<u32, 6> corners{};
     u32 mask = 0;
@@ -81,14 +89,14 @@ inline bool IsSprite(const std::array<Vertex, 6>& points, u32 count, bool fan,
             (p.u != left && p.u != right) || (p.v != bottom && p.v != top)) {
             return false;
         }
-        if (p.x != first.x) {
-            if (x != first.x && x != p.x) {
+        if (different(p.x, first.x)) {
+            if (x != first.x && different(x, p.x)) {
                 return false;
             }
             x = p.x;
         }
-        if (p.y != first.y) {
-            if (y != first.y && y != p.y) {
+        if (different(p.y, first.y)) {
+            if (y != first.y && different(y, p.y)) {
                 return false;
             }
             y = p.y;
@@ -101,7 +109,8 @@ inline bool IsSprite(const std::array<Vertex, 6>& points, u32 count, bool fan,
     }
     bool normal = true, rotated = true;
     for (u32 i = 1; i < count; ++i) {
-        const u32 screen = (points[i].x != first.x ? 1u : 0u) | (points[i].y != first.y ? 2u : 0u);
+        const u32 screen = (different(points[i].x, first.x) ? 1u : 0u) |
+                           (different(points[i].y, first.y) ? 2u : 0u);
         const u32 uv = corners[i] ^ corners[0];
         normal &= screen == uv;
         rotated &= screen == ((uv >> 1) | ((uv & 1) << 1));
@@ -119,6 +128,43 @@ inline bool IsSprite(const std::array<Vertex, 6>& points, u32 count, bool fan,
     const u32 a = triangle(0), b = triangle(3);
     return (a == 7 && b == 14) || (a == 14 && b == 7) ||
            (a == 11 && b == 13) || (a == 13 && b == 11);
+}
+
+// Half-texel centres and integer edges map to the same half-open interval.
+inline float CellStart(float x) {
+    return std::floor(std::round(2.f * x) * .5f);
+}
+inline float CellEnd(float x) {
+    return std::ceil(std::round(2.f * x) * .5f);
+}
+
+// Software vertex shading can combine many separate sprites into one triangle
+// list. Check each pair in place. Never reuse one cell's bounds for another.
+template <typename ReadVertex, typename VisitCell>
+bool IsSpriteBatch(std::size_t count, float width, float height, ReadVertex read, VisitCell visit) {
+    using T = SpritePolicy::Thresholds;
+    if (!count || count > T::MAX_BATCH_VERTICES || count % 6)
+        return false;
+    for (std::size_t base = 0; base < count; base += 6) {
+        std::array<Vertex, 6> points;
+        float left = width, bottom = height, right = 0, top = 0;
+        for (std::size_t i = 0; i < points.size(); ++i) {
+            points[i] = read(base + i);
+            const auto& p = points[i];
+            if (!(p.u >= 0 && p.u <= width && p.v >= 0 && p.v <= height))
+                return false;
+            left = std::min(left, p.u);
+            right = std::max(right, p.u);
+            bottom = std::min(bottom, p.v);
+            top = std::max(top, p.v);
+        }
+        if (!IsSprite(points, 6, false, left, bottom, right, top, true))
+            return false;
+        // IsSprite already proved integer edges or half-texel centres. Snap the
+        // accepted drift before floor/ceil so 15.9999 cannot read the adjacent cell.
+        visit(base, CellStart(left), CellStart(bottom), CellEnd(right) - 1.f, CellEnd(top) - 1.f);
+    }
+    return true;
 }
 
 } // namespace VideoCore::Sampling

@@ -311,12 +311,27 @@ MED vec4 Sample2D(sampler2D tex, int unit, vec2 coord) {
     MED vec4 texel = vec4(0.0);
     BRANCH if (how.x != 0) {
         // Keep the atlas isolated even on the first draw while the final shader compiles.
-        if (unit == 0 && how.w >= 2) {
-            coord = clamp(coord, tex_size[1].xy, tex_size[1].zw);
-            if (how.w == 3 && (any(lessThan(coord, tex_size[2].xy)) ||
-                               any(greaterThan(coord, tex_size[2].zw)))) {
-                return textureLod(tex1, coord, 0.0);
+        if (unit == 0 && (how.w == 3 || how.w == 5)) {
+            vec4 cell = how.w == 5 ? round(vec4(texcoord1, texcoord2))
+                                   : round(tex_size[1] * tex_size[2].xyxy - 0.5);
+            vec2 p = coord * tex_size[2].xy - 0.5;
+            if (tex_size[2].w > 0.0) {
+                vec2 gain = clamp(2.25 - 1.25 * fwidth(p), 1.0, 2.0);
+                p = floor(p) + clamp((fract(p) - 0.5) * gain + 0.5, 0.0, 1.0);
             }
+            p = clamp(p, cell.xy, cell.zw);
+            coord = (p + 0.5) / tex_size[2].xy;
+            vec4 distanceToEdge = vec4(p - cell.xy, cell.zw - p);
+            vec4 innerEdge = sign(vec4(cell.xy, tex_size[2].xy - 1.0 - cell.zw));
+            if (any(lessThan(distanceToEdge, innerEdge * (tex_size[2].z - 0.5))))
+                return textureLod(tex1, coord, 0.0);
+            return textureLod(tex, coord, 0.0);
+        } else if (unit == 0 && how.w == 4) {
+            // A partially populated inferred sheet is only valid within this rectangle.
+            coord = clamp(coord, (round(texcoord1) + 0.5) / tex_size[0].xy,
+                                 (round(texcoord2) + 0.5) / tex_size[0].xy);
+        } else if (unit == 0 && how.w >= 2) {
+            coord = clamp(coord, tex_size[1].xy, tex_size[1].zw);
         }
 #if FAST_STAND_IN
         vec2 at = how.z != 0 ? vec2(coord.x, 1.0 - coord.y) : coord;

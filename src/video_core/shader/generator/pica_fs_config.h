@@ -209,27 +209,49 @@ struct TextureConfig {
         /// (VideoCore::RasterizerInterface::NoteDrawReadsOwnPixel): the shader reads the pixel
         /// from the framebuffer for those units and samples no texture.
         BitField<24, 3, u32> own_pixel;
-        /// HD UI (Azahar-RF-GP): off (0), legacy (1), Beta 5 (2), HDUI 3 (3..5), contour (6),
-        /// glyph (7). Set by the Vulkan renderer for the draws that pass its eligibility test;
-        /// the fragment shader sharpens the magnified UI text of those draws.
+        /// Off (0), legacy (1), Beta 5 (2), HDUI 3 (3..5), contour (6).
         /// Sprite modes share this key because they never run alongside HD fonts.
-        BitField<27, 4, u32> ui_hd;
+        BitField<27, 5, u32> ui_hd;
     };
     static constexpr u8 BoundedSprite = 8;
     static constexpr u8 SharpSprite = 9;
     static constexpr u8 FilteredSprite = 10;
+    static constexpr u8 PixelCoverage = 11;
+    static constexpr u8 EdgeSprite = 12;
+    static constexpr u8 EdgeBatch = 13;
+    static constexpr u8 RavuSprite = 14;
+    static constexpr u8 RavuBatch = 15;
+    static constexpr u8 LinearBatch = 16;
+    static constexpr u8 SharpBatch = 17;
+    static constexpr u8 FilteredBatch = 18;
+    static constexpr u8 SharpText = 19;
+    static constexpr u8 BoundedText = 20;
+
+    static constexpr bool UsesBaseEdges(u8 key) {
+        return key == FilteredSprite || key == FilteredBatch;
+    }
+
+    bool IsSpriteBatch() const {
+        return ui_hd == EdgeBatch || ui_hd == RavuBatch || ui_hd == LinearBatch ||
+               ui_hd == SharpBatch || ui_hd == FilteredBatch;
+    }
+
+    bool ReconstructSprite() const {
+        return ui_hd.Value() >= EdgeSprite && ui_hd.Value() <= FilteredBatch;
+    }
 
     bool IsBoundedSprite() const {
-        return ui_hd.Value() >= BoundedSprite && ui_hd.Value() <= FilteredSprite;
+        return (ui_hd.Value() >= BoundedSprite && ui_hd.Value() <= FilteredSprite) ||
+               ui_hd == BoundedText;
+    }
+    bool SharpensText() const {
+        return ui_hd == SharpText || ui_hd == BoundedText;
     }
     void SetUiHd(u8 mode) {
         ui_hd.Assign(mode);
     }
     bool ReconstructUiContour() const {
         return ui_hd.Value() == 6;
-    }
-    bool ReconstructGlyph() const {
-        return ui_hd.Value() == 7;
     }
     float UiEdgeStrength() const {
         switch (ui_hd.Value()) {
@@ -510,8 +532,8 @@ struct FSConfig {
 
     [[nodiscard]] bool UsesSpirvIncompatibleConfig() const {
         const auto texture0_type = texture.texture0_type.Value();
-        // The glyph variant uses the GLSL compiler for both live and cached shaders.
-        return texture.ReconstructGlyph() ||
+        // Share one reconstruction implementation between live and cached shaders.
+        return texture.ReconstructSprite() ||
                texture0_type == Pica::TexturingRegs::TextureConfig::ShadowCube ||
                framebuffer.shadow_rendering.Value() ||
                // Min/max blend emulation is only implemented in the GLSL generator.

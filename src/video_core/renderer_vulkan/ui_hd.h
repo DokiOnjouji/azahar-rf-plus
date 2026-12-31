@@ -1,43 +1,57 @@
-// Copyright 2026 Citra Emulator Project / Azahar Emulator Project
 // Licensed under GPLv3 or any later version
-// Refer to the LICENSE.txt file included.
-
-// Runtime latch for the HD font enhancement policy (VideoCore::UiHd, heuristics/ui_hd_policy.h).
-// The Android config loader stores the resolved menu level before the GPU is created.
-
 #pragma once
 
 #include <atomic>
 #include <cstdint>
 #include <string>
 #include <vector>
-#include "common/common_types.h"
-#include "video_core/heuristics/ui_hd_policy.h"
+#include "video_core/heuristics/enhancement_policy.h"
+#include "video_core/heuristics/sprite_policy.h"
 
 namespace Vulkan::UiHd {
 
-using Draw = VideoCore::UiHd::UiHdPolicy::Draw;
-
-/// The resolved variant request, 0 when the feature is off or the level is unknown
-inline std::atomic<u8> mode{0};
-
-inline constexpr u8 Resolve(int level) {
-    return VideoCore::UiHd::UiHdPolicy::Resolve(level);
-}
-
-inline constexpr bool Eligible(const Draw& d) {
-    return VideoCore::UiHd::UiHdPolicy::Eligible(d);
-}
-
-inline constexpr u8 Select(u8 requested, const Draw& d) {
-    return VideoCore::UiHd::UiHdPolicy::Select(requested, d);
-}
-
 #ifdef __ANDROID__
-/// Rasterizes the given text as a compact grid of glyph masks with the system font. Called on the
-/// font worker thread only, through the Android fragment's JNI bridge (HdGlyphs.kt).
 std::vector<std::uint8_t> DrawGlyphs(const std::u16string& text, int width, int height,
                                      bool fitted);
 #endif
+
+using Mode = VideoCore::EnhancementPolicy::Mode;
+using Sprite = VideoCore::EnhancementPolicy::Sprite;
+constexpr std::uint8_t Adaptive = 2;
+inline std::atomic<Mode> mode{Mode{}};
+
+// Decide per draw, never by texture address. A menu and a 3D object may share an atlas.
+struct Draw {
+    std::uint32_t width;
+    std::uint32_t height;
+    std::uint32_t scale_x_eighths;
+    std::uint32_t scale_y_eighths;
+    bool single_plain_texture;
+    bool clamped;
+    bool alpha_mask;
+    bool color_with_alpha;
+    bool source_over;
+    bool flat;
+    bool original;
+    bool alpha_only{};
+    bool overlay_candidate{};
+};
+
+constexpr bool Eligible(const Draw& d, bool verified = false) {
+    return VideoCore::SpritePolicy::Eligible(d, verified);
+}
+
+constexpr std::uint8_t Select(std::uint8_t requested, const Draw& d, bool verified = false) {
+    if (!requested || !Eligible(d, verified))
+        return 0;
+    // A redraw that has no replacement yet uses the same edge sampler as Sharpen.
+    if (!d.clamped || requested == 7)
+        return Adaptive;
+    // Alpha masks are common font sheets. Large colour textures are also used
+    // for background art, so keep the cheaper Beta 5 path for those.
+    if (!d.alpha_mask && (d.width > 256 || d.height > 256))
+        return Adaptive;
+    return requested;
+}
 
 } // namespace Vulkan::UiHd

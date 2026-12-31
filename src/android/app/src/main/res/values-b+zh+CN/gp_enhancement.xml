@@ -1,0 +1,34 @@
+<resources>
+    <string name="gp_enhanced">GP 智能增强</string>
+    <string name="gp_enhancement_settings">自定义 GP 智能增强</string>
+    <string name="gp_inactive_summary">将「纹理采样」设为「GP 智能增强」后生效，重启游戏后应用。</string>
+    <string name="gp_base_sampling">基础采样</string>
+    <string name="gp_base_game">由游戏控制</string>
+    <string name="gp_base_summary">决定 GP 如何采样未参与重建的贴图。</string>
+    <string name="gp_font_mode">文字增强</string>
+    <string name="gp_font_summary">在高内部分辨率下改善可识别文字的笔画。</string>
+    <string name="gp_sprite_mode">二维画面重建</string>
+    <string name="gp_sprite_summary">改善可识别图标、精灵和立绘的轮廓。</string>
+    <string name="gp_ai_mode">AI 超分辨率</string>
+    <string name="gp_ai_summary">后台处理符合条件的二维素材，会占用 CPU 和显存，首次显示可能稍后才变清晰。</string>
+    <string name="gp_atlas_isolation">图集边界隔离</string>
+    <string name="gp_atlas_summary">限制基础采样范围，减少相邻图块间的黑线和串色。已识别的彩色图块重建始终限制在块内。</string>
+    <string-array name="gp_font_modes">
+        <item>关闭</item>
+        <item>边缘锐化</item>
+        <item>智能重绘</item>
+    </string-array>
+    <string-array name="gp_sprite_modes">
+        <item>关闭</item>
+        <item>自动</item>
+        <item>边缘重建</item>
+        <item>像素重建 · Scale2x</item>
+        <item>轮廓重建 · RAVU</item>
+    </string-array>
+    <string-array name="gp_ai_modes">
+        <item>关闭</item>
+        <item>自动</item>
+        <item>ACNet F8B4</item>
+        <item>CuNNy NVL</item>
+    </string-array>
+</resources>

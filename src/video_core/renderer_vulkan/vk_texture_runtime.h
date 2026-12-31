@@ -13,6 +13,7 @@
 #include <utility>
 #include <vector>
 #include <boost/container/static_vector.hpp>
+#include "video_core/heuristics/cnn_atlas_policy.h"
 #include "video_core/rasterizer_cache/framebuffer_base.h"
 #include "video_core/rasterizer_cache/rasterizer_cache_base.h"
 #include "video_core/rasterizer_cache/surface_base.h"
@@ -185,13 +186,13 @@ public:
     /// to the GPU. It is destroyed by FreeRetired once the GPU is past them.
     void Retire(Handle&& handle);
 #ifdef __ANDROID__
-    // Reserve before uploading. All resident masks can then be retired even
+    // Reserve before uploading. All resident masks and CNN pages can then be retired even
     // from a destructor under memory pressure, without allocating.
-    void ReserveFontRetirement(std::size_t slots) {
-        retired_fonts.reserve(retired_fonts.size() + slots);
+    void ReserveUiRetirement(std::size_t slots) {
+        retired_ui.reserve(retired_ui.size() + slots + VideoCore::CnnAtlasPolicy::Thresholds::PAGES);
     }
-    void RetireFont(Handle&& handle) {
-        retired_fonts.emplace_back(std::move(handle), GetResourceTick());
+    void RetireUiAtlas(Handle&& handle) {
+        retired_ui.emplace_back(std::move(handle), GetResourceTick());
     }
 #endif
 
@@ -391,7 +392,7 @@ private:
     /// Replaced images and the tick they were last used in, see Retire
     std::vector<std::pair<Handle, u64>> retired;
 #ifdef __ANDROID__
-    std::vector<std::pair<Handle, u64>> retired_fonts;
+    std::vector<std::pair<Handle, u64>> retired_ui;
 #endif
     /// For BlitAveraged: an image with all its levels that a picture is halved down in, level
     /// by level, and the small images a picture gets its final size in, by that size (a few)
@@ -490,9 +491,9 @@ public:
 
 #ifdef __ANDROID__
     // Sample-only, not registered in the guest cache or used as an attachment.
-    struct FontMask {};
-    Surface(TextureRuntime& runtime, const VideoCore::SurfaceParams& params, FontMask);
-    static std::unique_ptr<Surface> TryCreateFontMask(TextureRuntime& runtime,
+    struct UiAtlas {};
+    Surface(TextureRuntime& runtime, const VideoCore::SurfaceParams& params, UiAtlas);
+    static std::unique_ptr<Surface> TryCreateUiAtlas(TextureRuntime& runtime,
                                                       const VideoCore::SurfaceParams& params);
 #endif
 
@@ -757,9 +758,11 @@ public:
     }
 
 #ifdef __ANDROID__
-    void NoteFontUpload(std::span<const u8> data, bool complete);
-    u64 font_source_hash{};
-    u64 font_source_tick{};
+    void UploadUiCells(const VideoCore::CnnAtlasPolicy::Batch& cells,
+                       const VideoCore::StagingData& staging);
+    void NoteUiUpload(std::span<const u8> data, bool complete);
+    u64 ui_source_hash{};
+    u64 ui_source_tick{};
 #endif
 
     /// Uploads the custom material to the surface allocation.

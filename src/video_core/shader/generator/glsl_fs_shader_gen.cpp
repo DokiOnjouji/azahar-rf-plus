@@ -3,7 +3,9 @@
 // Refer to the LICENSE.txt file included.
 
 #include "common/trace_markers.h"
+#include "video_core/heuristics/sprite_policy.h"
 #include "video_core/shader/generator/glsl_fs_shader_gen.h"
+#include "video_core/shader/generator/ravu_lite_glsl.h"
 #include "video_core/shader/generator/shader_gen.h"
 
 namespace Pica::Shader::Generator::GLSL {
@@ -1807,6 +1809,80 @@ vec4 shadowTextureCube(vec2 uv, float w) {
     }
 }
 
+// Both kernels are bounded to one sprite even for a software-shaded batch.
+static std::string SpriteLookup(const TextureConfig& texture, std::string_view tc) {
+    using T = VideoCore::SpritePolicy::Thresholds;
+    const u8 key = texture.ui_hd.Value();
+    if (TextureConfig::UsesBaseEdges(key)) {
+        std::string body = fmt::format("vec2 p = {} * tex_size[2].xy - 0.5;\n", tc);
+        body += key == TextureConfig::FilteredBatch
+                    ? "vec4 cell = round(vec4(texcoord1, texcoord2));\n"
+                    : "vec4 cell = round(tex_size[1] * tex_size[2].xyxy - 0.5);\n";
+        return body + R"atlas(
+if (tex_size[2].w > 0.0) {
+    vec2 gain = clamp(2.25 - 1.25 * fwidth(p), 1.0, 2.0);
+    p = floor(p) + clamp((fract(p) - 0.5) * gain + 0.5, 0.0, 1.0);
+}
+p = clamp(p, cell.xy, cell.zw);
+vec2 uv = (p + 0.5) / tex_size[2].xy;
+vec4 distanceToEdge = vec4(p - cell.xy, cell.zw - p);
+vec4 innerEdge = sign(vec4(cell.xy, tex_size[2].xy - 1.0 - cell.zw));
+if (any(lessThan(distanceToEdge, innerEdge * (tex_size[2].z - 0.5))))
+    return textureLod(tex1, uv, 0.0);
+return textureLod(tex0, uv, 0.0);
+)atlas";
+    }
+    const bool batch = texture.IsSpriteBatch();
+    std::string code = fmt::format("vec2 size0 = vec2(textureSize(tex0, 0));\n"
+                                   "vec2 p = {} * size0 - 0.5;\n", tc);
+    if (batch) {
+        code += "vec4 cell = round(vec4(texcoord1, texcoord2));\n";
+        if (texture.rows_from_top & 1u)
+            code += "cell.yw = (size0.y - 1.0) - cell.wy;\n";
+    } else {
+        code += "vec4 cell = round(tex_size[1] * size0.xyxy - 0.5);\n";
+    }
+    if (key == TextureConfig::LinearBatch || key == TextureConfig::SharpBatch) {
+        if (key == TextureConfig::SharpBatch) {
+            code += "vec2 gain = clamp(2.25 - 1.25 * fwidth(p), 1.0, 2.0);\n"
+                    "p = floor(p) + clamp((fract(p) - 0.5) * gain + 0.5, 0.0, 1.0);\n";
+        }
+        return code + "return textureLod(tex0, (clamp(p, cell.xy, cell.zw) + 0.5) / size0, 0.0);";
+    }
+    if (key >= TextureConfig::RavuSprite)
+        return code + VideoCore::RavuLite::Lookup;
+    code += R"sprite(
+vec2 span = fwidth(p);
+vec2 f = fract(p);
+ivec4 ij = ivec4(clamp(floor(p).xyxy + vec4(0, 0, 1, 1), cell.xyxy, cell.zwzw));
+mat4 rgba = mat4(texelFetch(tex0, ij.xy, 0), texelFetch(tex0, ij.zy, 0),
+                 texelFetch(tex0, ij.xw, 0), texelFetch(tex0, ij.zw, 0));
+vec4 lum = vec4(0.299, 0.587, 0.114, 0.0) * rgba;
+vec4 alpha = vec4(rgba[0].a, rgba[1].a, rgba[2].a, rgba[3].a);
+vec4 diagonal = max(abs(lum - lum.wzyx), abs(alpha - alpha.wzyx));
+vec4 weight;
+)sprite";
+    // Straight edges and checkerboards have equal diagonal costs. Keep
+    // their pixel coverage. Fade the diagonal correction to zero on all
+    // four sides, where the cell on the other side has different corners.
+    code += fmt::format("vec2 pixel = clamp((f - 0.5) / clamp(span, {}, 1.0) + 0.5, 0.0, 1.0);\n"
+                        "float slope = (diagonal.y - diagonal.x) / "
+                        "(diagonal.x + diagonal.y + {});\n", T::MIN_FOOTPRINT, T::COLOR_STEP);
+    code += R"sprite(
+vec2 window = 4.0 * f * (1.0 - f);
+float turn = abs(slope) * window.x * window.y;
+vec2 phase = mix(pixel, f, turn);
+weight = vec4(1.0 - phase.x, phase.x, 1.0 - phase.x, phase.x)
+       * vec4(1.0 - phase.yy, phase.yy);
+float available = slope > 0.0 ? min(weight.y, weight.z) : min(weight.x, weight.w);
+weight += (slope * available) * vec4(1, -1, -1, 1);
+float zoom = 1.0 - smoothstep(0.5, 1.0, max(span.x, span.y));
+vec4 linearWeight = vec4(1.0 - f.x, f.x, 1.0 - f.x, f.x) * vec4(1.0 - f.yy, f.yy);
+return rgba * mix(linearWeight, weight, zoom);
+)sprite";
+    return code;
+}
+
 void FragmentModule::DefineTexUnitSampler(u32 texture_unit) {
     out += fmt::format("vec4 sampleTexUnit{}() {{\n", texture_unit);
     if (texture_unit == 0 &&
@@ -1858,111 +1934,39 @@ void FragmentModule::DefineTexUnitSampler(u32 texture_unit) {
         switch (config.texture.texture0_type) {
         case TexturingRegs::TextureConfig::Texture2D: {
             const std::string tc = coord_of("texcoord0");
-            if (config.texture.ui_hd == TextureConfig::FilteredSprite) {
-                out += fmt::format("vec2 uv = clamp({}, tex_size[1].xy, tex_size[1].zw);\n", tc);
-                out += "if (any(lessThan(uv, tex_size[2].xy)) || any(greaterThan(uv, tex_size[2].zw)))\n"
-                       "    return textureLod(tex1, uv, 0.0);\n"
-                       "return textureLod(tex0, uv, 0.0);";
+            if (config.texture.ReconstructSprite() ||
+                config.texture.ui_hd == TextureConfig::FilteredSprite) {
+                out += SpriteLookup(config.texture, tc);
             } else if (config.texture.ui_hd == TextureConfig::BoundedSprite) {
                 out += fmt::format("return textureLod(tex0, clamp({}, tex_size[1].xy, "
                                    "tex_size[1].zw), 0.0);", tc);
-            } else if (config.texture.ReconstructGlyph()) {
-                // Fit a C1 Catmull-Rom alpha field. Each column of rows holds
-                // one horizontal scanline, in increasing texture coordinates.
-                out += fmt::format("vec2 glyphUv = {};\n", tc);
-                out += R"glyph(
-vec2 size0 = vec2(textureSize(tex0, 0));
-vec2 p = glyphUv * size0 - 0.5;
-vec2 px = dFdx(p), py = dFdy(p);
-vec2 origin = floor(p);
-// Both rows of gathers share the same pair of horizontal coordinates.
-vec4 corners = vec4(origin, origin + 2.0) / size0.xyxy;
-vec4 tl = textureGather(tex0, corners.xy, 3);
-vec4 tr = textureGather(tex0, corners.zy, 3);
-vec4 bl = textureGather(tex0, corners.xw, 3);
-vec4 br = textureGather(tex0, corners.zw, 3);
-mat4 rows = mat4(vec4(tl.wz, tr.wz), vec4(tl.xy, tr.xy),
-                 vec4(bl.wz, br.wz), vec4(bl.xy, br.xy));
-vec2 t = fract(p);
-vec2 t2 = t * t;
-vec2 t3 = t2 * t;
-vec2 w0 = -0.5 * t + t2 - 0.5 * t3;
-vec2 w1 = 1.0 - 2.5 * t2 + 1.5 * t3;
-vec2 w2 = 0.5 * t + 2.0 * t2 - 1.5 * t3;
-vec2 w3 = 0.5 * (t3 - t2);
-vec2 d0 = -0.5 + 2.0 * t - 1.5 * t2;
-vec2 d1 = -5.0 * t + 4.5 * t2;
-vec2 d2 = 0.5 + 4.0 * t - 4.5 * t2;
-vec2 d3 = 1.5 * t2 - t;
-vec4 wx = vec4(w0.x, w1.x, w2.x, w3.x);
-vec4 col = rows * vec4(w0.y, w1.y, w2.y, w3.y);
-float field = dot(wx, col);
-vec2 grad = vec2(dot(vec4(d0.x, d1.x, d2.x, d3.x), col),
-                 dot(wx, rows * vec4(d0.y, d1.y, d2.y, d3.y)));
-// At the bottom of a narrow gap the gradient vanishes, even when
-// the two strokes on either side are strong. Reuse the four gathers
-// to compare coverage one texel away on both sides of each axis.
-// Interpolating at the same phase keeps adjacent cells in agreement.
-vec4 row = mix(rows[1], rows[2], t.y);
-// Inner columns in top-to-bottom gather order, without the zero outer weights.
-vec4 column = mix(vec4(tl.zy, bl.zy), vec4(tr.wx, br.wx), t.x);
-vec2 before = mix(vec2(row.x, column.x), vec2(row.y, column.y), t);
-vec2 after = mix(vec2(row.z, column.z), vec2(row.w, column.w), t);
-vec4 base = textureLod(tex0, glyphUv, 0.0);
-vec2 shoulders = min(before, after);
-vec2 ridge = max(before, after);
-float shoulder = max(shoulders.x, shoulders.y);
-float gap = shoulder - base.a;
-float peak = base.a - min(ridge.x, ridge.y);
-// A single A4 step can be all that separates two adjacent strokes.
-// Limit the response by the weaker shoulder and by the perpendicular
-// ridge. Apply a single smooth transition to the limiting signal.
-float valley = min((gap - 0.01) * 16.0, (shoulder - 0.40) * 6.25);
-float crossing = min(0.16, 0.5 * base.a) - peak;
-float separation = smoothstep(0.0, 1.0, min(valley, crossing * 7.0));
-float stroke = smoothstep(0.0, 1.0, min((peak - 0.015) * 14.0, (base.a - 0.35) * 4.35));
-// Slanted strokes can be weak along both axes. Look for support
-// along one diagonal and space on the other, using the same gathers.
-// At shared cell boundaries, both sides interpolate the same taps.
-vec4 top = mix(rows[0], rows[1], t.y);
-vec4 bottom = mix(rows[2], rows[3], t.y);
-vec4 cornersA = mix(vec4(top.xz, bottom.xz), vec4(top.yw, bottom.yw), t.x);
-vec2 ends = min(cornersA.xy, cornersA.wz);
-vec2 sides = max(cornersA.xy, cornersA.wz);
-float along = max(ends.x, ends.y);
-float across = min(sides.x, sides.y);
-float diagonal = smoothstep(0.12, 0.52, along - across)
-               * smoothstep(0.03, 0.32, base.a - across)
-               * smoothstep(0.18, 0.52, base.a);
-separation *= 1.0 - diagonal;
-stroke = max(stroke, 0.85 * diagonal);
-float span = length(vec2(dot(grad, px), dot(grad, py)));
-float dist = (field - 0.5) / max(span, 0.125);
-float ink = smoothstep(-0.65, 0.65, dist);
-float confidence = smoothstep(0.10, 0.58, length(grad));
-float zoom = 1.0 - smoothstep(0.5, 1.0, max(length(px), length(py)));
-// Adjust partially covered extrema, where gradient-based sharpening
-// alone has no effect. Keep the footprint and the source RGB intact.
-float coverage = mix(clamp(field, 0.0, 1.0), ink, 0.92 * confidence);
-coverage += 0.44 * stroke * (1.0 - coverage) - 0.78 * separation * coverage;
-// Unsharp mask on reconstructed alpha only. Reuse the four one-texel
-// neighbours at the same phase. Fade out on flat fills and faint fringes.
-vec2 sum = before + after;
-float blurred = 0.25 * (sum.x + sum.y);
-float upper = max(base.a, max(ridge.x, ridge.y));
-float lower = min(base.a, min(shoulders.x, shoulders.y));
-float edge = smoothstep(0.065, 0.26, upper - lower) * smoothstep(0.20, 0.42, upper);
-coverage += edge * clamp(1.15 * (coverage - blurred), -0.18, 0.18);
-float support = min(base.a, 1.0 - base.a);
-base.a += zoom * clamp(coverage - base.a, -support, support);
-return base;
-)glyph";
             } else if (config.texture.ui_hd) {
-                // Match the direct SPIR-V path. Narrow only magnified axes, independently
-                // of the framebuffer scale. Keep at least half a texel of transition.
+                // Match direct SPIR-V. Narrow only magnified axes, independently
+                // of the framebuffer scale.
                 out += fmt::format("vec2 size0 = vec2(textureSize(tex0, 0));\n"
-                                   "vec2 p = {} * size0 - 0.5;\n"
-                                   "vec2 gain = clamp(2.25 - 1.25 * fwidth(p), 1.0, 2.0);\n", tc);
+                                   "vec2 p = {} * size0 - 0.5;\n", tc);
+                if (config.texture.ui_hd == TextureConfig::PixelCoverage) {
+                    // A single display pixel crosses a texel boundary. Integer scales
+                    // stay crisp and aligned atlas edges do not fetch the next cell.
+                    out += fmt::format("vec2 gain = 1.0 / clamp(fwidth(p), {}, 1.0);\n",
+                                       VideoCore::SpritePolicy::Thresholds::MIN_FOOTPRINT);
+                } else {
+                    out += "vec2 gain = clamp(2.25 - 1.25 * fwidth(p), 1.0, 2.0);\n";
+                }
+                if (config.texture.SharpensText()) {
+                    // Sharpen coverage, not the two UV axes. The original bilinear
+                    // sample keeps slanted edges continuous inside each cell.
+                    const auto uv = config.texture.IsBoundedSprite()
+                                        ? fmt::format("clamp({}, tex_size[1].xy, tex_size[1].zw)", tc)
+                                        : tc;
+                    out += fmt::format(
+                        "vec4 text = textureLod(tex0, {}, 0.0);\n"
+                        "float limit = {} * fwidth(text.a);\n"
+                        "float delta = (text.a - 0.5) * (min(gain.x, gain.y) - 1.0);\n"
+                        "text.a = clamp(text.a + clamp(delta, -limit, limit), 0.0, 1.0);\n"
+                        "return text;\n", uv, VideoCore::SpritePolicy::Thresholds::TEXT_EDGE_LIMIT);
+                    break;
+                }
                 if (config.texture.ReconstructUiContour()) {
                     // Reconstruct the 50% coverage contour from the four source alphas.
                     // Shift the lookup along its signed normal, keeping RGB and alpha

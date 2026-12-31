@@ -340,17 +340,25 @@ std::vector<u8> Redraw(const Policy::Page& page, Bytes mask, u32 width, u32 heig
 }
 } // namespace
 
-void Surface::NoteFontUpload(Bytes data, bool complete) {
+void Surface::NoteUiUpload(Bytes data, bool complete) {
     using Format = VideoCore::PixelFormat;
-    font_source_hash = 0;
-    if (complete && (pixel_format == Format::A4 || pixel_format == Format::A8) &&
-        UiHd::mode.load(std::memory_order_relaxed) == 7 && is_tiled && levels == 1 &&
-        width == stride && Policy::Eligible(width, height) && !IsScaled() && !IsCustom() &&
+    ui_source_hash = 0;
+    const auto mode = UiHd::mode.load(std::memory_order_relaxed);
+    if (!complete)
+        return;
+    const bool font = mode.font == 7 && (pixel_format == Format::A4 || pixel_format == Format::A8) &&
+                      Policy::Eligible(width, height);
+    const bool sprite = mode.UsesAtlas() &&
+                        (pixel_format == Format::IA4 || pixel_format == Format::IA8 ||
+                         pixel_format == Format::RGBA8 || pixel_format == Format::RGBA4 ||
+                         pixel_format == Format::RGB5A1 || pixel_format == Format::ETC1A4);
+    if ((font || sprite) && is_tiled && levels == 1 && width == stride &&
+        !IsScaled() && !IsCustom() &&
         data.size() == width * height * GetFormatBpp() / 8) {
-        font_source_hash = Hash(data);
+        ui_source_hash = Hash(data);
         // ValidateSurface follows this upload with one MarkValid. Any later
         // GPU write, partial update or invalidation must disqualify this hash.
-        font_source_tick = ModificationTick() + 1;
+        ui_source_tick = ModificationTick() + 1;
     }
 }
 
@@ -376,7 +384,7 @@ Surface* FontAtlasCache::Lookup(Surface& source, Memory::MemorySystem& memory, u
     last_request = frame;
     // A full upload already hashed the bytes. Recreated surfaces and identical
     // uploads can reuse the same mask, but never reinterpret its size or format.
-    const Key key{source.font_source_hash, source.width, source.height, source.GetFormatBpp()};
+    const Key key{source.ui_source_hash, source.width, source.height, source.GetFormatBpp()};
     const auto revision = policy.Revision();
     const auto slot = cache.Find(key, revision, frame);
     if (slot && *slot < images.size()) {
@@ -491,12 +499,12 @@ void FontAtlasCache::Poll(TextureRuntime& runtime, u64 frame) {
     params.UpdateParams();
     try {
         // Include both the new mask and any slot it might displace.
-        runtime.ReserveFontRetirement(images.size() + 1);
+        runtime.ReserveUiRetirement(images.size() + 1);
     } catch (const std::bad_alloc&) {
         policy.Defer(frame);
         return;
     }
-    auto image = Surface::TryCreateFontMask(runtime, params);
+    auto image = Surface::TryCreateUiAtlas(runtime, params);
     if (!image) {
         policy.Defer(frame);
         LOG_WARNING(Render_Vulkan, "[UIHD] Insufficient memory for font mask, keeping game texture");
@@ -518,7 +526,7 @@ void FontAtlasCache::Poll(TextureRuntime& runtime, u64 frame) {
 // surfaces have just the base handle and use the same deferred release as other images.
 void FontAtlasCache::Retire(std::unique_ptr<Surface>& image) {
     if (image) {
-        image->runtime.RetireFont(std::move(image->handles[Type::Base]));
+        image->runtime.RetireUiAtlas(std::move(image->handles[Type::Base]));
         image.reset();
     }
 }

@@ -93,6 +93,8 @@ add_library(video_core STATIC EXCLUDE_FROM_ALL
     right_eye_disabler.cpp
     right_eye_disabler.h
     shader/debug_data.h
+    shader/generator/ravu_lite.h
+    shader/generator/ravu_lite_glsl.h
     shader/generator/glsl_fs_shader_gen.cpp
     shader/generator/glsl_fs_shader_gen.h
     shader/generator/glsl_shader_decompiler.cpp
@@ -135,7 +137,9 @@ add_library(video_core STATIC EXCLUDE_FROM_ALL
     work_rules/twin_pass_rule.h
     frame_liveness_explain.cpp
     heuristics/blur_target_policy.h
+    heuristics/cnn_atlas_policy.h
     heuristics/downscaled_target_policy.h
+    heuristics/enhancement_policy.h
     heuristics/font_atlas_policy.h
     heuristics/front_buffer_pacing_policy.h
     heuristics/late_readback_policy.h
@@ -144,9 +148,11 @@ add_library(video_core STATIC EXCLUDE_FROM_ALL
     heuristics/resolution_policy.h
     heuristics/run_ahead_gpu_skip_policy.h
     heuristics/scale_policy.h
+    heuristics/sprite_content_policy.h
+    heuristics/sprite_policy.h
     heuristics/subpixel_cull_policy.h
     heuristics/texture_sampling.h
-    heuristics/ui_hd_policy.h
+    heuristics/texture_upload_policy.h
     liveness/column_use.h
     liveness/frame_graph.cpp
     liveness/frame_graph.h
@@ -211,6 +217,13 @@ if (ENABLE_OPENGL)
     target_link_libraries(video_core PRIVATE glad)
 endif()
 if (ENABLE_VULKAN)
+    if (ANDROID)
+        target_sources(video_core PRIVATE
+            texture_filters/gp_cnn.h
+            texture_filters/gp_cnn.cpp
+            texture_filters/gp_cnn_weights.inc
+        )
+    endif()
     target_sources(video_core PRIVATE
         renderer_vulkan/pica_to_vk.h
         renderer_vulkan/renderer_vulkan.cpp
@@ -218,6 +231,8 @@ if (ENABLE_VULKAN)
         renderer_vulkan/vk_blit_helper.cpp
         renderer_vulkan/vk_blit_helper.h
         renderer_vulkan/vk_clear_substitution.h
+        renderer_vulkan/vk_cnn_atlas.cpp
+        renderer_vulkan/vk_cnn_atlas.h
         renderer_vulkan/vk_common.cpp
         renderer_vulkan/vk_common.h
         renderer_vulkan/vk_depth_first.h

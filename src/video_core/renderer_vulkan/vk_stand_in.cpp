@@ -932,8 +932,11 @@ bool StandInConfigure(const FSConfig& fs, const Pica::Shader::UserConfig& user,
             config.units[0].x = 1;
         }
     }
-    if (texture.IsBoundedSprite()) {
-        config.units[0].w = texture.ui_hd == Pica::Shader::TextureConfig::FilteredSprite ? 3 : 2;
+    using Key = Pica::Shader::TextureConfig;
+    if (texture.IsSpriteBatch()) {
+        config.units[0].w = texture.ui_hd == Key::FilteredBatch ? 5 : 4;
+    } else if (texture.IsBoundedSprite() || texture.ReconstructSprite()) {
+        config.units[0].w = texture.ui_hd == Key::FilteredSprite ? 3 : 2;
     } else {
         config.units[0].w = texture.shadow_texture_orthographic ? 1 : 0;
     }

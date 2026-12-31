@@ -1,0 +1,34 @@
+<resources>
+    <string name="gp_enhanced">GP smart enhancement</string>
+    <string name="gp_enhancement_settings">Customize GP smart enhancement</string>
+    <string name="gp_inactive_summary">These options take effect after Texture Sampling is set to GP smart enhancement. Restart the game to apply.</string>
+    <string name="gp_base_sampling">Base sampling</string>
+    <string name="gp_base_game">Game controlled</string>
+    <string name="gp_base_summary">Choose how GP samples textures outside the selected reconstruction methods.</string>
+    <string name="gp_font_mode">Text enhancement</string>
+    <string name="gp_font_summary">Improve supported lettering at higher internal resolutions.</string>
+    <string name="gp_sprite_mode">2D reconstruction</string>
+    <string name="gp_sprite_summary">Adjust the outlines of supported icons, sprites and portraits.</string>
+    <string name="gp_ai_mode">AI upscaling</string>
+    <string name="gp_ai_summary">Process eligible artwork in the background. Uses CPU time and GPU memory.</string>
+    <string name="gp_atlas_isolation">Isolate atlas tiles</string>
+    <string name="gp_atlas_summary">Keep base sampling inside detected tiles to reduce seams and color bleeding. Reconstruction of recognized color tiles always stays within their edges.</string>
+    <string-array name="gp_font_modes">
+        <item>Off</item>
+        <item>Sharpen</item>
+        <item>Smart redraw</item>
+    </string-array>
+    <string-array name="gp_sprite_modes">
+        <item>Off</item>
+        <item>Automatic</item>
+        <item>Edge reconstruction</item>
+        <item>Scale2x</item>
+        <item>RAVU</item>
+    </string-array>
+    <string-array name="gp_ai_modes">
+        <item>Off</item>
+        <item>Automatic</item>
+        <item>ACNet F8B4</item>
+        <item>CuNNy NVL</item>
+    </string-array>
+</resources>

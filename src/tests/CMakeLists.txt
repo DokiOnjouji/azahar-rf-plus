@@ -39,6 +39,10 @@ add_executable(tests
     audio_core/merryhime_3ds_audio/audio_test_biquad_filter.cpp
 )
 
+if (NOT ANDROID)
+    target_sources(tests PRIVATE ../video_core/texture_filters/gp_cnn.cpp)
+endif()
+
 create_target_directory_groups(tests)
 
 if (BSD STREQUAL "NetBSD")

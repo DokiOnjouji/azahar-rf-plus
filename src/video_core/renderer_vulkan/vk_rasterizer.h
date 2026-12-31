@@ -44,6 +44,7 @@ class Instance;
 class Scheduler;
 class RenderManager;
 class FontAtlasCache;
+class CnnAtlasCache;
 
 class RasterizerVulkan : public VideoCore::RasterizerAccelerated {
 public:
@@ -83,6 +84,7 @@ public:
                            u32 pixel_stride, ScreenInfo& screen_info);
     bool AccelerateDrawBatch(bool is_indexed) override;
     bool AccelerateDrawBatch(bool is_indexed, const VideoCore::DrawHints& hints) override;
+    bool NeedsUiBounds() const override;
     bool UsesAnisotropyForLinear(u32 unit) const override;
     bool IsUpscaled() const override {
         return res_cache.IsUpscaled();
@@ -133,7 +135,7 @@ private:
     /// then): nothing is bound for them, and the target stays in its image.
     void SyncTextureUnits(const Framebuffer* framebuffer, const Common::Rectangle<u32>& draw_rect,
                           bool overwrites_color, u32 own_pixel_units,
-                          const VideoCore::DrawTexelBounds* texel_bounds);
+                          const VideoCore::DrawTexelBounds* texel_bounds, bool cpu_vertices);
 
     void NoteTexelSteppedUnits(u32 units);
     void NoteNativeBlurTarget(u32 units);
@@ -339,6 +341,8 @@ private:
     RasterizerCache res_cache;
 #ifdef __ANDROID__
     std::unique_ptr<FontAtlasCache> fonts;
+    std::unique_ptr<CnnAtlasCache> cnn;
+    Surface* LookupCnnAtlas(Surface& surface, u8 mode, const VideoCore::DrawTexelBounds* bounds);
     bool fonts_disabled{};
     std::atomic_bool font_scan_pending{};
     VideoCore::FontAtlasPolicy::Schedule font_schedule;
@@ -365,6 +369,7 @@ private:
     StreamBuffer stream_buffer;     ///< Vertex+Index buffer
     StreamBuffer uniform_buffer;    ///< Uniform buffer
     StreamBuffer texture_buffer;    ///< Texture buffer
+    u32 ravu_prefix{};              ///< Immutable beginning of the RGBA texel view
     StreamBuffer texture_lf_buffer; ///< Texture Light-Fog buffer
     /// The emulated memory as a buffer, if the device takes it: vertex and index data are
     /// then used where they are instead of being copied to stream_buffer

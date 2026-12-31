@@ -527,7 +527,7 @@ void TextureRuntime::Retire(Handle&& handle) {
 
 void TextureRuntime::FreeRetired() {
 #ifdef __ANDROID__
-    if (retired.empty() && retired_fonts.empty()) {
+    if (retired.empty() && retired_ui.empty()) {
 #else
     if (retired.empty()) {
 #endif
@@ -547,7 +547,7 @@ void TextureRuntime::FreeRetired() {
     };
     release(retired);
 #ifdef __ANDROID__
-    release(retired_fonts);
+    release(retired_ui);
 #endif
 }
 
@@ -2150,24 +2150,26 @@ bool TextureRuntime::NeedsConversion(const Surface& surface) const {
 }
 
 #ifdef __ANDROID__
-Surface::Surface(TextureRuntime& runtime_, const VideoCore::SurfaceParams& params, FontMask)
+Surface::Surface(TextureRuntime& runtime_, const VideoCore::SurfaceParams& params, UiAtlas)
     : SurfaceBase{params, {}}, runtime{runtime_}, instance{runtime_.GetInstance()},
       scheduler{runtime_.GetScheduler()}, traits{instance.GetTraits(pixel_format)},
       handles{Handle(instance), Handle(instance), Handle(instance), Handle(instance),
               Handle(instance)} {
     using Swizzle = vk::ComponentSwizzle;
     // DecodeA4/DecodeA8 return black with coverage in alpha. Store only coverage.
-    traits.native = vk::Format::eR8Unorm;
+    const bool mask = pixel_format == VideoCore::PixelFormat::A8;
+    traits.native = mask ? vk::Format::eR8Unorm : vk::Format::eR8G8B8A8Unorm;
+    const vk::ComponentMapping alpha{Swizzle::eZero, Swizzle::eZero, Swizzle::eZero, Swizzle::eR};
     current = Type::Base;
     handles[current].Create(width, height, 1, texture_type, traits.native,
                             vk::SampleCountFlagBits::e1,
                             vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst,
-                            {}, traits.aspect, false, "HD font mask", true,
-                            {Swizzle::eZero, Swizzle::eZero, Swizzle::eZero, Swizzle::eR},
+                            {}, traits.aspect, false, mask ? "HD font mask" : "CNN sprite sheet", true,
+                            mask ? alpha : vk::ComponentMapping{},
                             Handle::Allocation::Optional);
 }
 
-std::unique_ptr<Surface> Surface::TryCreateFontMask(TextureRuntime& runtime,
+std::unique_ptr<Surface> Surface::TryCreateUiAtlas(TextureRuntime& runtime,
                                                     const VideoCore::SurfaceParams& params) {
     // Do not grow the shared staging buffer for an enhancement. Account for the
     // possible non-coherent padding used by StreamBuffer::Map.
@@ -2180,7 +2182,7 @@ std::unique_ptr<Surface> Surface::TryCreateFontMask(TextureRuntime& runtime,
     // Let device loss and all non-allocation errors reach the regular GPU guard.
     std::unique_ptr<Surface> mask;
     try {
-        mask = std::make_unique<Surface>(runtime, params, FontMask{});
+        mask = std::make_unique<Surface>(runtime, params, UiAtlas{});
     } catch (const std::bad_alloc&) {
         return {};
     } catch (const vk::OutOfHostMemoryError&) {
@@ -2388,6 +2390,85 @@ Surface::Surface(TextureRuntime& runtime_, const VideoCore::SurfaceBase& surface
     material = mat;
 }
 
+namespace {
+void CopyUploadRegions(vk::CommandBuffer cmdbuf, vk::Buffer buffer, const RecordParams& params,
+                       u32 level, const vk::ArrayProxy<const vk::BufferImageCopy>& copies) {
+    const vk::ImageMemoryBarrier read_barrier = {
+        .srcAccessMask = params.src_access,
+        .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
+        .oldLayout = vk::ImageLayout::eGeneral,
+        .newLayout = vk::ImageLayout::eTransferDstOptimal,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = params.src_image,
+        .subresourceRange = MakeSubresourceRange(params.aspect, level),
+    };
+    const vk::ImageMemoryBarrier write_barrier = {
+        .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+        .dstAccessMask = params.src_access,
+        .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+        .newLayout = vk::ImageLayout::eGeneral,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = params.src_image,
+        .subresourceRange = MakeSubresourceRange(params.aspect, level),
+    };
+
+    cmdbuf.pipelineBarrier(params.pipeline_flags, vk::PipelineStageFlagBits::eTransfer,
+                           vk::DependencyFlagBits::eByRegion, {}, {}, read_barrier);
+
+    cmdbuf.copyBufferToImage(buffer, params.src_image, vk::ImageLayout::eTransferDstOptimal,
+                             copies);
+
+    cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, params.pipeline_flags,
+                           vk::DependencyFlagBits::eByRegion, {}, {}, write_barrier);
+}
+} // namespace
+
+#ifdef __ANDROID__
+void Surface::UploadUiCells(const VideoCore::CnnAtlasPolicy::Batch& cells,
+                            const VideoCore::StagingData& staging) {
+    using Policy = VideoCore::CnnAtlasPolicy;
+    constexpr u32 scale = Policy::Thresholds::SCALE;
+    // The policy emits only disjoint, tightly packed 2x RGBA8 cells. Keep the
+    // original single-region command small for individual sprites.
+    if (cells.size == 1) {
+        const auto& c = cells.cells[0];
+        const Common::Rectangle<u32> rect{c.left, c.top, c.right, c.bottom};
+        Upload({staging.offset, staging.size, rect * scale, 0}, staging);
+        return;
+    }
+    NoteAllWritten();
+    runtime.renderpass_cache.EndRendering();
+    const RecordParams params{
+        .aspect = Aspect(),
+        .pipeline_flags = PipelineStageFlags(),
+        .src_access = AccessFlags(),
+        .src_image = Image(Type::Base),
+    };
+    // Recording may run after Poll returns. Capture the compact cell list by
+    // value and build the Vulkan regions on the command thread.
+    scheduler.Record([buffer = runtime.upload_buffer.Handle(), params, cells,
+                      offset = staging.offset](vk::CommandBuffer cmdbuf) {
+        std::array<vk::BufferImageCopy, Policy::Batch{}.cells.size()> copies;
+        u32 index = 0;
+        u32 cursor = offset;
+        for (const auto& c : cells.View()) {
+            copies[index++] = vk::BufferImageCopy{
+                .bufferOffset = cursor,
+                .imageSubresource{.aspectMask = params.aspect, .layerCount = 1},
+                .imageOffset = {static_cast<s32>(c.left * scale),
+                                static_cast<s32>(c.bottom * scale), 0},
+                .imageExtent = {(c.right - c.left) * scale, (c.top - c.bottom) * scale, 1},
+            };
+            cursor += c.UploadBytes();
+        }
+        CopyUploadRegions(cmdbuf, buffer, params, 0, {index, copies.data()});
+    });
+    runtime.upload_buffer.Commit(staging.size);
+}
+#endif
+
 void Surface::Upload(const VideoCore::BufferTextureCopy& upload,
                      const VideoCore::StagingData& staging) {
     NoteAllWritten();
@@ -2434,35 +2515,7 @@ void Surface::Upload(const VideoCore::BufferTextureCopy& upload,
             stencil_copy.imageSubresource.aspectMask = vk::ImageAspectFlagBits::eStencil;
         }
 
-        const vk::ImageMemoryBarrier read_barrier = {
-            .srcAccessMask = params.src_access,
-            .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
-            .oldLayout = vk::ImageLayout::eGeneral,
-            .newLayout = vk::ImageLayout::eTransferDstOptimal,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .image = params.src_image,
-            .subresourceRange = MakeSubresourceRange(params.aspect, upload.texture_level),
-        };
-        const vk::ImageMemoryBarrier write_barrier = {
-            .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
-            .dstAccessMask = params.src_access,
-            .oldLayout = vk::ImageLayout::eTransferDstOptimal,
-            .newLayout = vk::ImageLayout::eGeneral,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .image = params.src_image,
-            .subresourceRange = MakeSubresourceRange(params.aspect, upload.texture_level),
-        };
-
-        cmdbuf.pipelineBarrier(params.pipeline_flags, vk::PipelineStageFlagBits::eTransfer,
-                               vk::DependencyFlagBits::eByRegion, {}, {}, read_barrier);
-
-        cmdbuf.copyBufferToImage(buffer, params.src_image, vk::ImageLayout::eTransferDstOptimal,
-                                 buffer_image_copies);
-
-        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, params.pipeline_flags,
-                               vk::DependencyFlagBits::eByRegion, {}, {}, write_barrier);
+        CopyUploadRegions(cmdbuf, buffer, params, upload.texture_level, buffer_image_copies);
     });
 
     runtime.upload_buffer.Commit(staging.size);

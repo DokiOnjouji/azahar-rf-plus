@@ -391,8 +391,41 @@
         <item>@string/linear</item>
         <item>@string/smart_sampling</item>
         <item>@string/sharp_linear</item>
+        <item>@string/gp_enhanced</item>
     </string-array>
     <integer-array name="textureSamplingValues">
+        <item>0</item>
+        <item>1</item>
+        <item>2</item>
+        <item>3</item>
+        <item>4</item>
+        <item>5</item>
+    </integer-array>
+
+    <string-array name="gp_base_sampling_names">
+        <item>@string/gp_base_game</item>
+        <item>@string/linear</item>
+        <item>@string/smart_sampling</item>
+        <item>@string/sharp_linear</item>
+    </string-array>
+    <integer-array name="gp_base_sampling_values">
+        <item>0</item>
+        <item>2</item>
+        <item>3</item>
+        <item>4</item>
+    </integer-array>
+    <integer-array name="gp_font_values">
+        <item>0</item>
+        <item>1</item>
+        <item>3</item>
+    </integer-array>
+    <integer-array name="gp_ai_values">
+        <item>0</item>
+        <item>1</item>
+        <item>2</item>
+        <item>3</item>
+    </integer-array>
+    <integer-array name="gp_sprite_values">
         <item>0</item>
         <item>1</item>
         <item>2</item>

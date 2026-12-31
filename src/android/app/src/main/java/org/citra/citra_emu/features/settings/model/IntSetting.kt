@@ -25,6 +25,11 @@ enum class IntSetting(
     GRAPHICS_API(SettingKeys.graphics_api(), CitraSettings.SECTION_RENDERER, 2),
     // HD font enhancement (Azahar-RF-GP): 0 off, 1 light, 2 balanced, 3 HD
     UI_HD_LEVEL("ui_hd_level", CitraSettings.SECTION_RENDERER, 0),
+    // GP smart enhancement (Azahar-RF-GP 1.1.3): sub-settings of texture_sampling 5
+    GP_BASE_SAMPLING("gp_base_sampling", CitraSettings.SECTION_RENDERER, 3),
+    GP_FONT_MODE("gp_font_mode", CitraSettings.SECTION_RENDERER, 3),
+    GP_SPRITE_MODE("gp_sprite_mode", CitraSettings.SECTION_RENDERER, 1),
+    GP_AI_MODE("gp_ai_mode", CitraSettings.SECTION_RENDERER, 1),
 
     // In quarters: 4 for the console's own resolution, 0 for one that goes by the screen
     RESOLUTION_FACTOR(SettingKeys.resolution_factor(), CitraSettings.SECTION_RENDERER, 4, 4),
@@ -155,7 +160,13 @@ enum class IntSetting(
         }
 
     companion object {
+        const val GP_ENHANCED = 5
+
         private val NOT_RUNTIME_EDITABLE = listOf(
+            GP_BASE_SAMPLING,
+            GP_FONT_MODE,
+            GP_SPRITE_MODE,
+            GP_AI_MODE,
             EMULATED_REGION,
             INIT_CLOCK,
             GRAPHICS_API,

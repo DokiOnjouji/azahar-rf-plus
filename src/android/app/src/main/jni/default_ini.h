@@ -188,6 +188,7 @@ static const char* android_config_default_file_content = (BOOST_HANA_STRING(R"(
 
 # Overrides the sampling filter used by games. This can be useful in certain
 # cases with poorly behaved games when upscaling.
+# Vulkan 2D sprites: 3: Smart, 4: Sharp Bilinear, 5: GP Smart Enhancement.
 # 0 (default): Game Controlled, 1: Nearest Neighbor, 2: Linear
 )") DECLARE_KEY(texture_sampling) BOOST_HANA_STRING(R"(
 

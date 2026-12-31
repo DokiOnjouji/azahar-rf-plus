@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <boost/container/small_vector.hpp>
 #include "common/trace_markers.h"
+#include "video_core/heuristics/sprite_policy.h"
 #include "video_core/shader/generator/pica_fs_config.h"
 #include "video_core/shader/generator/shader_gen.h"
 #include "video_core/shader/generator/spv_fs_shader_gen.h"
@@ -1253,30 +1254,62 @@ void FragmentModule::DefineTexSampler(u32 texture_unit) {
             return result;
         };
         if (texture_unit == 0 && config.texture.ui_hd) {
+            const Id v2 = vec_ids.Get(2);
+            const Id v4 = vec_ids.Get(4);
+            const Id mid = ConstF32(0.5f, 0.5f);
+            const Id one = ConstF32(1.f, 1.f);
+            const auto sharp_gain = [&](Id footprint) {
+                const Id scaled = OpFMul(v2, footprint, ConstF32(1.25f, 1.25f));
+                return OpFClamp(v2, OpFSub(v2, ConstF32(2.25f, 2.25f), scaled),
+                                one, ConstF32(2.f, 2.f));
+            };
             const auto sample_ui = [&](Id uv) {
-                if (config.texture.IsBoundedSprite()) {
-                    const Id bounds = GetShaderDataMember(vec_ids.Get(4), ConstS32(30), ConstU32(1u));
-                    const Id v2 = vec_ids.Get(2);
-                    uv = OpFClamp(v2, uv, OpVectorShuffle(v2, bounds, bounds, 0, 1),
-                                  OpVectorShuffle(v2, bounds, bounds, 2, 3));
-                }
                 const auto lookup = [&](Id image) {
                     return sampled([&] {
                         return OpImageSampleExplicitLod(vec_ids.Get(4), image, uv,
                                                         spv::ImageOperandsMask::Lod, ConstF32(0.f));
                     });
                 };
+                if (!config.texture.IsBoundedSprite())
+                    return lookup(sampled_image);
+                const Id bounds = GetShaderDataMember(v4, ConstS32(30), ConstU32(1u));
                 if (config.texture.ui_hd != TextureConfig::FilteredSprite) {
+                    uv = OpFClamp(v2, uv, OpVectorShuffle(v2, bounds, bounds, 0, 1),
+                                  OpVectorShuffle(v2, bounds, bounds, 2, 3));
                     return lookup(sampled_image);
                 }
-                // Only the narrow rim needs the unfiltered upload. Take one
-                // explicit-LOD sample on either side of the branch.
-                const Id inset = GetShaderDataMember(vec_ids.Get(4), ConstS32(30), ConstU32(2u));
-                const Id lo = OpVectorShuffle(vec_ids.Get(2), inset, inset, 0, 1);
-                const Id hi = OpVectorShuffle(vec_ids.Get(2), inset, inset, 2, 3);
-                const Id low = OpFOrdLessThan(bvec_ids.Get(2), uv, lo);
-                const Id high = OpFOrdGreaterThan(bvec_ids.Get(2), uv, hi);
-                const Id edge = OpAny(bool_id, OpCompositeConstruct(bvec_ids.Get(4), low, high));
+                // Match SpriteLookup in native texels, even though tex0 is scaled.
+                const Id info = GetShaderDataMember(v4, ConstS32(30), ConstU32(2u));
+                const Id size = OpVectorShuffle(v2, info, info, 0, 1);
+                const Id p = OpFSub(v2, OpFMul(v2, uv, size), mid);
+                const Id sharp = OpFOrdGreaterThan(bool_id, OpCompositeExtract(f32_id, info, 3),
+                                                   ConstF32(0.f));
+                const Id adjust = OpLabel(), plain = OpLabel(), join = OpLabel();
+                OpSelectionMerge(join, spv::SelectionControlMask::MaskNone);
+                OpBranchConditional(sharp, adjust, plain);
+                AddLabel(adjust);
+                const Id phase = OpFSub(v2, OpFract(v2, p), mid);
+                const Id shifted = OpFAdd(v2, OpFMul(v2, phase, sharp_gain(OpFwidth(v2, p))), mid);
+                const Id adjusted = OpFAdd(v2, OpFloor(v2, p),
+                                           OpFClamp(v2, shifted, ConstF32(0.f, 0.f), one));
+                OpBranch(join);
+                AddLabel(plain);
+                OpBranch(join);
+                AddLabel(join);
+                const Id pos = OpPhi(v2, adjusted, adjust, p, plain);
+                const Id extent = OpVectorShuffle(v4, info, info, 0, 1, 0, 1);
+                const Id cell = OpRound(v4, OpFSub(v4, OpFMul(v4, bounds, extent),
+                                                   ConstF32(.5f, .5f, .5f, .5f)));
+                const Id lo = OpVectorShuffle(v2, cell, cell, 0, 1);
+                const Id hi = OpVectorShuffle(v2, cell, cell, 2, 3);
+                const Id at = OpFClamp(v2, pos, lo, hi);
+                uv = OpFDiv(v2, OpFAdd(v2, at, mid), size);
+                const Id distances = OpCompositeConstruct(v4, OpFSub(v2, at, lo), OpFSub(v2, hi, at));
+                const Id internal = OpFSign(v4, OpCompositeConstruct(
+                    v4, lo, OpFSub(v2, OpFSub(v2, size, one), hi)));
+                const Id radius = OpFSub(f32_id, OpCompositeExtract(f32_id, info, 2), ConstF32(.5f));
+                const Id edge = OpAny(bool_id, OpFOrdLessThan(
+                    bvec_ids.Get(4), distances, OpVectorTimesScalar(v4, internal, radius)));
                 const Id rim = OpLabel(), inner = OpLabel(), merge = OpLabel();
                 OpSelectionMerge(merge, spv::SelectionControlMask::MaskNone);
                 OpBranchConditional(edge, rim, inner);
@@ -1295,15 +1328,31 @@ void FragmentModule::DefineTexSampler(u32 texture_unit) {
             }
             // Footprint-adaptive bilinear interpolation, matching glsl_fs_shader_gen.cpp.
             // Full precision until the final sample, including on large font sheets.
-            const Id v2 = vec_ids.Get(2);
             const Id size4 = GetShaderDataMember(vec_ids.Get(4), ConstS32(30), ConstU32(0u));
             const Id size = OpVectorShuffle(v2, size4, size4, 0, 1);
-            const Id mid = ConstF32(0.5f, 0.5f);
             const Id p = OpFSub(v2, OpFMul(v2, texcoord, size), mid);
-            const Id one = ConstF32(1.f, 1.f);
-            const Id footprint = OpFMul(v2, OpFwidth(v2, p), ConstF32(1.25f, 1.25f));
-            Id gain = OpFClamp(v2, OpFSub(v2, ConstF32(2.25f, 2.25f), footprint),
-                               one, ConstF32(2.f, 2.f));
+            const Id footprint = OpFwidth(v2, p);
+            Id gain;
+            if (config.texture.ui_hd == TextureConfig::PixelCoverage) {
+                constexpr auto min_width = VideoCore::SpritePolicy::Thresholds::MIN_FOOTPRINT;
+                const Id width = OpFClamp(v2, footprint, ConstF32(min_width, min_width), one);
+                gain = OpFDiv(v2, one, width);
+            } else {
+                gain = sharp_gain(footprint);
+            }
+            if (config.texture.SharpensText()) {
+                const Id text = sample_ui(texcoord);
+                const Id a = OpCompositeExtract(f32_id, text, 3);
+                const Id limit = OpFMul(f32_id, OpFwidth(f32_id, a),
+                    ConstF32(VideoCore::SpritePolicy::Thresholds::TEXT_EDGE_LIMIT));
+                const Id scale = OpFMin(f32_id, OpCompositeExtract(f32_id, gain, 0),
+                                        OpCompositeExtract(f32_id, gain, 1));
+                const Id delta = OpFMul(f32_id, OpFSub(f32_id, a, ConstF32(0.5f)),
+                                        OpFSub(f32_id, scale, ConstF32(1.f)));
+                const Id bounded = OpFClamp(f32_id, delta, OpFNegate(f32_id, limit), limit);
+                const Id ink = OpFClamp(f32_id, OpFAdd(f32_id, a, bounded), ConstF32(0.f), ConstF32(1.f));
+                return OpCompositeInsert(v4, ink, text, 3);
+            }
             const Id f = OpFract(v2, p);
             const float strength = config.texture.UiEdgeStrength();
             const bool contour = config.texture.ReconstructUiContour();

@@ -1563,6 +1563,66 @@ class SettingsFragmentPresenter(
                     IntSetting.TEXTURE_SAMPLING.defaultValue
                 )
             )
+            // GP smart enhancement (Azahar-RF-GP 1.1.3): only active with texture_sampling 5.
+            add(HeaderSetting(R.string.gp_enhancement_settings))
+            add(
+                SingleChoiceSetting(
+                    editingSettings,
+                    IntSetting.GP_BASE_SAMPLING,
+                    R.string.gp_base_sampling,
+                    R.string.gp_base_summary,
+                    R.array.gp_base_sampling_names,
+                    R.array.gp_base_sampling_values,
+                    IntSetting.GP_BASE_SAMPLING.key,
+                    IntSetting.GP_BASE_SAMPLING.defaultValue
+                )
+            )
+            add(
+                SingleChoiceSetting(
+                    editingSettings,
+                    IntSetting.GP_FONT_MODE,
+                    R.string.gp_font_mode,
+                    R.string.gp_font_summary,
+                    R.array.gp_font_modes,
+                    R.array.gp_font_values,
+                    IntSetting.GP_FONT_MODE.key,
+                    IntSetting.GP_FONT_MODE.defaultValue
+                )
+            )
+            add(
+                SingleChoiceSetting(
+                    editingSettings,
+                    IntSetting.GP_SPRITE_MODE,
+                    R.string.gp_sprite_mode,
+                    R.string.gp_sprite_summary,
+                    R.array.gp_sprite_modes,
+                    R.array.gp_sprite_values,
+                    IntSetting.GP_SPRITE_MODE.key,
+                    IntSetting.GP_SPRITE_MODE.defaultValue
+                )
+            )
+            add(
+                SingleChoiceSetting(
+                    editingSettings,
+                    IntSetting.GP_AI_MODE,
+                    R.string.gp_ai_mode,
+                    R.string.gp_ai_summary,
+                    R.array.gp_ai_modes,
+                    R.array.gp_ai_values,
+                    IntSetting.GP_AI_MODE.key,
+                    IntSetting.GP_AI_MODE.defaultValue
+                )
+            )
+            add(
+                SwitchSetting(
+                    editingSettings,
+                    BooleanSetting.GP_ATLAS_ISOLATION,
+                    R.string.gp_atlas_isolation,
+                    R.string.gp_atlas_summary,
+                    BooleanSetting.GP_ATLAS_ISOLATION.key,
+                    BooleanSetting.GP_ATLAS_ISOLATION.defaultValue
+                )
+            )
             add(
                 SwitchSetting(
                     editingSettings,

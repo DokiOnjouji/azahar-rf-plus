@@ -2206,8 +2206,8 @@ void RasterizerCache<T>::UploadSurface(Surface& surface, SurfaceInterval interva
         .texture_level = surface.LevelOf(load_info.addr),
     };
 #ifdef __ANDROID__
-    if constexpr (requires { surface.NoteFontUpload(upload_data, true); }) {
-        surface.NoteFontUpload(upload_data, load_info.addr == surface.addr &&
+    if constexpr (requires { surface.NoteUiUpload(upload_data, true); }) {
+        surface.NoteUiUpload(upload_data, load_info.addr == surface.addr &&
                                                load_info.end == surface.end);
     }
 #endif

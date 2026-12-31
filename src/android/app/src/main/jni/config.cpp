@@ -17,6 +17,7 @@
 #include "common/rf_render_compat.h"
 #include "common/setting_keys.h"
 #include "common/settings.h"
+#include "video_core/heuristics/enhancement_policy.h"
 #include "video_core/renderer_vulkan/ui_hd.h"
 #include "core/core.h"
 #include "core/file_sys/bundled_mods.h"
@@ -28,6 +29,73 @@
 #include "jni/config.h"
 #include "jni/default_ini.h"
 #include "jni/input_manager.h"
+
+namespace {
+using Enhancement = VideoCore::EnhancementPolicy;
+
+struct EnhancementSources {
+    const char* sampling = "default";
+    const char* filter = "default";
+    const char* font = "default";
+    int game_sampler = -1;
+    int game_hd = -1;
+};
+
+// Games can boot without opening the Android settings screen. Interpret each
+// file separately so an explicit game sampler always wins over a global preset.
+Enhancement::Preferences ReadEnhancement(const INIReader& ini, Enhancement::Preferences prefs,
+                                         int previous_sampler, bool filtered, bool game,
+                                         EnhancementSources& sources) {
+    const auto value = [&](const char* key, int fallback) {
+        return static_cast<int>(ini.GetInteger("Renderer", key, fallback));
+    };
+    const auto* layer = game ? "game" : "global";
+    const auto* legacy = game ? "game-legacy" : "global-legacy";
+    const int sampler = value("texture_sampling", -1);
+    // Our fork stored the HD level in ui_hd_level; GP builds used gp_ui_hd_level
+    // and gp_smart_2d. Accept both so either kind of old profile migrates.
+    const int own_level = value("ui_hd_level", -1);
+    const int gp_level = value("gp_ui_hd_level", -1);
+    const int level = own_level >= 0 ? own_level : gp_level;
+    const bool has_level = own_level >= 0 || gp_level >= 0;
+    const bool has_smart = !ini.Get("Renderer", "gp_smart_2d", "").empty();
+    const bool smart = ini.GetBoolean("Renderer", "gp_smart_2d", false);
+    const int filter = value("texture_filter", -1);
+    if (game) {
+        sources.game_sampler = sampler;
+        sources.game_hd = level;
+    }
+    if (filter >= 0)
+        sources.filter = layer;
+    if ((has_smart || has_level) && sampler != Enhancement::GP) {
+        // 1.1.2 stored the HD level separately. A positive level alone must not
+        // replace an explicit global GP choice with its base sampler.
+        const bool manual = !smart && level >= 1 && level <= 6;
+        const bool inherit_gp = previous_sampler == Enhancement::GP && sampler < 0 &&
+                                manual && !has_smart && filter < 0;
+        const int inherited = previous_sampler == Enhancement::GP ? prefs.base : previous_sampler;
+        prefs = Enhancement::Legacy(prefs, sampler < 0 ? inherited : sampler, smart, level, filtered);
+        if (inherit_gp)
+            prefs.sampling = Enhancement::GP;
+        else
+            sources.sampling = sampler == prefs.sampling ? layer : legacy;
+        if (manual)
+            sources.font = legacy;
+    } else if (sampler >= 0) {
+        prefs.sampling = sampler;
+        sources.sampling = layer;
+    }
+    prefs.base = value("gp_base_sampling", prefs.base);
+    if (const int font = value("gp_font_mode", -1); font >= 0) {
+        prefs.font = font;
+        sources.font = layer;
+    }
+    prefs.sprites = value("gp_sprite_mode", prefs.sprites);
+    prefs.ai = value("gp_ai_mode", prefs.ai);
+    prefs.isolate = ini.GetBoolean("Renderer", "gp_atlas_isolation", prefs.isolate);
+    return prefs;
+}
+} // namespace
 
 Config::Config(u64 title_id) {
     // TODO: Don't hardcode the path; let the frontend decide where to put the config files.
@@ -225,11 +293,34 @@ void Config::ReadValues() {
     ReadSetting("Renderer", Settings::values.run_ahead_frames);
     ReadSetting("Renderer", Settings::values.use_skip_duplicate_frames);
     ReadSetting("Renderer", Settings::values.texture_filter);
-    // HD font enhancement (Azahar-RF-GP): read before the GPU starts; a per-game value wins.
-    Vulkan::UiHd::mode.store(
-        Vulkan::UiHd::Resolve(GetSettingFromKey<int>("Renderer", "ui_hd_level", 0)),
-        std::memory_order_relaxed);
-    ReadSetting("Renderer", Settings::values.texture_sampling);
+    // A game may override only the filter. Interpret inherited legacy presets
+    // with that effective filter before applying any explicit game sampler.
+    const auto configured_filter = Settings::values.texture_filter.GetValue();
+    const bool filtered = configured_filter != Settings::TextureFilter::NoFilter;
+    Enhancement::Preferences prefs;
+    EnhancementSources sources;
+    int previous_sampler = 0;
+    if (android_config) {
+        prefs = ReadEnhancement(*android_config, {}, 0, filtered, false, sources);
+        previous_sampler = android_config->GetInteger("Renderer", "texture_sampling", 0);
+    }
+    if (per_game_config) {
+        prefs = ReadEnhancement(*per_game_config, prefs, previous_sampler, filtered, true, sources);
+    }
+    const auto selection = Enhancement::Resolve(
+        prefs, Settings::GetWorkingGraphicsAPI() == Settings::GraphicsAPI::Vulkan);
+    Settings::values.texture_sampling = static_cast<Settings::TextureSampling>(selection.sampler);
+    if (selection.mode.enabled)
+        Settings::values.texture_filter = Settings::TextureFilter::NoFilter;
+    Vulkan::UiHd::mode.store(selection.mode, std::memory_order_relaxed);
+    LOG_INFO(Config,
+             "[GP-Enhance] selection={} enabled={} base={} font={} sprites={} ai={} isolation={} "
+             "sampling_source={} filter_source={} font_source={} game_sampler={} "
+             "game_hd={} filter_configured={} filter_effective={}",
+             prefs.sampling, selection.mode.enabled, selection.sampler, prefs.font, prefs.sprites,
+             prefs.ai, prefs.isolate, sources.sampling, sources.filter, sources.font,
+             sources.game_sampler, sources.game_hd, static_cast<int>(configured_filter),
+             static_cast<int>(Settings::values.texture_filter.GetValue()));
     // (Per game only: the Mods screen writes them to the game's own file)
     ReadSetting("Mods", Settings::values.fps_mod);
     ReadSetting("Mods", Settings::values.external_mods);

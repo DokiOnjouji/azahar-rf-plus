@@ -40,6 +40,7 @@ using DiskResourceLoadCallback =
 /// for a draw whose texture coordinates all lie within the texture.
 struct DrawTexelBounds {
     bool sprite{}; // Unit zero maps an axis-aligned quad to whole texels.
+    bool hd_only{}; // Keep the guest sampler if HD enhancement declines this sprite.
     std::array<bool, 3> known{};
     std::array<float, 3> x0{};
     std::array<float, 3> y0{};
@@ -167,6 +168,11 @@ public:
 
     /// True only when an ordinary linear sampler cannot be overridden by HD text.
     virtual bool UsesAnisotropyForLinear([[maybe_unused]] u32 unit) const {
+        return false;
+    }
+
+    /// Request atlas bounds for HD draws even with guest-controlled sampling.
+    [[nodiscard]] virtual bool NeedsUiBounds() const {
         return false;
     }
 

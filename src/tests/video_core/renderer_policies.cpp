@@ -2,20 +2,25 @@
 // Licensed under GPLv2 or any later version
 // Refer to the misc/licenses/gplv2.txt file included.
 
+#include <bit>
 #include <cstdlib>
 #include <fstream>
 #include <catch2/catch_test_macros.hpp>
 #include <nihstro/shader_bytecode.h>
 #include "video_core/heuristics/blur_target_policy.h"
+#include "video_core/heuristics/cnn_atlas_policy.h"
 #include "video_core/heuristics/downscaled_target_policy.h"
+#include "video_core/heuristics/enhancement_policy.h"
 #include "video_core/heuristics/font_atlas_policy.h"
 #include "video_core/heuristics/late_readback_policy.h"
 #include "video_core/heuristics/pacing_policy.h"
 #include "video_core/heuristics/resolution_policy.h"
 #include "video_core/heuristics/scale_policy.h"
+#include "video_core/heuristics/sprite_content_policy.h"
+#include "video_core/heuristics/sprite_policy.h"
 #include "video_core/heuristics/subpixel_cull_policy.h"
 #include "video_core/heuristics/texture_sampling.h"
-#include "video_core/heuristics/ui_hd_policy.h"
+#include "video_core/heuristics/texture_upload_policy.h"
 #include "video_core/liveness/column_use.h"
 #include "video_core/liveness/memory_ranges.h"
 #include "video_core/pica/shader_setup.h"
@@ -26,9 +31,13 @@
 #include "video_core/renderer_vulkan/vk_render_pass_policy.h"
 #include "video_core/renderer_vulkan/ui_hd.h"
 #include "video_core/renderer_vulkan/vk_stand_in_config.h"
+#include "video_core/shader/generator/glsl_fs_shader_gen.h"
 #include "video_core/shader/generator/glsl_shader_gen.h"
+#include "video_core/shader/generator/ravu_lite.h"
 #include "video_core/shader/generator/shader_gen.h"
+#include "video_core/shader/generator/spv_fs_interface.h"
 #include "video_core/shader/generator/spv_vs_shader_gen.h"
+#include "video_core/texture_filters/gp_cnn.h"
 
 namespace {
 
@@ -1265,142 +1274,594 @@ TEST_CASE("SubpixelCullPolicy culls flat 2D triangles missing 1x pixel centers a
     }
 }
 
-TEST_CASE("UiHdPolicy resolves levels, guards thresholds, and selects shader variants", "[video_core]") {
-    using Policy = VideoCore::UiHd::UiHdPolicy;
-    constexpr u8 Off = static_cast<u8>(VideoCore::UiHd::Variant::Off);
-    constexpr u8 Adaptive = static_cast<u8>(VideoCore::UiHd::Variant::Adaptive);
-    constexpr u8 Contour = static_cast<u8>(VideoCore::UiHd::Variant::Contour);
-    constexpr u8 Glyph = static_cast<u8>(VideoCore::UiHd::Variant::Glyph);
-
-    // A 2x draw of a 512x512 pure alpha font sheet, as the policy expects
-    const Policy::Draw font = [] {
-        Policy::Draw d;
-        d.width = 512;
-        d.height = 512;
-        d.scale_x_eighths = 16;
-        d.scale_y_eighths = 16;
-        d.single_plain_texture = true;
-        d.clamped = true;
-        d.alpha_mask = true;
-        d.color_with_alpha = false;
-        d.source_over = true;
-        d.flat = true;
-        d.original = true;
-        d.alpha_only = true;
-        return d;
-    }();
-
-    SECTION("Menu levels resolve to variants and unknown levels turn the feature off") {
-        CHECK(Policy::Resolve(0) == Off);
-        CHECK(Policy::Resolve(1) == Adaptive);
-        CHECK(Policy::Resolve(2) == Contour);
-        CHECK(Policy::Resolve(3) == Glyph);
-        CHECK(Policy::Resolve(-1) == Off);
-        CHECK(Policy::Resolve(4) == Off);
+TEST_CASE("RAVU-Lite weights preserve flat colours in all four phases", "[video_core][scaling]") {
+    constexpr auto& table = VideoCore::RavuLite::Weights;
+    STATIC_REQUIRE(sizeof(table) == 23040);
+    for (std::size_t row = 0; row < 288; ++row) {
+        const auto tap = [&](std::size_t i, std::size_t phase) {
+            return std::bit_cast<float>(table[row * 20 + i * 4 + phase]);
+        };
+        for (std::size_t phase = 0; phase < 4; ++phase) {
+            float sum = tap(4, phase);
+            for (std::size_t i = 0; i < 4; ++i)
+                sum += tap(i, phase) + tap(i, 3 - phase);
+            CHECK(std::abs(sum - 1.f) < .0005f);
+        }
     }
+}
 
-    SECTION("Each draw guard excludes its draws") {
-        auto guarded = font;
-        guarded.single_plain_texture = false;
-        CHECK_FALSE(Policy::Eligible(guarded));
-        guarded = font;
-        guarded.clamped = false;
-        CHECK_FALSE(Policy::Eligible(guarded));
-        guarded = font;
-        guarded.source_over = false;
-        CHECK_FALSE(Policy::Eligible(guarded));
-        guarded = font;
-        guarded.flat = false;
-        CHECK_FALSE(Policy::Eligible(guarded));
-        guarded = font;
-        guarded.original = false;
-        CHECK_FALSE(Policy::Eligible(guarded));
-        guarded = font;
-        guarded.alpha_mask = false;
-        guarded.color_with_alpha = false;
-        guarded.alpha_only = false;
-        CHECK_FALSE(Policy::Eligible(guarded));
-        guarded = font;
-        guarded.color_with_alpha = true;
-        guarded.alpha_mask = false;
-        guarded.alpha_only = false;
-        guarded.width = 513;
-        CHECK_FALSE(Policy::Eligible(guarded));
+TEST_CASE("Bounded sprite modes survive shader keys and both shader generators", "[video_core]") {
+    using namespace Pica::Shader;
+    using Key = Pica::Shader::TextureConfig;
+    using Source = Pica::TexturingRegs::TevStageConfig::Source;
+    using Type = Pica::TexturingRegs::TextureConfig::TextureType;
+    Pica::RegsInternal regs{};
+    regs.lighting.disable.Assign(1);
+    regs.framebuffer.output_merger.alphablend_enable.Assign(1);
+    regs.texturing.main_config.texture0_enable.Assign(1);
+    regs.texturing.texture0.type.Assign(Type::Texture2D);
+    regs.texturing.tev_stage0.color_source1.Assign(Source::Texture0);
+    Profile profile{};
+    profile.is_vulkan = 1;
+    const UserConfig user{};
+    for (const u8 mode : {Key::EdgeSprite, Key::EdgeBatch, Key::RavuSprite, Key::RavuBatch}) {
+        FSConfig fs{regs};
+        fs.texture.SetUiHd(mode);
+        REQUIRE(fs.texture.ReconstructSprite());
+        CHECK(fs.UsesSpirvIncompatibleConfig());
+        CHECK_FALSE(fs.texture.IsBoundedSprite());
+        const auto glsl = Generator::GLSL::GenerateFragmentShader(fs, user, profile);
+        const bool batch = mode == Key::EdgeBatch || mode == Key::RavuBatch;
+        CHECK((glsl.find("round(vec4(texcoord1, texcoord2))") != std::string::npos) == batch);
+        CHECK((glsl.find("round(tex_size[1]") != std::string::npos) == !batch);
+        CHECK((glsl.find("texelFetch(texture_buffer_lut_rgba, idx + 4)") != std::string::npos) ==
+              (mode >= Key::RavuSprite));
+        CHECK((glsl.find("float slope") != std::string::npos) == (mode < Key::RavuSprite));
+        CHECK((glsl.find("texelFetch(tex0, ij.zw") != std::string::npos) == (mode < Key::RavuSprite));
+        CHECK((glsl.find("ivec2 src = ivec2(floor(p") != std::string::npos) == (mode >= Key::RavuSprite));
+        if (const char* dir = std::getenv("AZAHAR_DUMP_TEST_SPV"); dir && *dir)
+            std::ofstream(std::string(dir) + "/sprite_" + std::to_string(mode) + ".frag") << glsl;
+        fs.texture.rows_from_top.Assign(1);
+        const auto flip = Generator::GLSL::GenerateFragmentShader(fs, user, profile);
+        CHECK((flip.find("cell.wy") != std::string::npos) == batch);
     }
-
-    SECTION("Magnification and texture size thresholds") {
-        auto below = font;
-        below.scale_x_eighths = 11;
-        CHECK_FALSE(Policy::Eligible(below));
-        below.scale_y_eighths = 11;
-        below.scale_x_eighths = 12;
-        CHECK_FALSE(Policy::Eligible(below));
-
-        auto exact = font;
-        exact.scale_x_eighths = 12;
-        exact.scale_y_eighths = 12;
-        CHECK(Policy::Eligible(exact));
-
-        auto small = font;
-        small.width = 7;
-        CHECK_FALSE(Policy::Eligible(small));
-        small = font;
-        small.height = 8;
-        CHECK(Policy::Eligible(small));
+    using Policy = VideoCore::SpritePolicy;
+    using Atlas = Policy::AtlasSource;
+    CHECK(Policy::SelectAtlas(false, false) == Atlas::Regular);
+    CHECK(Policy::SelectAtlas(false, true) == Atlas::Regular);
+    CHECK(Policy::SelectAtlas(true, true) == Atlas::FilteredEdges);
+    CHECK(Policy::SelectAtlas(true, false) == Atlas::NativeOnly);
+    CHECK(Policy::FilterRadius(true) == 2);
+    CHECK(VideoCore::SpritePolicy::FilterRadius(false) == 3);
+    CHECK(Key::UsesBaseEdges(Key::FilteredSprite));
+    CHECK_FALSE(Key::UsesBaseEdges(Key::SharpSprite));
+    std::string filtered_batch_body;
+    for (const u8 mode : {Key::LinearBatch, Key::SharpBatch, Key::FilteredBatch}) {
+        FSConfig fs{regs};
+        fs.texture.SetUiHd(mode);
+        REQUIRE(fs.texture.ui_hd.Value() == mode);
+        CHECK(fs.UsesSpirvIncompatibleConfig());
+        CHECK(fs.texture.IsSpriteBatch());
+        Vulkan::StandInConfig temporary{};
+        u32 variant = 0;
+        REQUIRE(Vulkan::StandInConfigure(fs, user, Type::Texture2D, 0, temporary, variant));
+        const bool filtered = mode == Key::FilteredBatch;
+        CHECK(Key::UsesBaseEdges(mode) == filtered);
+        CHECK(temporary.units[0].w == (filtered ? 5 : 4));
+        const auto glsl = Generator::GLSL::GenerateFragmentShader(fs, user, profile);
+        CHECK(glsl.find("round(vec4(texcoord1, texcoord2))") != std::string::npos);
+        CHECK(glsl.find("clamp(p, cell.xy, cell.zw)") != std::string::npos);
+        CHECK((glsl.find("fwidth(p)") != std::string::npos) == (mode != Key::LinearBatch));
+        CHECK((glsl.find("textureLod(tex1, uv") != std::string::npos) == filtered);
+        CHECK((glsl.find("distanceToEdge") != std::string::npos) == filtered);
+        CHECK((glsl.find("tex_size[2].w") != std::string::npos) == filtered);
+        CHECK(glsl.find("texture_buffer_lut_rgba, idx + 4") == std::string::npos);
+        if (const char* dir = std::getenv("AZAHAR_DUMP_TEST_SPV"); dir && *dir)
+            std::ofstream(std::string(dir) + "/sprite_" + std::to_string(mode) + ".frag") << glsl;
+        if (filtered) {
+            // Only the source of the cell bounds may differ. In particular,
+            // the sharp transform and the original/filtered split must match.
+            const auto start = glsl.find("if (tex_size[2].w", glsl.find("vec4 cell ="));
+            REQUIRE(start != std::string::npos);
+            const auto end = glsl.find("vec4 sampleTexUnit1()", start);
+            REQUIRE(end != std::string::npos);
+            filtered_batch_body = glsl.substr(start, end - start);
+            CHECK(filtered_batch_body.find("innerEdge") != std::string::npos);
+            continue; // A scaled color attachment never uses native ETC block orientation.
+        }
+        fs.texture.rows_from_top.Assign(1);
+        CHECK(Generator::GLSL::GenerateFragmentShader(fs, user, profile).find("cell.wy") !=
+              std::string::npos);
     }
-
-    SECTION("Selection keeps the requested variant when the draw fits it") {
-        CHECK(Policy::Select(Off, font) == Off);
-        CHECK(Policy::Select(Adaptive, font) == Adaptive);
-        CHECK(Policy::Select(Contour, font) == Contour);
-        CHECK(Policy::Select(Glyph, font) == Glyph);
+    for (const u8 mode : {Key::BoundedSprite, Key::SharpSprite, Key::FilteredSprite,
+                          Key::PixelCoverage, Key::SharpText, Key::BoundedText}) {
+        const bool text = mode == Key::SharpText || mode == Key::BoundedText;
+        const bool bounded = mode != Key::PixelCoverage && mode != Key::SharpText;
+        FSConfig fs{regs};
+        fs.texture.SetUiHd(mode);
+        REQUIRE(fs.texture.IsBoundedSprite() == bounded);
+        CHECK(fs.texture.SharpensText() == text);
+        CHECK_FALSE(fs.texture.ReconstructSprite());
+        Vulkan::StandInConfig temporary{};
+        u32 variant = 0;
+        REQUIRE(Vulkan::StandInConfigure(fs, user, Type::Texture2D, 0, temporary, variant));
+        CHECK(temporary.units[0].w == (mode == Key::FilteredSprite ? 3 : bounded ? 2 : 0));
+        CHECK_FALSE(fs.texture.ReconstructUiContour());
+        const auto glsl = Generator::GLSL::GenerateFragmentShader(fs, user, profile);
+        CHECK((glsl.find("tex_size[1].zw") != std::string::npos) ==
+              (bounded && mode != Key::FilteredSprite));
+        CHECK((glsl.find("round(tex_size[1] * tex_size[2].xyxy") != std::string::npos) ==
+              (mode == Key::FilteredSprite));
+        CHECK((glsl.find("1.0 / clamp(fwidth(p)") != std::string::npos) ==
+              (mode == Key::PixelCoverage));
+        CHECK((glsl.find("fwidth(text.a)") != std::string::npos) == text);
+        if (text) {
+            CHECK(glsl.find("textureGather") == std::string::npos);
+            REQUIRE(glsl.find("textureLod(tex0,") != std::string::npos);
+            CHECK(glsl.find("textureLod(tex0,") == glsl.rfind("textureLod(tex0,"));
+        }
+        CHECK((glsl.find("tex_size[2].xy") != std::string::npos) == (mode == Key::FilteredSprite));
+        CHECK((glsl.find("fwidth(p)") != std::string::npos) ==
+              (mode == Key::SharpSprite || mode == Key::FilteredSprite || !bounded || text));
+        if (mode == Key::FilteredSprite)
+            CHECK(glsl.find(filtered_batch_body) != std::string::npos);
+        CHECK((glsl.find("distanceToEdge") != std::string::npos) == (mode == Key::FilteredSprite));
+        CHECK((glsl.find("tex_size[2].w") != std::string::npos) == (mode == Key::FilteredSprite));
+        const auto spv = Generator::SPIRV::GenerateFragmentShader(fs, profile, false);
+        REQUIRE_FALSE(spv.empty());
+        CHECK(spv.front() == 0x07230203);
+        if (const char* dir = std::getenv("AZAHAR_DUMP_TEST_SPV"); dir && *dir) {
+            const auto name = std::string(dir) + "/sprite_" + std::to_string(mode);
+            std::ofstream(name + ".frag") << glsl;
+            std::ofstream(name + ".spv", std::ios::binary)
+                .write(reinterpret_cast<const char*>(spv.data()), spv.size() * sizeof(u32));
+        }
     }
+}
 
-    SECTION("Selection keeps large colour art on the cheaper adaptive path") {
-        auto art = font;
-        art.alpha_mask = false;
-        art.alpha_only = false;
-        art.color_with_alpha = true;
-        art.width = 257;
-        art.height = 257;
-        CHECK(Policy::Select(Glyph, art) == Adaptive);
+TEST_CASE("Sprite uploads validate the full draw before slicing missing cells",
+          "[video_core][scaling]") {
+    using P = VideoCore::CnnAtlasPolicy;
+    using A = P::Action;
+    const P::Key key{123, 1024, 1024, 9, 5};
+    const P::Cell lower{0, 0, 1024, 512}, upper{0, 512, 1024, 1024};
+    const std::array both{lower, lower, upper};
+    const std::array conflict{lower, upper, P::Cell{0, 600, 16, 640}};
+    CHECK(lower.UploadBytes() == VideoCore::TextureUploadPolicy::Thresholds::BYTES_PER_SLICE);
+    P policy;
+    CHECK(policy.Lookup(key, both, 0, false).action == A::Skip);
+    CHECK(policy.Lookup(key, conflict, 1, false).action == A::Skip);
+    auto r = policy.Lookup(key, both, 1, false);
+    REQUIRE(r.action == A::Generate);
+    REQUIRE(r.missing.size == 1);
+    CHECK(r.missing.cells[0] == lower);
+    policy.Commit(key, r, 2);
+    CHECK(policy.Lookup(key, both, 2, true).action == A::Skip);
+    CHECK(policy.Lookup(key, std::array{lower}, 2, true).action == A::Bind);
+    auto next = policy.Lookup(key, both, 3, false);
+    REQUIRE(next.action == A::Generate);
+    REQUIRE(next.missing.size == 1);
+    CHECK(next.missing.cells[0] == upper);
+    CHECK(next.slot == r.slot);
+    policy.Commit(key, next, 4);
+    CHECK(policy.Lookup(key, both, 4, true).action == A::Bind);
+    policy.Reset();
+    CHECK_FALSE(policy.Matches(r.slot, key));
+    const std::array whole{P::Cell{0, 0, 1024, 1024}};
+    CHECK(policy.Lookup(key, whole, 5, false).action == A::Skip);
+    r = policy.Lookup(key, whole, 6, false);
+    REQUIRE(r.action == A::Generate);
+    REQUIRE(r.missing.size == 1);
+    CHECK(r.missing.cells[0].UploadBytes() == key.Bytes());
+}
 
-        art.width = 256;
-        art.height = 256;
-        CHECK(Policy::Select(Glyph, art) == Contour);
+TEST_CASE("Cached CNN sprites require identical pixels and isolated atlas cells",
+          "[video_core][scaling]") {
+    using P = VideoCore::CnnAtlasPolicy;
+    using A = P::Action;
+    P policy;
+    using Stage = Pica::TexturingRegs::TevStageConfig;
+    std::array<Stage, 2> stages{};
+    stages[0].alpha_source1.Assign(Stage::Source::Texture0);
+    stages[1].alpha_source1.Assign(Stage::Source::Previous);
+    CHECK(P::UsesCoverage(stages));
+    stages[1].alpha_source1.Assign(Stage::Source::PrimaryColor);
+    CHECK_FALSE(P::UsesCoverage(stages));
+    stages[1].alpha_source2.Assign(Stage::Source::Previous);
+    stages[1].alpha_op.Assign(Stage::Operation::Modulate);
+    CHECK(P::UsesCoverage(stages));
+    stages[0].alpha_modifier1.Assign(Stage::AlphaModifier::SourceRed);
+    CHECK_FALSE(P::UsesCoverage(stages));
+    CHECK(P::Eligible(false, 1, 1));
+    CHECK_FALSE(P::Eligible(true, 1, 1));
+    CHECK_FALSE(P::Eligible(false, 1, 2));
+    const P::Key key{123, 128, 128, 9, static_cast<u8>(Vulkan::UiHd::Sprite::ACNet)};
+    const P::Cell left{0, 0, 32, 32}, right{32, 0, 64, 32};
+    const std::array first{left, left};
+    const std::array both{left, right};
+    const std::array overlap{P::Cell{8, 8, 40, 24}};
+    const std::array outside{P::Cell{0, 0, 129, 32}};
+    CHECK(policy.Lookup(key, first, 0, false).action == A::Skip);
+    CHECK(policy.Lookup(key, first, 0, false).action == A::Skip);
+    CHECK(policy.Lookup(key, first, 1, true).action == A::Skip);
+    auto request = policy.Lookup(key, first, 1, false);
+    REQUIRE(request.action == A::Generate);
+    CHECK(request.missing.size == 1);
+    policy.Commit(key, request, 2);
+    CHECK(policy.Lookup(key, first, 3, true).action == A::Bind);
+    CHECK(policy.Lookup(key, both, 3, true).action == A::Skip);
+    CHECK(policy.Lookup(key, overlap, 3, false).action == A::Skip);
+    CHECK(policy.Lookup(key, outside, 3, false).action == A::Skip);
+    request = policy.Lookup(key, both, 4, false);
+    REQUIRE(request.action == A::Generate);
+    REQUIRE(request.missing.size == 1);
+    CHECK(request.missing.cells[0] == right);
+    policy.Commit(key, request, 5);
+    CHECK(policy.Lookup(key, both, 6, false).action == A::Bind);
+    auto changed = key;
+    changed.straight_alpha = true;
+    CHECK(policy.Lookup(changed, both, 6, false).action == A::Skip);
+    changed = key;
+    changed.mode = static_cast<u8>(Vulkan::UiHd::Sprite::CuNNy);
+    CHECK(policy.Lookup(changed, both, 6, false).action == A::Skip);
+    changed = key;
+    changed.hash++;
+    CHECK(policy.Lookup(changed, both, 6, false).action == A::Skip);
+    policy.Defer(6);
+    CHECK(policy.Lookup(changed, both, 7, false).action == A::Skip);
+    CHECK(policy.Lookup(key, both, 7, false).action == A::Bind);
+    CHECK(policy.Lookup(changed, both, 6 + P::T::RETRY_FRAMES, false).action == A::Generate);
+    unsigned retired{};
+    policy.Expire(6 + P::T::KEEP_FRAMES, [&](unsigned) { ++retired; });
+    CHECK(retired == 0);
+    policy.Expire(7 + P::T::KEEP_FRAMES, [&](unsigned) { ++retired; });
+    CHECK(retired == 1);
+    CHECK_FALSE(policy.Matches(request.slot, key));
+    policy.Reset();
+    CHECK(policy.Lookup(key, first, 0, false).action == A::Skip);
+}
+
+TEST_CASE("CNN cache bounds memory and protects recently used pages", "[video_core][scaling]") {
+    using P = VideoCore::CnnAtlasPolicy;
+    using A = P::Action;
+    P policy;
+    const std::array cells{P::Cell{0, 0, 16, 16}};
+    auto add = [&](P::Key key, unsigned frame) {
+        CHECK(policy.Lookup(key, cells, frame, false).action == A::Skip);
+        const auto req = policy.Lookup(key, cells, frame + 1, false);
+        if (req.action == A::Generate)
+            policy.Commit(key, req, frame + 1);
+        return req;
+    };
+    auto key = [](unsigned i, unsigned w = 64) { return P::Key{i, w, w, 9, static_cast<u8>(Vulkan::UiHd::Sprite::ACNet)}; };
+    REQUIRE(add(key(1, 1024), 0).action == A::Generate);
+    REQUIRE(add(key(2, 1024), 2).action == A::Generate);
+    CHECK(add(key(3), 4).action == A::Skip);
+    policy.Reset();
+    for (unsigned i = 1; i <= P::T::PAGES; ++i)
+        REQUIRE(add(key(i), 2 * i).action == A::Generate);
+    CHECK(add(key(99), 2 * P::T::PAGES + 2).action == A::Skip);
+    const unsigned now = 2 * P::T::KEEP_FRAMES;
+    CHECK(policy.Lookup(key(1), cells, now, false).action == A::Bind);
+    REQUIRE(add(key(99), now).action == A::Generate);
+    CHECK(policy.Matches(0, key(1)));
+    CHECK(policy.Matches(1, key(99)));
+}
+
+TEST_CASE("Pretrained sprite networks preserve colour and coverage", "[video_core][scaling]") {
+    using namespace VideoCore::Cnn;
+    std::array<u8, 12> icon{12, 98, 205, 255, 12, 98, 205, 255, 255, 0, 0, 0};
+    for (auto model : {Model::ACNet, Model::CuNNy}) {
+        CHECK(Upscale(model, icon, 1, 1).empty());
+        const auto pixels = Upscale(model, icon, 3, 1);
+        REQUIRE(pixels.size() == 48);
+        for (unsigned i = 0; i < 48; i += 4) {
+            CHECK(pixels[i] == 12);
+            CHECK(pixels[i + 1] == 98);
+            CHECK(pixels[i + 2] == 205);
+        }
+        CHECK(pixels[3] == 255);
+        CHECK(pixels[23] == 0);
+        const auto independent = Upscale(model, icon, 3, 1, false);
+        REQUIRE(independent.size() == 48);
+        CHECK(independent[20] == 255);
+        CHECK(independent[21] == 0);
+        CHECK(independent[23] == 0);
+        const std::array<u8, 4> invisible{30, 47, 99, 0};
+        CHECK(Upscale(model, invisible, 1, 1, false).front() == 30);
+        CHECK(Upscale(model, invisible, 1, 1, true).front() == 0);
+
+        // Independently evaluated from the original models in row-major 2x phase order.
+        constexpr std::array<u8, 16> input{
+            16, 16, 16, 255, 210, 210, 210, 255, 80, 80, 80, 255, 127, 127, 127, 255};
+        constexpr std::array<int, 16> acnet{
+            0, 52, 168, 255, 0, 38, 131, 237, 39, 48, 91, 175, 125, 116, 109, 152};
+        constexpr std::array<int, 16> cunny{
+            6, 68, 171, 240, 59, 101, 157, 215, 53, 107, 135, 156, 55, 122, 118, 118};
+        const auto& expected = model == Model::ACNet ? acnet : cunny;
+        const auto actual = Upscale(model, input, 2, 2);
+        REQUIRE(actual.size() == 64);
+        for (unsigned i = 0; i < expected.size(); ++i) {
+            CHECK(std::abs(actual[i * 4] - expected[i]) <= 1);
+            CHECK(actual[i * 4 + 3] == 255);
+        }
     }
+}
 
-    SECTION("Selection falls back to contour for glyphs the field cannot fit") {
-        auto d = font;
-        d.alpha_only = false;
-        CHECK(Policy::Select(Glyph, d) == Contour);
-
-        d = font;
-        d.alpha_mask = false;
-        d.alpha_only = false;
-        d.color_with_alpha = true;
-        d.width = 100;
-        d.height = 100;
-        CHECK(Policy::Select(Glyph, d) == Contour);
-
-        d = font;
-        d.width = 255;
-        CHECK(Policy::Select(Glyph, d) == Contour);
-
-        d = font;
-        d.scale_x_eighths = 12;
-        d.scale_y_eighths = 12;
-        CHECK(Policy::Select(Glyph, d) == Contour);
+TEST_CASE("Smart 2D classifies each cell independently", "[video_core][scaling]") {
+    using P = VideoCore::SpriteContentPolicy;
+    using R = P::Route;
+    std::vector<u8> cell(8 * 8 * 4, 255);
+    CHECK(P::Classify(cell, 8, 8, true) == R::Lines);
+    for (unsigned i = 0; i < 64; ++i)
+        cell[i * 4] = i % 8 < 4 ? 0 : 255;
+    CHECK(P::Classify(cell, 8, 8, true) == R::PixelArt);
+    cell[3] = 128;
+    CHECK(P::Classify(cell, 8, 8, true) == R::Lines);
+    cell[3] = 0;
+    CHECK(P::Classify(cell, 8, 8, true) == R::PixelArt);
+    CHECK(P::Classify(cell, 8, 8, false) == R::Lines);
+    for (unsigned i = 0; i < 64; ++i) {
+        cell[i * 4] = static_cast<u8>(i);
+        cell[i * 4 + 3] = 0;
     }
+    CHECK(P::Classify(cell, 8, 8, true) == R::Lines);
+    CHECK(P::Classify(cell, 8, 8, false) == R::Shaded);
+    for (unsigned i = 0; i < 64; ++i)
+        cell[i * 4 + 3] = 255;
+    CHECK(P::Classify(cell, 8, 8, true) == R::Shaded);
+    for (unsigned i = 0; i < 64; ++i)
+        cell[i * 4] = static_cast<u8>(i % 8);
+    CHECK(P::Classify(cell, 8, 8, true) == R::PixelArt);
+    std::vector<u8> wide(4 * (P::Thresholds::ICON_SIDE + 1), 255);
+    wide[0] = 0;
+    CHECK(P::Classify(wide, P::Thresholds::ICON_SIDE + 1, 1, true) == R::Lines);
+}
 
-    SECTION("Ineligible draws get no variant at all") {
-        auto d = font;
-        d.original = false;
-        CHECK(Policy::Select(Glyph, d) == Off);
-        d = font;
-        d.flat = false;
-        CHECK(Policy::Select(Contour, d) == Off);
+TEST_CASE("Smart Scale2x respects corners, alpha and isolated cell edges", "[video_core][scaling]") {
+    using P = VideoCore::SpriteContentPolicy;
+    std::vector<u8> pixels(3 * 3 * 4, 255);
+    pixels[4] = pixels[12] = 0;
+    auto result = P::Scale2x(pixels, 3, 3);
+    REQUIRE(result.size() == 6 * 6 * 4);
+    CHECK(result[(2 * 6 + 2) * 4] == 0);
+    CHECK(result[(2 * 6 + 3) * 4] == 255);
+    CHECK(result[(3 * 6 + 2) * 4] == 255);
+    pixels[7] = pixels[15] = 0;
+    result = P::Scale2x(pixels, 3, 3);
+    CHECK(result[(2 * 6 + 2) * 4] == 255);
+    CHECK(result[(2 * 6 + 2) * 4 + 3] == 255);
+    CHECK(result[(1 * 6 + 2) * 4 + 3] == 0);
+    const std::array<u8, 4> one{5, 10, 30, 255};
+    result = P::Scale2x(one, 1, 1);
+    REQUIRE(result.size() == 16);
+    for (unsigned i = 0; i < 16; ++i)
+        CHECK(result[i] == one[i % 4]);
+}
+
+TEST_CASE("Only GP sampling enables independent enhancements", "[video_core][scaling]") {
+    using P = VideoCore::EnhancementPolicy;
+    using S = P::Sprite;
+    for (int sampler : {-1, 0, 1, 2, 3, 4, 6}) {
+        const auto result = P::Resolve({.sampling = sampler, .isolate = false}, true);
+        CHECK(result.sampler == (sampler >= 0 && sampler <= 4 ? sampler : 0));
+        CHECK_FALSE(result.mode.enabled);
+        CHECK_FALSE(result.mode.Active());
+        CHECK(result.mode.isolate);
     }
+    P::Preferences p{.sampling = P::GP};
+    CHECK(P::Resolve(p, false).sampler == 0);
+    CHECK_FALSE(P::Resolve(p, false).mode.enabled);
+    CHECK(P::Resolve(p, true).sampler == 3);
+    CHECK(P::Resolve(p, true).mode.font == 7);
+    CHECK(P::Resolve(p, true).mode.sprite == S::Auto);
+    p.font = 0;
+    p.isolate = false;
+    p.base = 0;
+    CHECK(P::Resolve(p, true).sampler == 0);
+    CHECK_FALSE(P::Resolve(p, true).mode.isolate);
+    CHECK(P::Resolve(p, true).mode.UsesAtlas());
+    p.base = 1;
+    CHECK(P::Resolve(p, true).sampler == 3);
+    p.ai = 2;
+    CHECK(P::Resolve(p, true).mode.sprite == S::ACNet);
+    p.ai = 3;
+    CHECK(P::Resolve(p, true).mode.sprite == S::CuNNy);
+    p.ai = 0;
+    CHECK(P::Resolve(p, true).mode.sprite == S::Edge);
+    CHECK_FALSE(P::Resolve(p, true).mode.UsesAtlas());
+    p.ai = 1;
+    p.sprites = 3;
+    CHECK(P::Resolve(p, true).mode.sprite == S::Pixel);
+    CHECK(P::Resolve(p, true).mode.UsesAtlas());
+    p.sprites = 4;
+    CHECK(P::Resolve(p, true).mode.sprite == S::Ravu);
+    p.sprites = 0;
+    CHECK_FALSE(P::Resolve(p, true).mode.Active());
+    p.font = 2;
+    CHECK(P::Resolve(p, true).mode.font == Vulkan::UiHd::Adaptive);
+    p.font = 1;
+    CHECK(P::Resolve(p, true).mode.font == Vulkan::UiHd::Adaptive);
+    CHECK_FALSE(P::Resolve(p, true).mode.Sprites());
+}
+
+TEST_CASE("Legacy GP presets keep inactive choices dormant", "[video_core][scaling]") {
+    using P = VideoCore::EnhancementPolicy;
+    const auto global = P::Legacy({}, 0, true, 0, true);
+    CHECK(global.sampling == P::GP);
+    CHECK(global.base == 3);
+    CHECK(P::Legacy(global, 0, false, 0, false).sampling == 0);
+    CHECK(P::Legacy({}, 1, true, 0, false).sampling == 1);
+    CHECK(P::Legacy({}, 4, true, 0, false).base == 4);
+    for (int level = 1; level <= 6; ++level) {
+        const auto p = P::Legacy({}, 0, false, level, false);
+        CHECK(p.sampling == P::GP);
+        CHECK(p.base == 0);
+        CHECK(p.font == (level < 3 ? 1 : 3));
+        CHECK(p.sprites == (level < 3 ? 0 : level == 3 ? 2 : level == 4 ? 4 : 1));
+        CHECK(p.ai == (level >= 5 ? level - 3 : 0));
+        CHECK(P::Legacy({}, 2, false, level, true).sampling == 2);
+        CHECK(P::Legacy({}, 1, false, level, false).sampling == 1);
+    }
+}
+
+TEST_CASE("Clamping a translucent draw does not prove sprite geometry", "[video_core][scaling]") {
+    using namespace Vulkan::UiHd;
+    // A translucent triangle can have the exact same texture, depth and blend
+    // state as a UI quad. The rectangle proof must make the difference.
+    Draw color{256, 256, 16, 16, true, true, false, true, true, true, true};
+    auto intensity = color;
+    intensity.alpha_mask = true;
+    intensity.color_with_alpha = false;
+    for (auto draw : {color, intensity}) {
+        for (bool clamp : {false, true}) {
+            draw.clamped = clamp;
+            CHECK_FALSE(Eligible(draw));
+            CHECK(Select(6, draw) == 0);
+            CHECK(Select(6, draw, true) == (clamp ? 6 : Adaptive));
+            auto masked = draw;
+            masked.flat = false;
+            CHECK_FALSE(Eligible(masked, true));
+        }
+    }
+    auto glyph = intensity;
+    glyph.alpha_only = true;
+    CHECK_FALSE(VideoCore::SpritePolicy::SharpenText(intensity));
+    CHECK_FALSE(VideoCore::SpritePolicy::SharpenText(color));
+    CHECK(VideoCore::SpritePolicy::SharpenText(glyph));
+    // A pending or unmatched redraw must sample the same original as Sharpen.
+    CHECK(Select(7, glyph) == Adaptive);
+    CHECK(Select(2, glyph) == Adaptive);
+    glyph.width = 128;
+    CHECK(Select(7, glyph) == Adaptive);
+    glyph.clamped = false;
+    CHECK_FALSE(VideoCore::SpritePolicy::SharpenText(glyph));
+    CHECK(Select(7, glyph) == 0);
+    CHECK(Select(7, glyph, true) == Adaptive);
+    glyph.clamped = true;
+    glyph.flat = false;
+    CHECK_FALSE(Eligible(glyph, true));
+}
+
+TEST_CASE("Flat sprites and glyph atlas sampling", "[video_core][scaling]") {
+    using Policy = VideoCore::SpritePolicy;
+    using namespace Vulkan::UiHd;
+    CHECK(Policy::SmoothBaseEdges(true, true));
+    CHECK_FALSE(Policy::SmoothBaseEdges(false, true));
+    CHECK_FALSE(Policy::SmoothBaseEdges(true, false));
+    CHECK(Policy::FlatDepth(false, false, false, false));
+    CHECK(Policy::FlatDepth(false, true, true, false));
+    CHECK_FALSE(Policy::FlatDepth(false, true, false, false));
+    CHECK_FALSE(Policy::FlatDepth(true, true, true, false));
+    CHECK_FALSE(Policy::FlatDepth(true, false, false, false));
+    CHECK_FALSE(Policy::FlatDepth(false, false, false, true));
+    CHECK_FALSE(Policy::FlatDepth(false, true, true, true));
+    CHECK(Policy::OverlayCandidate(true, false, true, false, false));
+    CHECK(Policy::OverlayCandidate(true, false, false, true, false));
+    CHECK_FALSE(Policy::OverlayCandidate(true, true, false, false, false));
+    CHECK_FALSE(Policy::OverlayCandidate(true, false, true, true, false));
+    CHECK_FALSE(Policy::OverlayCandidate(true, false, false, false, true));
+    CHECK_FALSE(Policy::OverlayCandidate(false, false, true, false, false));
+    Draw overlay{256, 64, 32, 32, true, true, false, true, true, false, true};
+    CHECK(Policy::SampleBatch(overlay, true, false, false, false));
+    CHECK_FALSE(Policy::SampleBatch(overlay, false, false, false, false));
+    CHECK_FALSE(Policy::SampleBatch(overlay, true, true, false, false));
+    CHECK(Policy::SampleBatch(overlay, true, true, false, true));
+    auto panel = overlay;
+    panel.flat = true;
+    CHECK(Policy::SampleBatch(panel, true, true, false, false));
+    panel.single_plain_texture = false;
+    CHECK_FALSE(Policy::SampleBatch(panel, true, false, false, true));
+    CHECK_FALSE(Policy::SampleBatch(overlay, true, false, true, false));
+    CHECK_FALSE(Eligible(overlay, true));
+    overlay.overlay_candidate = true;
+    CHECK_FALSE(Eligible(overlay));
+    CHECK(Eligible(overlay, true));
+    overlay.original = false;
+    CHECK_FALSE(Policy::SampleBatch(overlay, true, false, false, false));
+    CHECK_FALSE(Eligible(overlay, true));
+    CHECK(Policy::BoundAsSprite(false, false, false, true));
+    CHECK_FALSE(Policy::BoundAsSprite(false, false, true, true));
+    CHECK(Policy::BoundAsSprite(true, false, false));
+    CHECK(Policy::BoundAsSprite(false, true, false));
+    CHECK_FALSE(Policy::BoundAsSprite(false, false, false));
+    CHECK_FALSE(Policy::BoundAsSprite(true, true, true));
+}
+
+TEST_CASE("HD sprites use geometry to distinguish an atlas from tiling", "[video_core][scaling]") {
+    using namespace Vulkan::UiHd;
+    Draw sheet{512, 512, 16, 16, true, false, false, true, true, true, true};
+    CHECK(Select(7, sheet) == 0);
+    CHECK(Select(7, sheet, true) == Adaptive);
+    CHECK(Select(0, sheet, true) == 0);
+    sheet.clamped = true;
+    sheet.width = 1024;
+    CHECK(Select(7, sheet) == 0);
+    CHECK(Select(7, sheet, true) == Adaptive);
+    sheet.width++;
+    CHECK(Select(7, sheet, true) == 0);
+    sheet.width = 512;
+    sheet.clamped = false;
+    sheet.alpha_only = sheet.alpha_mask = true;
+    sheet.color_with_alpha = false;
+    CHECK(Select(7, sheet, true) == Adaptive);
+    for (auto flag : {&Draw::single_plain_texture, &Draw::source_over, &Draw::flat, &Draw::original}) {
+        auto invalid = sheet;
+        invalid.*flag = false;
+        CHECK(Select(7, invalid, true) == 0);
+    }
+    sheet.scale_x_eighths = 8;
+    CHECK(Select(7, sheet, true) == 0);
+    using P = VideoCore::SpritePolicy;
+    CHECK_FALSE(P::MagnifiesAtlas(16, 16, 4));
+    CHECK_FALSE(P::MagnifiesAtlas(32, 32, 4));
+    CHECK(P::MagnifiesAtlas(32, 40, 4));
+    CHECK(P::MagnifiesAtlas(48, 48, 4));
+}
+
+TEST_CASE("Batched UI validates each emitted quad, including rotated glyphs", "[video_core][scaling]") {
+    using namespace VideoCore::Sampling;
+    const Vertex a{.5999994f, -.96f, -.9f, 1, 384, 184};
+    const Vertex b{.6f, .96f, -.9f, 1, 0, 184};
+    const Vertex c{-.40000057f, -.9599998f, -.9f, 1, 384, 64};
+    const Vertex d{-.4f, .96000016f, -.9f, 1, 0, 64};
+    std::array vertices{a, b, c, b, d, c, a, b, c, b, d, c};
+    for (std::size_t i = 6; i < vertices.size(); ++i) {
+        vertices[i].u += .5f;
+        vertices[i].v += 24.5f;
+    }
+    const auto valid = [&](std::size_t count) {
+        return IsSpriteBatch(
+            count, 512, 512, [&](std::size_t i) { return vertices[i % 12]; },
+            [](std::size_t start, float x0, float y0, float x1, float y1) {
+                const bool second = (start % 12) != 0;
+                CHECK(x0 == 0);
+                CHECK(y0 == (second ? 88 : 64));
+                CHECK(x1 == (second ? 384 : 383));
+                CHECK(y1 == (second ? 208 : 183));
+            });
+    };
+    CHECK(valid(6));
+    CHECK(valid(12));
+    CHECK(valid(270));
+    for (std::size_t i = 0; i < 6; ++i)
+        vertices[i].v += vertices[i].v == 64.f ? -.0001f : .0001f;
+    CHECK(valid(12));
+    CHECK_FALSE(valid(0));
+    CHECK_FALSE(valid(9));
+    constexpr auto limit = VideoCore::SpritePolicy::Thresholds::MAX_BATCH_VERTICES;
+    CHECK(valid(limit));
+    CHECK_FALSE(valid(limit + 6));
+    for (auto member : {&Vertex::x, &Vertex::y, &Vertex::w, &Vertex::z, &Vertex::u, &Vertex::v}) {
+        const auto saved = vertices[10];
+        vertices[10].*member += .25f;
+        CHECK_FALSE(valid(12));
+        vertices[10] = saved;
+    }
+    for (std::size_t i = 6; i < vertices.size(); ++i)
+        vertices[i].u += 512;
+    CHECK_FALSE(valid(12));
+    CHECK(valid(6));
 }
 
 TEST_CASE("Nested lower viewports retain the current image across menu changes", "[video_core]") {
@@ -1551,6 +2012,12 @@ TEST_CASE("Atlas bounds require two triangles mapping one rectangle", "[video_co
     CHECK_FALSE(IsSprite({a, b, c, a, b, d}, 6, false, 8, 0, 24, 32));
     CHECK_FALSE(IsSprite({a, b, c, a, a, d}, 6, false, 8, 0, 24, 32));
     CHECK_FALSE(IsSprite(quad, 4, false, 8.5f, 0, 24, 32));
+    auto centered = quad;
+    for (auto& p : centered)
+        p.u += p.u == 8 ? .5f : -.5f;
+    CHECK(IsSprite(centered, 4, false, 8.5f, 0, 23.5f, 32));
+    CHECK(VideoCore::Sampling::CellStart(8.5f) == 8.f);
+    CHECK(VideoCore::Sampling::CellEnd(23.5f) == 24.f);
     quad[3].w = 2;
     CHECK_FALSE(IsSprite(quad, 4, false, 8, 0, 24, 32));
     quad[3] = d;
